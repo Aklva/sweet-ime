@@ -1840,4 +1840,39 @@ mod tests {
         assert!(cv.focus < cv.segs.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn resize_ignores_an_empty_last_segment() {
+        let dir =
+            std::env::temp_dir().join(format!("sweet-ime-resize-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = Vec::new();
+        crate::dict::build(&mut bytes, vec![], &["名詞,一般,*,*,*,*,*".into()], &[0i16]).unwrap();
+        let p = dir.join("empty.dict");
+        std::fs::write(&p, bytes).unwrap();
+        let conv = crate::Converter::new(crate::Dictionary::open(&p).unwrap());
+        let seg = |reading: &str| SegState {
+            reading: reading.into(),
+            cands: vec![reading.into()],
+            expanded: false,
+            selected: 0,
+            predicted: false,
+            cloud: 0..0,
+        };
+        for key in [Key::ExtendSegment, Key::ShrinkSegment] {
+            let mut session = Session::new();
+            session.conv = Some(Converting {
+                segs: vec![seg("あ"), seg("")],
+                focus: 1,
+                window: false,
+                corrected: false,
+                step: None,
+            });
+            session.handle(&conv, key);
+            let cv = session.conv.as_ref().unwrap();
+            assert_eq!(cv.segs.len(), 2);
+            assert_eq!(cv.focus, 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
