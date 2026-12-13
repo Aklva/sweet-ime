@@ -2566,8 +2566,7 @@ unsafe fn matmul_q8_avx2(
 ) {
     #[cfg(target_arch = "x86_64")]
     if m == 1 {
-        // The single-row micro kernels re-add the +64 bias per tile, so they
-        // only accept unshifted rows. Batches are shifted only for `rows >= 4`.
+        // Single-row kernels apply the activation sign to the weights.
         debug_assert!(!a.shifted, "single-row AVX2 matmul needs unshifted rows");
         let qp = w.q().as_ptr();
         let sp = w.scales().as_ptr();
@@ -2744,78 +2743,64 @@ unsafe fn micro_q8_avx2_1x32(
             let mut i2 = _mm256_setzero_si256();
             let mut i3 = _mm256_setzero_si256();
             if a.qmax <= 63 {
-                for kk4 in (g * GROUP / 4..(g + 1) * GROUP / 4).step_by(2) {
-                    let xva = _mm256_set1_epi32((xq.add(kk4 * 4) as *const i32).read_unaligned());
-                    let xaa = _mm256_abs_epi8(xva);
-                    let xvb =
-                        _mm256_set1_epi32((xq.add((kk4 + 1) * 4) as *const i32).read_unaligned());
-                    let xab = _mm256_abs_epi8(xvb);
-                    let wp0 = strip0.add(kk4 * 64);
-                    let p0 = _mm256_add_epi16(
-                        _mm256_maddubs_epi16(
-                            xaa,
-                            _mm256_sign_epi8(_mm256_loadu_si256(wp0 as *const __m256i), xva),
-                        ),
-                        _mm256_maddubs_epi16(
-                            xab,
-                            _mm256_sign_epi8(
-                                _mm256_loadu_si256(wp0.add(64) as *const __m256i),
-                                xvb,
-                            ),
-                        ),
-                    );
-                    let p1 = _mm256_add_epi16(
-                        _mm256_maddubs_epi16(
-                            xaa,
-                            _mm256_sign_epi8(
-                                _mm256_loadu_si256(wp0.add(32) as *const __m256i),
-                                xva,
-                            ),
-                        ),
-                        _mm256_maddubs_epi16(
-                            xab,
-                            _mm256_sign_epi8(
-                                _mm256_loadu_si256(wp0.add(96) as *const __m256i),
-                                xvb,
-                            ),
-                        ),
-                    );
-                    i0 = _mm256_add_epi32(i0, _mm256_madd_epi16(p0, ones));
-                    i1 = _mm256_add_epi32(i1, _mm256_madd_epi16(p1, ones));
-
-                    let wp1 = strip1.add(kk4 * 64);
-                    let p2 = _mm256_add_epi16(
-                        _mm256_maddubs_epi16(
-                            xaa,
-                            _mm256_sign_epi8(_mm256_loadu_si256(wp1 as *const __m256i), xva),
-                        ),
-                        _mm256_maddubs_epi16(
-                            xab,
-                            _mm256_sign_epi8(
-                                _mm256_loadu_si256(wp1.add(64) as *const __m256i),
-                                xvb,
-                            ),
-                        ),
-                    );
-                    let p3 = _mm256_add_epi16(
-                        _mm256_maddubs_epi16(
-                            xaa,
-                            _mm256_sign_epi8(
-                                _mm256_loadu_si256(wp1.add(32) as *const __m256i),
-                                xva,
-                            ),
-                        ),
-                        _mm256_maddubs_epi16(
-                            xab,
-                            _mm256_sign_epi8(
-                                _mm256_loadu_si256(wp1.add(96) as *const __m256i),
-                                xvb,
-                            ),
-                        ),
-                    );
-                    i2 = _mm256_add_epi32(i2, _mm256_madd_epi16(p2, ones));
-                    i3 = _mm256_add_epi32(i3, _mm256_madd_epi16(p3, ones));
-                }
+                const { assert!(GROUP == 32) };
+                // Each strip supplies 512 bytes per padded 32-byte group.
+                // Process two four-byte chunks together. Each word contains
+                // four products at most 63 * 127 in magnitude. Widen before
+                // accumulating more chunks, keeping all four sums in registers.
+                std::arch::asm!(
+                    ".irp off, 0, 8, 16, 24",
+                    r"vpbroadcastd ymm4, dword ptr [{x} + \off]",
+                    r"vpbroadcastd ymm5, dword ptr [{x} + \off + 4]",
+                    "vpabsb ymm6, ymm4",
+                    "vpabsb ymm7, ymm5",
+                    r"vmovdqu ymm8, [{w0} + 16 * \off + 0]",
+                    r"vmovdqu ymm9, [{w0} + 16 * \off + 64]",
+                    "vpsignb ymm8, ymm8, ymm4",
+                    "vpsignb ymm9, ymm9, ymm5",
+                    "vpmaddubsw ymm8, ymm6, ymm8",
+                    "vpmaddubsw ymm9, ymm7, ymm9",
+                    "vpaddw ymm8, ymm8, ymm9",
+                    "vpmaddwd ymm8, ymm8, {ones}",
+                    "vpaddd ymm0, ymm0, ymm8",
+                    r"vmovdqu ymm8, [{w0} + 16 * \off + 32]",
+                    r"vmovdqu ymm9, [{w0} + 16 * \off + 96]",
+                    "vpsignb ymm8, ymm8, ymm4",
+                    "vpsignb ymm9, ymm9, ymm5",
+                    "vpmaddubsw ymm8, ymm6, ymm8",
+                    "vpmaddubsw ymm9, ymm7, ymm9",
+                    "vpaddw ymm8, ymm8, ymm9",
+                    "vpmaddwd ymm8, ymm8, {ones}",
+                    "vpaddd ymm1, ymm1, ymm8",
+                    r"vmovdqu ymm8, [{w1} + 16 * \off + 0]",
+                    r"vmovdqu ymm9, [{w1} + 16 * \off + 64]",
+                    "vpsignb ymm8, ymm8, ymm4",
+                    "vpsignb ymm9, ymm9, ymm5",
+                    "vpmaddubsw ymm8, ymm6, ymm8",
+                    "vpmaddubsw ymm9, ymm7, ymm9",
+                    "vpaddw ymm8, ymm8, ymm9",
+                    "vpmaddwd ymm8, ymm8, {ones}",
+                    "vpaddd ymm2, ymm2, ymm8",
+                    r"vmovdqu ymm8, [{w1} + 16 * \off + 32]",
+                    r"vmovdqu ymm9, [{w1} + 16 * \off + 96]",
+                    "vpsignb ymm8, ymm8, ymm4",
+                    "vpsignb ymm9, ymm9, ymm5",
+                    "vpmaddubsw ymm8, ymm6, ymm8",
+                    "vpmaddubsw ymm9, ymm7, ymm9",
+                    "vpaddw ymm8, ymm8, ymm9",
+                    "vpmaddwd ymm8, ymm8, {ones}",
+                    "vpaddd ymm3, ymm3, ymm8",
+                    ".endr",
+                    x = in(reg) xq.add(g * GROUP),
+                    w0 = in(reg) strip0.add(g * GROUP * 16),
+                    w1 = in(reg) strip1.add(g * GROUP * 16),
+                    ones = in(ymm_reg) ones,
+                    inout("ymm0") i0, inout("ymm1") i1,
+                    inout("ymm2") i2, inout("ymm3") i3,
+                    out("ymm4") _, out("ymm5") _, out("ymm6") _,
+                    out("ymm7") _, out("ymm8") _, out("ymm9") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
             } else {
                 for kk4 in g * GROUP / 4..(g + 1) * GROUP / 4 {
                     let x4 = (xq.add(kk4 * 4) as *const i32).read_unaligned();
@@ -3130,6 +3115,77 @@ unsafe fn micro_q8_avx2_2x16(
     }
 }
 
+/// Add one group of four pre-biased activation rows to eight column vectors.
+/// Requires 32 readable bytes per row and a packed 32 x 16 weight strip.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot_shifted_4x16(
+    x: *const i8,
+    stride: usize,
+    weights: *const i8,
+    acc: &mut [[std::arch::x86_64::__m256i; 2]],
+) {
+    use std::arch::x86_64::_mm256_set1_epi16;
+    const { assert!(GROUP == 32) };
+    // Each weight load feeds four rows. Keep eight independent i32
+    // accumulation chains live across all eight chunks. The pairwise
+    // maddubs result fits i16 because shifted activations are at most 127.
+    unsafe {
+        std::arch::asm!(
+            ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+            r"vmovdqu ymm8, [{weights} + 16 * \off]",
+            r"vmovdqu ymm9, [{weights} + 16 * \off + 32]",
+            r"vpbroadcastd ymm10, dword ptr [{x0} + \off]",
+            "vpmaddubsw ymm11, ymm10, ymm8",
+            "vpmaddubsw ymm12, ymm10, ymm9",
+            "vpmaddwd ymm11, ymm11, {ones}",
+            "vpmaddwd ymm12, ymm12, {ones}",
+            "vpaddd ymm0, ymm0, ymm11",
+            "vpaddd ymm1, ymm1, ymm12",
+            r"vpbroadcastd ymm10, dword ptr [{x1} + \off]",
+            "vpmaddubsw ymm11, ymm10, ymm8",
+            "vpmaddubsw ymm12, ymm10, ymm9",
+            "vpmaddwd ymm11, ymm11, {ones}",
+            "vpmaddwd ymm12, ymm12, {ones}",
+            "vpaddd ymm2, ymm2, ymm11",
+            "vpaddd ymm3, ymm3, ymm12",
+            r"vpbroadcastd ymm10, dword ptr [{x2} + \off]",
+            "vpmaddubsw ymm11, ymm10, ymm8",
+            "vpmaddubsw ymm12, ymm10, ymm9",
+            "vpmaddwd ymm11, ymm11, {ones}",
+            "vpmaddwd ymm12, ymm12, {ones}",
+            "vpaddd ymm4, ymm4, ymm11",
+            "vpaddd ymm5, ymm5, ymm12",
+            r"vpbroadcastd ymm10, dword ptr [{x3} + \off]",
+            "vpmaddubsw ymm11, ymm10, ymm8",
+            "vpmaddubsw ymm12, ymm10, ymm9",
+            "vpmaddwd ymm11, ymm11, {ones}",
+            "vpmaddwd ymm12, ymm12, {ones}",
+            "vpaddd ymm6, ymm6, ymm11",
+            "vpaddd ymm7, ymm7, ymm12",
+            ".endr",
+            weights = in(reg) weights,
+            x0 = in(reg) x,
+            x1 = in(reg) x.add(stride),
+            x2 = in(reg) x.add(2 * stride),
+            x3 = in(reg) x.add(3 * stride),
+            ones = in(ymm_reg) _mm256_set1_epi16(1),
+            inout("ymm0") acc[0][0],
+            inout("ymm1") acc[0][1],
+            inout("ymm2") acc[1][0],
+            inout("ymm3") acc[1][1],
+            inout("ymm4") acc[2][0],
+            inout("ymm5") acc[2][1],
+            inout("ymm6") acc[3][0],
+            inout("ymm7") acc[3][1],
+            out("ymm8") _, out("ymm9") _, out("ymm10") _,
+            out("ymm11") _, out("ymm12") _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+}
+
 /// `R` rows x 16 columns. For seven-bit activations use
 /// sum((x + 64) * w) - 64 * sum(w), with the weight sums already packed
 /// for VNNI. The shifted bytes are in 1..=127, so each signed pair fits
@@ -3180,20 +3236,30 @@ unsafe fn micro_q8_avx2<const R: usize, const SHIFTED: bool>(
                     acc_row[0] = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
                     acc_row[1] = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
                 }
-                for kk4 in g * GROUP / 4..(g + 1) * GROUP / 4 {
-                    let wp = strip.add(kk4 * 64);
-                    let w0 = _mm256_loadu_si256(wp.cast());
-                    let w1 = _mm256_loadu_si256(wp.add(32).cast());
-                    for (r, acc_row) in iacc.iter_mut().enumerate() {
-                        let xp = xq.add(r * a.k_pad + kk4 * 4);
-                        let xv = _mm256_add_epi8(
-                            bias,
-                            _mm256_set1_epi32(xp.cast::<i32>().read_unaligned()),
-                        );
-                        let p0 = _mm256_maddubs_epi16(xv, w0);
-                        let p1 = _mm256_maddubs_epi16(xv, w1);
-                        acc_row[0] = _mm256_add_epi32(acc_row[0], _mm256_madd_epi16(p0, ones));
-                        acc_row[1] = _mm256_add_epi32(acc_row[1], _mm256_madd_epi16(p1, ones));
+                if cfg!(target_arch = "x86_64") && SHIFTED && R == 4 {
+                    #[cfg(target_arch = "x86_64")]
+                    dot_shifted_4x16(
+                        xq.add(g * GROUP),
+                        a.k_pad,
+                        strip.add(g * GROUP * 16),
+                        &mut iacc,
+                    );
+                } else {
+                    for kk4 in g * GROUP / 4..(g + 1) * GROUP / 4 {
+                        let wp = strip.add(kk4 * 64);
+                        let w0 = _mm256_loadu_si256(wp.cast());
+                        let w1 = _mm256_loadu_si256(wp.add(32).cast());
+                        for (r, acc_row) in iacc.iter_mut().enumerate() {
+                            let xp = xq.add(r * a.k_pad + kk4 * 4);
+                            let xv = _mm256_add_epi8(
+                                bias,
+                                _mm256_set1_epi32(xp.cast::<i32>().read_unaligned()),
+                            );
+                            let p0 = _mm256_maddubs_epi16(xv, w0);
+                            let p1 = _mm256_maddubs_epi16(xv, w1);
+                            acc_row[0] = _mm256_add_epi32(acc_row[0], _mm256_madd_epi16(p0, ones));
+                            acc_row[1] = _mm256_add_epi32(acc_row[1], _mm256_madd_epi16(p1, ones));
+                        }
                     }
                 }
             } else {
@@ -5770,7 +5836,7 @@ mod tests {
         }
         // Exercise both row tiles, a partial output strip, the split K loop
         // and a padded final group even on VNNI hosts with qmax=127.
-        let (m, k, n) = (7, 65 * GROUP + 1, 19);
+        let (m, k, n) = (9, 65 * GROUP + 1, 51);
         let w: Vec<f32> = (0..k * n)
             .map(|i| {
                 // Give the low and high eight columns opposite weight sums.
@@ -5815,6 +5881,22 @@ mod tests {
             );
         }
         assert_eq!(actual, expected);
+        // Force the single-row two-strip kernel even on VNNI hosts.
+        actual.fill(f32::NAN);
+        // SAFETY: same feature check and buffers as above, using only row 0.
+        unsafe {
+            matmul_q8_avx2(
+                &a,
+                &q,
+                std::ptr::null(),
+                actual.as_mut_ptr(),
+                1,
+                0,
+                q.n_blocks,
+                false,
+            );
+        }
+        assert_eq!(actual[..n], expected[..n]);
         a.shifted = true;
         for v in &mut a.q {
             *v = v.wrapping_add(64);
