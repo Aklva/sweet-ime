@@ -83,20 +83,20 @@ pub(super) fn load_or_build(
     model: &Path,
     key: u64,
     shapes: &[(usize, usize)],
-    quantize: impl FnOnce() -> Vec<Q8Matrix>,
+    quantize: impl Fn(usize) -> Q8Matrix,
 ) -> Vec<Q8Matrix> {
     let path = cache_path(dir, model, key);
     if let Some(mats) = load(&path, key, shapes) {
         return mats;
     }
-    let mats = quantize();
-    if store(&path, key, &mats).is_ok() {
+    if store(&path, key, shapes, &quantize).is_ok() {
         remove_stale(dir, model, &path);
         if let Some(mapped) = load(&path, key, shapes) {
             return mapped;
         }
     }
-    mats
+    // A missing or unwritable cache must still allow inference.
+    (0..shapes.len()).map(quantize).collect()
 }
 
 fn read_u64(map: &[u8], at: usize) -> Option<u64> {
@@ -134,7 +134,12 @@ fn align(n: usize) -> usize {
     n.div_ceil(64) * 64
 }
 
-fn store(path: &Path, key: u64, mats: &[Q8Matrix]) -> io::Result<()> {
+fn store(
+    path: &Path,
+    key: u64,
+    shapes: &[(usize, usize)],
+    quantize: impl Fn(usize) -> Q8Matrix,
+) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -152,51 +157,89 @@ fn store(path: &Path, key: u64, mats: &[Q8Matrix]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let result = write(file, key, mats).and_then(|()| std::fs::rename(&tmp, path));
+    let result = write(file, key, shapes, quantize).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
-fn write(file: File, key: u64, mats: &[Q8Matrix]) -> io::Result<()> {
-    let mut offsets = Vec::with_capacity(mats.len());
-    let mut end = align(HEADER + mats.len() * ENTRY);
-    for m in mats {
+fn write(
+    file: File,
+    key: u64,
+    shapes: &[(usize, usize)],
+    quantize: impl Fn(usize) -> Q8Matrix,
+) -> io::Result<()> {
+    // Plan the layout before packing so the cache can be written sequentially.
+    let mut offsets = Vec::with_capacity(shapes.len());
+    let mut end = align(HEADER + shapes.len() * ENTRY);
+    for &(k, n) in shapes {
+        let (weights, scales, sums) =
+            Q8Matrix::packed_bytes(k, n).ok_or_else(|| io::Error::other("matrix size overflow"))?;
         let q = end;
-        let scales = align(q + m.q_len());
-        let w_sum = align(scales + m.scales_len() * 4);
-        end = align(w_sum + m.w_sum_len() * 2);
-        offsets.push((q, scales, w_sum));
+        let sc = align(q + weights);
+        let ws = align(sc + scales);
+        end = align(ws + sums);
+        offsets.push((q, sc, ws));
     }
     let mut w = Counted {
-        w: BufWriter::new(file),
+        w: BufWriter::with_capacity(256 * 1024, file),
         pos: 0,
     };
     w.put(MAGIC)?;
     w.put(&key.to_le_bytes())?;
-    w.put(&(mats.len() as u64).to_le_bytes())?;
-    for (m, &(q, scales, w_sum)) in mats.iter().zip(&offsets) {
-        for v in [m.k(), m.n(), q, scales, w_sum] {
+    w.put(&(shapes.len() as u64).to_le_bytes())?;
+    for (&(k, n), &(q, scales, w_sum)) in shapes.iter().zip(&offsets) {
+        for v in [k, n, q, scales, w_sum] {
             w.put(&(v as u64).to_le_bytes())?;
         }
     }
-    for (m, &(q, scales, w_sum)) in mats.iter().zip(&offsets) {
-        w.pad_to(q)?;
-        let qs = m.q();
-        // SAFETY: i8 has the size and alignment of u8.
-        w.put(unsafe { std::slice::from_raw_parts(qs.as_ptr() as *const u8, qs.len()) })?;
-        w.pad_to(scales)?;
-        for s in m.scales() {
-            w.put(&s.to_le_bytes())?;
+    // Pack the next matrix while the writer drains the previous one.
+    // A rendezvous channel bounds memory to those two matrices.
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Q8Matrix>(0);
+        let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
+            for (q, scales, w_sum) in offsets {
+                let m = receiver
+                    .recv()
+                    .map_err(|_| io::Error::other("packing interrupted"))?;
+                w.pad_to(q)?;
+                let qs = m.q();
+                // SAFETY: i8 has the size and alignment of u8.
+                w.put(unsafe { std::slice::from_raw_parts(qs.as_ptr() as *const u8, qs.len()) })?;
+                w.pad_to(scales)?;
+                for s in m.scales() {
+                    w.put(&s.to_le_bytes())?;
+                }
+                w.pad_to(w_sum)?;
+                #[cfg(target_endian = "little")]
+                {
+                    let sums = m.w_sum();
+                    // SAFETY: i16 has no padding and the cache stores little-endian bytes.
+                    w.put(unsafe {
+                        std::slice::from_raw_parts(
+                            sums.as_ptr().cast(),
+                            std::mem::size_of_val(sums),
+                        )
+                    })?;
+                }
+                #[cfg(target_endian = "big")]
+                for s in m.w_sum() {
+                    w.put(&s.to_le_bytes())?;
+                }
+            }
+            w.w.flush()?;
+            w.w.into_inner().map_err(|e| e.into_error())?.sync_all()
+        })?;
+        for index in 0..shapes.len() {
+            if sender.send(quantize(index)).is_err() {
+                break;
+            }
         }
-        w.pad_to(w_sum)?;
-        for s in m.w_sum() {
-            w.put(&s.to_le_bytes())?;
-        }
-    }
-    w.w.flush()?;
-    w.w.into_inner().map_err(|e| e.into_error())?.sync_all()
+        writer
+            .join()
+            .map_err(|_| io::Error::other("cache writer panicked"))?
+    })
 }
 
 struct Counted {
@@ -241,14 +284,12 @@ fn remove_stale(dir: &Path, model: &Path, keep: &Path) {
 mod tests {
     use super::*;
 
-    fn matrices() -> Vec<Q8Matrix> {
+    fn matrix(index: usize) -> Q8Matrix {
         let w: Vec<f32> = (0..40 * 70)
             .map(|i| ((i * 7 % 23) as f32 - 11.0) / 5.0)
             .collect();
-        vec![
-            Q8Matrix::from_f32(&w, 40, 70),
-            Q8Matrix::from_f32(&w, 70, 40),
-        ]
+        let (k, n) = [(40, 70), (70, 40)][index];
+        Q8Matrix::from_f32(&w, k, n)
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -262,9 +303,11 @@ mod tests {
         let dir = temp_dir("q8cache");
         let model = Path::new("zenz model.swz");
         let shapes = [(40, 70), (70, 40)];
-        let built = load_or_build(&dir, model, 7, &shapes, matrices);
-        let cached = load_or_build(&dir, model, 7, &shapes, || panic!("the cache was not used"));
-        let fresh = matrices();
+        let built = load_or_build(&dir, model, 7, &shapes, matrix);
+        let cached = load_or_build(&dir, model, 7, &shapes, |_| {
+            panic!("the cache was not used")
+        });
+        let fresh = [matrix(0), matrix(1)];
         for m in [&built, &cached] {
             for (a, b) in m.iter().zip(&fresh) {
                 assert_eq!(a.q(), b.q());
@@ -277,14 +320,31 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_cache_still_quantizes_each_matrix() {
+        let dir = temp_dir("q8fallback");
+        // A file in place of the directory fails even under privileged CI users.
+        File::create_new(&dir).unwrap();
+        let shapes = [(40, 70), (70, 40)];
+        let built = load_or_build(&dir, Path::new("zenz.swz"), 1, &shapes, matrix);
+        std::fs::remove_file(dir).unwrap();
+        assert_eq!(built.len(), shapes.len());
+        for (index, actual) in built.iter().enumerate() {
+            let expected = matrix(index);
+            assert_eq!(actual.q(), expected.q());
+            assert_eq!(actual.scales(), expected.scales());
+            assert_eq!(actual.w_sum(), expected.w_sum());
+        }
+    }
+
+    #[test]
     fn a_new_model_replaces_the_old_cache() {
         let dir = temp_dir("q8stale");
         let model = Path::new("zenz.swz");
         let shapes = [(40, 70), (70, 40)];
         // Another process still maps the old cache.
-        let old = load_or_build(&dir, model, 1, &shapes, matrices);
-        load_or_build(&dir, model, 2, &shapes, matrices);
-        assert_eq!(old[0].q(), matrices()[0].q());
+        let old = load_or_build(&dir, model, 1, &shapes, matrix);
+        load_or_build(&dir, model, 2, &shapes, matrix);
+        assert_eq!(old[0].q(), matrix(0).q());
         assert!(load(&cache_path(&dir, model, 2), 2, &shapes).is_some());
         assert!(load(&cache_path(&dir, model, 2), 1, &shapes).is_none());
         assert!(load(&cache_path(&dir, model, 2), 2, &[(40, 70)]).is_none());

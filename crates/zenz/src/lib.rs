@@ -2999,8 +2999,7 @@ mod tests {
         let prompt = Zenz::prompt("きょうははしをわたる", "先ほどから");
         let candidates = ["今日は橋を渡る", "今日は箸を渡る"].map(str::to_owned);
         let want = plain.score_candidates(&prompt, &candidates, true);
-        // The first load quantizes, writes the cache and maps the model
-        // again; the second maps the cache it wrote.
+        // The first load builds the cache. The second reuses it.
         for round in ["built", "mapped"] {
             let zenz = Zenz::load_cached(path, &cache).unwrap();
             let got = zenz.score_candidates(&prompt, &candidates, true);

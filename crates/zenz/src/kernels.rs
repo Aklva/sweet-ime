@@ -352,6 +352,17 @@ impl Q8Matrix {
         self.q()[j / 16 * self.k_pad * 16 + packed_index(kk, j % 16)]
     }
 
+    /// Byte counts for the three sections of a packed matrix.
+    pub(crate) fn packed_bytes(k: usize, n: usize) -> Option<(usize, usize, usize)> {
+        let blocks = n.div_ceil(16);
+        let k_pad = padded_k(k);
+        Some((
+            blocks.checked_mul(k_pad)?.checked_mul(16)?,
+            blocks.checked_mul(16 * 4)?,
+            blocks.checked_mul(k_pad / GROUP)?.checked_mul(16 * 2)?,
+        ))
+    }
+
     /// A matrix stored in `map` at the given byte offsets, or `None` if it
     /// does not fit.
     pub fn mapped(
@@ -364,9 +375,7 @@ impl Q8Matrix {
     ) -> Option<Self> {
         let n_blocks = n.div_ceil(16);
         let k_pad = padded_k(k);
-        let q_len = n_blocks.checked_mul(k_pad)?.checked_mul(16)?;
-        let s_len = n_blocks.checked_mul(16 * 4)?;
-        let ws_len = n_blocks.checked_mul(k_pad / GROUP)?.checked_mul(16 * 2)?;
+        let (q_len, s_len, ws_len) = Self::packed_bytes(k, n)?;
         let fits =
             |off: usize, len: usize| off.checked_add(len).is_some_and(|end| end <= map.len());
         (fits(q, q_len)
