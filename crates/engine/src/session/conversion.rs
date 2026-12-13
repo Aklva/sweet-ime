@@ -481,7 +481,9 @@ impl Session {
         let cur = &cv.segs[focus].reading;
         let cur_chars = cur.chars().count() as isize;
         let total_after = kana[start..].chars().count() as isize;
-        let new_len = (cur_chars + delta).clamp(1, total_after) as usize;
+        // `clamp` panics when min > max, so an empty last segment must not
+        // make the upper bound 0.
+        let new_len = (cur_chars + delta).clamp(1, total_after.max(1)) as usize;
         if new_len as isize == cur_chars {
             return;
         }
