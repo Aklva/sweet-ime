@@ -1218,7 +1218,7 @@ impl Zenz {
         } else if prompt_cache_len > 0 && cache.len() >= prompt_cache_len && !cancelled() {
             let keep_out = (cache.len() - prompt_cache_len).min(out.len()).min(96);
             cache.truncate(prompt_cache_len + keep_out);
-            cache.trim_to(64 * self.model.cfg.n_embd);
+            cache.trim_excess(self.model.cfg.kv_dim());
             let mut cached_tokens = Vec::with_capacity(prompt_cache_len + keep_out);
             cached_tokens.extend_from_slice(&ids[..prompt_cache_len]);
             cached_tokens.extend_from_slice(&out[..keep_out]);
@@ -1557,7 +1557,7 @@ impl Zenz {
         } else if !cache.is_empty() && !sweet_engine::cancel::is_cancelled() {
             let cached_len = cache.len().min(p);
             cache.truncate(cached_len);
-            cache.trim_to(64 * self.model.cfg.n_embd);
+            cache.trim_excess(self.model.cfg.kv_dim());
             let has_full_prompt = cached_len >= prompt_len;
             *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
                 tokens: ids[..cached_len].to_vec(),

@@ -41,26 +41,22 @@ struct ForwardScratch {
 }
 
 impl ForwardScratch {
-    fn trim(&mut self, e: usize, fc_out: usize, vsz: usize) {
-        let trim_buf = |buf: &mut Vec<f32>, cap: usize| {
+    fn trim(&mut self, e: usize, n_ff: usize, projection_width: usize) {
+        // Retain space for short conversions. Longer batches can use
+        // the full workspace until their final projection is consumed.
+        const RETAINED_ROWS: usize = 64;
+        let trim_buf = |buf: &mut Vec<f32>, width: usize| {
+            let cap = RETAINED_ROWS * width;
             if buf.capacity() > cap {
-                buf.clear();
+                buf.truncate(cap);
                 buf.shrink_to(cap);
             }
         };
-        let row_cap = 128 * e;
-        trim_buf(&mut self.x, row_cap);
-        trim_buf(&mut self.projection, 128 * (3 * e).max(fc_out).max(vsz));
-        if e == 0 {
-            self.act.0.get_mut().trim(0, 0);
-            self.ff_act.0.get_mut().trim(0, 0);
-        } else {
-            let e_s = 128 * (e / GROUP).max(1);
-            self.act.0.get_mut().trim(128 * e, e_s);
-            self.ff_act
-                .0
-                .get_mut()
-                .trim(128 * fc_out, 128 * (fc_out / GROUP).max(1));
+        trim_buf(&mut self.x, e);
+        trim_buf(&mut self.projection, projection_width);
+        for (buffer, width) in [(&mut self.act, e), (&mut self.ff_act, n_ff)] {
+            let groups = RETAINED_ROWS * width.div_ceil(GROUP);
+            buffer.0.get_mut().trim(groups * GROUP, groups);
         }
         if self.anc_data.capacity() > 4096 {
             self.anc_data.clear();
@@ -260,11 +256,27 @@ impl KvCache {
         self.len = len;
     }
 
-    pub(crate) fn trim_to(&mut self, max_elems: usize) {
+    fn extend_for_forward(&mut self, rows: usize, width: usize) {
+        let required = rows.checked_mul(width).expect("kv cache length overflow");
+        // Leave room for incremental decoding without doubling all K/V
+        // allocations when a single token crosses a capacity boundary.
+        let growth = rows.div_ceil(16).next_power_of_two().max(16);
+        let target = rows.next_multiple_of(growth).saturating_mul(width);
         for buf in self.k.iter_mut().chain(self.v.iter_mut()) {
-            let cap = max_elems.max(buf.len());
-            if buf.capacity() > cap * 2 {
-                buf.shrink_to(cap);
+            if rows > 48 && required > buf.capacity() {
+                buf.reserve_exact(target - buf.len());
+            }
+            buf.resize(required, 0.0);
+        }
+    }
+
+    pub(crate) fn trim_excess(&mut self, width: usize) {
+        // Shrink only after a substantial drop in prefix length. A small
+        // margin avoids reallocating on the next keystroke.
+        let target = (self.len + 8).max(48) * width;
+        for buf in self.k.iter_mut().chain(self.v.iter_mut()) {
+            if buf.capacity() > target + 32.max(self.len / 8) * width {
+                buf.shrink_to(target);
             }
         }
     }
@@ -645,11 +657,7 @@ impl Model {
 
             let save_n = save_kv_prefix.min(t);
             if save_n > 0 {
-                let new_kv_elems = (past + save_n) * kv_dim;
-                for li in 0..self.cfg.n_layer {
-                    cache.k[li].resize(new_kv_elems, 0.0);
-                    cache.v[li].resize(new_kv_elems, 0.0);
-                }
+                cache.extend_for_forward(past + save_n, kv_dim);
             }
             type KvLayerView<'a> = (&'a [f32], &'a [f32], SendMutPtr<f32>, SendMutPtr<f32>);
             let kv_views: Vec<KvLayerView<'_>> = cache
@@ -1213,7 +1221,7 @@ impl Model {
         if sweet_engine::system_load::state().high_memory {
             scratch.trim(0, 0, 0);
         } else {
-            scratch.trim(e, fc_out, vsz);
+            scratch.trim(e, n_ff, qkv_dim.max(fc_out).max(vsz));
         }
         let mut slot = FORWARD_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
@@ -1262,6 +1270,27 @@ pub(crate) fn log_prob_at_max(logits: &[f32], max_val: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{KvCache, gelu_new};
+
+    #[test]
+    fn kv_cache_releases_spare_capacity_and_preserves_the_prefix() {
+        let mut cache = KvCache {
+            k: vec![vec![1.0; 128 * 4]],
+            v: vec![vec![2.0; 128 * 4]],
+            len: 128,
+        };
+        cache.extend_for_forward(129, 4);
+        cache.len = 129;
+        for buf in [&cache.k[0], &cache.v[0]] {
+            assert!(buf.capacity() < 256 * 4);
+            assert_eq!(&buf[128 * 4..], &[0.0; 4]);
+        }
+        cache.truncate(8);
+        cache.trim_excess(4);
+        assert_eq!(cache.k[0], [1.0; 32]);
+        assert_eq!(cache.v[0], [2.0; 32]);
+        assert!(cache.k[0].capacity() < 128 * 4);
+        assert!(cache.v[0].capacity() < 128 * 4);
+    }
 
     #[test]
     fn kv_cache_truncate_handles_empty_and_larger_lengths() {
