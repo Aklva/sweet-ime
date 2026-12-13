@@ -292,6 +292,82 @@ fn rd_u16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
 }
 
+// FST v3 stores the masked CRC32C of everything except its last four bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+fn masked_crc32c(bytes: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    // Independent chains hide the latency of CRC32. To concatenate two
+    // lanes, advance the first remainder by LANE zero bytes, then XOR the
+    // second remainder (computed with zero initial state).
+    const LANE: usize = 1024;
+    static SHIFT: [[u32; 256]; 4] = {
+        let mut table = [[0; 256]; 4];
+        let mut bit = 0;
+        while bit < 32 {
+            let mut x = 1u32 << bit;
+            let mut i = 0;
+            while i < LANE * 8 {
+                x = (x >> 1) ^ if x & 1 != 0 { 0x82f63b78 } else { 0 };
+                i += 1;
+            }
+            let base = 1 << (bit % 8);
+            let mut j = 0;
+            while j < base {
+                table[bit / 8][base + j] = table[bit / 8][j] ^ x;
+                j += 1;
+            }
+            bit += 1;
+        }
+        table
+    };
+    let shift = |crc: u64| {
+        let [a, b, c, d] = (crc as u32).to_le_bytes();
+        u64::from(
+            SHIFT[0][a as usize]
+                ^ SHIFT[1][b as usize]
+                ^ SHIFT[2][c as usize]
+                ^ SHIFT[3][d as usize],
+        )
+    };
+    let mut crc = u32::MAX as u64;
+    let (blocks, rest) = bytes.as_chunks::<{ LANE * 3 }>();
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        let (mut b, mut c) = (0, 0);
+        for i in 0..LANE / 8 {
+            crc = _mm_crc32_u64(crc, u64::from_le_bytes(words[i]));
+            b = _mm_crc32_u64(b, u64::from_le_bytes(words[i + LANE / 8]));
+            c = _mm_crc32_u64(c, u64::from_le_bytes(words[i + LANE / 4]));
+        }
+        crc = shift(shift(crc) ^ b) ^ c;
+    }
+    let (words, tail) = rest.as_chunks::<8>();
+    for &word in words {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(word));
+    }
+    let mut crc = crc as u32;
+    for &byte in tail {
+        crc = _mm_crc32_u8(crc, byte);
+    }
+    (!crc).rotate_right(15).wrapping_add(0xa282ead8)
+}
+
+fn verify_index(index: &fst::Map<&[u8]>) -> io::Result<()> {
+    let raw = index.as_fst();
+    #[cfg(target_arch = "x86_64")]
+    if rd_u64(raw.as_bytes(), 0) == 3 && is_x86_feature_detected!("sse4.2") {
+        let bytes = raw.as_bytes();
+        let end = bytes.len() - 4;
+        // SAFETY: CPU support checked above.
+        if unsafe { masked_crc32c(&bytes[..end]) } == rd_u32(bytes, end) {
+            return Ok(());
+        }
+        return Err(invalid("dictionary index checksum mismatch"));
+    }
+    raw.verify().map_err(|e| invalid(&e.to_string()))
+}
+
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
@@ -398,10 +474,7 @@ impl Dictionary {
         .ok();
         let checked = fst::Map::new(validation.as_deref().unwrap_or(fst_bytes))
             .map_err(|e| invalid(&e.to_string()))?;
-        checked
-            .as_fst()
-            .verify()
-            .map_err(|e| invalid(&e.to_string()))?;
+        verify_index(&checked)?;
         if lexicon {
             // The CRC does not cover node addresses. Walk every key so a
             // crafted lexicon panics here (caught) instead of during a lookup
@@ -1067,6 +1140,23 @@ fn write_dictionary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_verification_matches_fst_for_large_and_damaged_maps() {
+        let mut builder = fst::MapBuilder::memory();
+        for i in 0..4096u64 {
+            builder.insert(i.to_be_bytes(), i * i).unwrap();
+        }
+        let mut bytes = builder.into_inner().unwrap();
+        assert!(bytes.len() > 6144);
+        for offset in [17, 1024, 2048, 3072, bytes.len() - 1] {
+            for _ in 0..2 {
+                let map = fst::Map::new(bytes.as_slice()).unwrap();
+                assert_eq!(verify_index(&map).is_ok(), map.as_fst().verify().is_ok());
+                bytes[offset] ^= 1;
+            }
+        }
+    }
 
     #[test]
     fn rejects_an_old_dictionary_index_version() {
