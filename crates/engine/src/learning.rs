@@ -27,7 +27,7 @@ pub struct Learned {
 
 #[derive(Default)]
 pub struct UserHistory {
-    entries: BTreeMap<String, Vec<Learned>>,
+    entries: BTreeMap<Box<str>, Vec<Learned>>,
     /// Total number of `Learned` items across all readings.
     total_entries: usize,
     max_reading_len: usize,
@@ -195,9 +195,16 @@ impl UserHistory {
         self.max_reading_len = 0;
         self.max_len_by_first.clear();
         for (reading, e) in text.lines().filter_map(parse_line) {
-            self.entries.entry(reading.to_string()).or_default().push(e);
+            self.entries
+                .entry(reading.into())
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(e);
         }
+        drop(text);
         for v in self.entries.values_mut() {
+            if v.len() == 1 {
+                continue;
+            }
             // Sort once per reading, deduplicate surfaces in O(N), then keep at
             // most MAX_PER_READING newest items.
             v.sort_by_key(|a| std::cmp::Reverse(a.last));
@@ -273,7 +280,10 @@ impl UserHistory {
             let entry = self.max_len_by_first.entry(first).or_insert(0);
             *entry = (*entry).max(reading.len());
         }
-        let v = self.entries.entry(reading.to_string()).or_default();
+        let v = self
+            .entries
+            .entry(reading.into())
+            .or_insert_with(|| Vec::with_capacity(1));
         let before = v.len();
         v.retain(|x| x.surface != e.surface);
         // Newest first; on equal timestamps the just-inserted entry wins
@@ -337,8 +347,8 @@ impl UserHistory {
             return;
         }
         let mut all: Vec<u64> = self.entries.values().flatten().map(|e| e.last).collect();
-        all.sort_unstable();
-        let cutoff = all[n - MAX_ENTRIES];
+        let cutoff = *all.select_nth_unstable(n - MAX_ENTRIES).1;
+        drop(all);
         for v in self.entries.values_mut() {
             v.retain(|e| e.last >= cutoff);
         }
@@ -347,20 +357,25 @@ impl UserHistory {
         // whole readings until the count fits.
         let mut n: usize = self.entries.values().map(Vec::len).sum();
         if n > MAX_ENTRIES {
-            let mut keys: Vec<(u64, String)> = self
+            // Preserve the original timestamp and reading tie-break without
+            // copying every key. Only the final boundary must outlive the scan.
+            let mut keys: Vec<_> = self
                 .entries
                 .iter()
-                .map(|(reading, v)| (v.first().map_or(0, |e| e.last), reading.clone()))
+                .map(|(reading, v)| (v[0].last, reading.as_ref(), v.len()))
                 .collect();
             keys.sort_unstable();
-            for (_, reading) in keys {
+            let mut boundary = None;
+            for (last, reading, len) in keys {
+                n -= len;
                 if n <= MAX_ENTRIES {
+                    boundary = Some((last, reading.to_owned()));
                     break;
                 }
-                if let Some(v) = self.entries.get(&reading) {
-                    n -= v.len();
-                    self.entries.remove(&reading);
-                }
+            }
+            if let Some((last, key)) = boundary {
+                self.entries
+                    .retain(|reading, v| (v[0].last, reading.as_ref()) > (last, key.as_str()));
             }
         }
         self.rebuild_stats();
@@ -398,7 +413,7 @@ impl UserHistory {
         let mut v: Vec<(String, Learned)> = self
             .entries
             .iter()
-            .flat_map(|(r, es)| es.iter().map(move |e| (r.clone(), e.clone())))
+            .flat_map(|(r, es)| es.iter().map(move |e| (r.to_string(), e.clone())))
             .collect();
         v.sort_by_key(|a| std::cmp::Reverse(a.1.last));
         v
@@ -468,7 +483,7 @@ impl UserHistory {
                 std::ops::Bound::Unbounded,
             ))
             .take_while(|(r, _)| r.starts_with(prefix))
-            .flat_map(|(r, es)| es.iter().map(move |e| (r.as_str(), e)))
+            .flat_map(|(r, es)| es.iter().map(move |e| (r.as_ref(), e)))
             .collect();
         v.sort_by_key(|a| std::cmp::Reverse(a.1.last));
         v
@@ -524,6 +539,26 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert!(seen.iter().all(|(l, _)| *l == "きしゃ".len()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_breaks_timestamp_ties_by_reading() {
+        let mut h = UserHistory::new();
+        for i in 0..MAX_ENTRIES + 2 {
+            h.insert(
+                &format!("key{i:05}"),
+                Learned {
+                    surface: "word".into(),
+                    lid: 1,
+                    rid: 1,
+                    count: 1,
+                    last: 42,
+                },
+            );
+        }
+        h.evict();
+        assert_eq!(h.len(), MAX_ENTRIES);
+        assert_eq!(h.entries.first_key_value().unwrap().0.as_ref(), "key00002");
     }
 
     #[test]

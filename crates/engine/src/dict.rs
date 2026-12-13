@@ -386,15 +386,28 @@ impl Dictionary {
         if !valid_root || usize::try_from(rd_u64(fst_bytes, fst_len - footer)).is_err() {
             return Err(invalid("invalid dictionary index footer"));
         }
-        let fst = fst::Map::new(Bytes(map.clone(), fst_off, fst_len))
+        // Verification touches the entire index. Use a temporary view so only
+        // pages needed for lookups stay resident in each host process.
+        // SAFETY: same read-only file and checked section as above.
+        let validation = unsafe {
+            memmap2::MmapOptions::new()
+                .offset(fst_off as u64)
+                .len(fst_len)
+                .map(&file)
+        }
+        .ok();
+        let checked = fst::Map::new(validation.as_deref().unwrap_or(fst_bytes))
             .map_err(|e| invalid(&e.to_string()))?;
-        fst.as_fst().verify().map_err(|e| invalid(&e.to_string()))?;
+        checked
+            .as_fst()
+            .verify()
+            .map_err(|e| invalid(&e.to_string()))?;
         if lexicon {
             // The CRC does not cover node addresses. Walk every key so a
             // crafted lexicon panics here (caught) instead of during a lookup
             // in the host process.
             let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut stream = fst.stream();
+                let mut stream = checked.stream();
                 let mut count = 0usize;
                 while let Some((key, _)) = stream.next() {
                     count += 1;
@@ -409,6 +422,9 @@ impl Dictionary {
                 return Err(invalid("invalid dictionary index"));
             }
         }
+        drop(validation);
+        let fst = fst::Map::new(Bytes(map.clone(), fst_off, fst_len))
+            .map_err(|e| invalid(&e.to_string()))?;
         let mut pos_meta = Vec::with_capacity(dim);
         let feat_offs: Box<[u32]> = if feat_off != 0 {
             let mut offs = Vec::with_capacity(dim + 1);
@@ -1002,12 +1018,12 @@ fn write_dictionary(
     let str_off = align(ent_off + ent_bytes.len());
     let conn_off = align(str_off + strings.len());
 
-    let matrix_len = matrix.map_or(0, <[i16]>::len);
-    let mut buf: Vec<u8> = Vec::with_capacity(conn_off + matrix_len * 2 + dim);
-    buf.extend_from_slice(magic);
-    buf.extend_from_slice(&dim_u32.to_le_bytes());
-    buf.extend_from_slice(&unk_id.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
+    let feat_off = conn_off + matrix.map_or(0, |m| m.len() * 2 + dim);
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(magic);
+    header.extend_from_slice(&dim_u32.to_le_bytes());
+    header.extend_from_slice(&unk_id.to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
     for v in [
         fst_off,
         fst_bytes.len(),
@@ -1016,32 +1032,36 @@ fn write_dictionary(
         str_off,
         strings.len(),
         if matrix.is_some() { conn_off } else { 0 },
+        feat_off,
     ] {
-        buf.extend_from_slice(&(v as u64).to_le_bytes());
+        header.extend_from_slice(&(v as u64).to_le_bytes());
     }
-    buf.resize(HEADER_LEN, 0);
-    buf.extend_from_slice(&fst_bytes);
-    buf.resize(ent_off, 0);
-    buf.extend_from_slice(&ent_bytes);
-    buf.resize(str_off, 0);
-    buf.extend_from_slice(&strings);
-    buf.resize(conn_off, 0);
-    if let Some(matrix) = matrix {
-        for c in matrix {
-            buf.extend_from_slice(&c.to_le_bytes());
-        }
-        for f in pos_features {
-            buf.push(PosClass::classify(f) as u8);
-        }
-    }
-    let feat_off = buf.len();
+    debug_assert_eq!(header.len(), HEADER_LEN);
+    // Validate all feature lengths before writing any part of the file.
+    let mut features = Vec::new();
     for f in pos_features {
         let flen = u16::try_from(f.len()).map_err(|_| invalid("POS feature string too long"))?;
-        buf.extend_from_slice(&flen.to_le_bytes());
-        buf.extend_from_slice(f.as_bytes());
+        features.extend_from_slice(&flen.to_le_bytes());
+        features.extend_from_slice(f.as_bytes());
     }
-    buf[72..80].copy_from_slice(&(feat_off as u64).to_le_bytes());
-    out.write_all(&buf)
+
+    // Stream aligned sections without allocating another dictionary-sized buffer.
+    let mut writer = io::BufWriter::new(out);
+    writer.write_all(&header)?;
+    for section in [fst_bytes, ent_bytes, strings] {
+        writer.write_all(&section)?;
+        writer.write_all(&[0; 7][..align(section.len()) - section.len()])?;
+    }
+    if let Some(matrix) = matrix {
+        for cost in matrix {
+            writer.write_all(&cost.to_le_bytes())?;
+        }
+        for f in pos_features {
+            writer.write_all(&[PosClass::classify(f) as u8])?;
+        }
+    }
+    writer.write_all(&features)?;
+    writer.flush()
 }
 
 #[cfg(test)]

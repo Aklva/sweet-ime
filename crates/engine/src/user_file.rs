@@ -95,7 +95,8 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
 /// The text of a user file, decrypted if needed.
 pub fn read(path: &Path) -> io::Result<String> {
     let file = open_regular(path)?;
-    let mut bytes = Vec::new();
+    let size = file.metadata()?.len().min(MAX_USER_FILE_BYTES);
+    let mut bytes = Vec::with_capacity(size as usize + 1);
     file.take(MAX_USER_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_USER_FILE_BYTES {
         return Err(io::Error::new(
@@ -103,7 +104,11 @@ pub fn read(path: &Path) -> io::Result<String> {
             "the user file is larger than 8 MiB",
         ));
     }
-    decode(&bytes)
+    if is_encrypted_bytes(&bytes) {
+        decode(&bytes)
+    } else {
+        utf8(bytes)
+    }
 }
 
 /// The text of user file contents, decrypted if needed. Plain text must be
@@ -114,6 +119,10 @@ pub fn decode(bytes: &[u8]) -> io::Result<String> {
     } else {
         bytes.to_vec()
     };
+    utf8(plain)
+}
+
+fn utf8(plain: Vec<u8>) -> io::Result<String> {
     String::from_utf8(plain)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the file is not UTF-8"))
 }
