@@ -66,7 +66,7 @@ Mozc `evaluation.tsv`（397 件）では、ラティスのみ **76.8%** に対�
 
 ## sweet-server（karukan-server 互換の HTTP サーバー）
 
-IME 以外のプログラム（SKK クライアントなど）から Sweet IME の変換を使うためのサーバーです。[karukan](https://github.com/togatoga/karukan) の karukan-server と同じ API を話すので、karukan-server のクライアントはそのまま使えます。[goda-skk.vim](https://github.com/Shougo/goda-skk.vim) には sweet-server 用の `dictionary/sweet` があります（`sweet.New(sweet.Params{})` で `127.0.0.1:3000` に接続します）。学習はせず、受け取った読みや文章はログに残しません。
+IME 以外のプログラム（SKK クライアントなど）から Sweet IME の変換を使うためのサーバーです。[karukan](https://github.com/togatoga/karukan) の karukan-server と同じ API を話すので、karukan-server のクライアントはそのまま使えます。[goda-skk.vim](https://github.com/Shougo/goda-skk.vim) からの使い方（設定、インストール用のスクリプト、候補の並べ替え）は、goda-skk.vim のヘルプ `:help goda-skk-sweet`（[doc/goda_skk.txt](https://github.com/Shougo/goda-skk.vim/blob/main/doc/goda_skk.txt)）を見てください。学習はせず、受け取った読みや文章はログに残しません。
 
 ### ログイン時に起動
 
