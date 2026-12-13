@@ -139,8 +139,9 @@ fn valid_reading(reading: &str) -> bool {
 #[derive(Default)]
 pub struct UserDictionary {
     words: Vec<UserWord>,
-    /// reading -> indices into `words`.
-    index: HashMap<String, Vec<usize>>,
+    /// Head of each reading's chain of word indices, in file order.
+    index: HashMap<Box<str>, usize>,
+    next: Vec<usize>,
     max_reading_len: usize,
     path: Option<PathBuf>,
     mtime: Option<SystemTime>,
@@ -240,8 +241,12 @@ impl UserDictionary {
         } else {
             String::new()
         };
-        self.words.clear();
+        self.words = Vec::new();
+        self.index = HashMap::new();
+        self.next = Vec::new();
         self.parse_into(&text);
+        drop(text);
+        self.words.shrink_to_fit();
         self.rebuild_index();
         self.mtime = mtime;
         Ok(())
@@ -258,14 +263,14 @@ impl UserDictionary {
     /// Parses TSV lines, skipping comments, malformed rows and duplicates.
     /// Returns how many words were added.
     fn parse_into(&mut self, text: &str) -> usize {
-        // A HashSet keeps loading linear; `self.contains` over every word
-        // would be O(n²) and runs in every host process at startup.
-        let mut seen: std::collections::HashSet<(String, String)> = self
+        use std::borrow::Cow;
+        // Borrow unchanged keys and discard repeated rows as we read them.
+        let mut seen: std::collections::HashSet<(Cow<'_, str>, &str)> = self
             .words
             .iter()
-            .map(|w| (w.reading.clone(), w.surface.clone()))
+            .map(|w| (Cow::Borrowed(w.reading.as_str()), w.surface.as_str()))
             .collect();
-        let mut added = 0;
+        let mut added = Vec::new();
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             if line.trim().is_empty() || line.starts_with('#') || line.starts_with('!') {
@@ -283,14 +288,26 @@ impl UserDictionary {
                 pos: canonical_pos(pos).to_string(),
                 comment: comment.trim().to_string(),
             };
-            if Self::check(&word).is_ok()
-                && seen.insert((word.reading.clone(), word.surface.clone()))
-            {
-                self.words.push(word);
-                added += 1;
+            if Self::check(&word).is_err() {
+                continue;
+            }
+            let key = if word.reading == reading {
+                Cow::Borrowed(reading)
+            } else {
+                Cow::Owned(word.reading.clone())
+            };
+            if seen.insert((key, surface.trim())) {
+                added.push(word);
             }
         }
-        added
+        drop(seen);
+        let count = added.len();
+        if self.words.is_empty() {
+            self.words = added;
+        } else {
+            self.words.extend(added);
+        }
+        count
     }
 
     fn contains(&self, reading: &str, surface: &str) -> bool {
@@ -301,10 +318,16 @@ impl UserDictionary {
 
     fn rebuild_index(&mut self) {
         self.index.clear();
+        self.next.clear();
+        self.next.resize(self.words.len(), usize::MAX);
         self.max_reading_len = 0;
-        for (i, w) in self.words.iter().enumerate() {
+        for (i, w) in self.words.iter().enumerate().rev() {
             self.max_reading_len = self.max_reading_len.max(w.reading.len());
-            self.index.entry(w.reading.clone()).or_default().push(i);
+            if let Some(head) = self.index.get_mut(w.reading.as_str()) {
+                self.next[i] = std::mem::replace(head, i);
+            } else {
+                self.index.insert(w.reading.as_str().into(), i);
+            }
         }
     }
 
@@ -464,7 +487,11 @@ impl UserDictionary {
             } else {
                 s.push_str(&w.reading);
             }
-            s.push_str(&format!("\t{}\t{}\t{}\n", w.surface, w.pos, w.comment));
+            for field in [&w.surface, &w.pos, &w.comment] {
+                s.push('\t');
+                s.push_str(field);
+            }
+            s.push('\n');
         }
         s
     }
@@ -480,11 +507,11 @@ impl UserDictionary {
 
     /// Words with exactly `reading`.
     pub fn lookup(&self, reading: &str) -> impl Iterator<Item = &UserWord> {
-        self.index
-            .get(reading)
-            .into_iter()
-            .flatten()
-            .map(|&i| &self.words[i])
+        std::iter::successors(self.index.get(reading).copied(), |&i| {
+            let next = self.next[i];
+            (next != usize::MAX).then_some(next)
+        })
+        .map(|i| &self.words[i])
     }
 
     /// Calls `f(len_bytes, word)` for words whose reading is a prefix of `text`.
@@ -518,6 +545,25 @@ impl UserDictionary {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lookup_preserves_interleaved_order_after_import_and_removal() {
+        let mut dict = UserDictionary::new();
+        assert_eq!(
+            dict.import("あお\t青\nあか\t赤\nアオ\t蒼\nあお\t 青 ")
+                .unwrap(),
+            3
+        );
+        assert_eq!(dict.import("アオ\t蒼\nあお\t碧").unwrap(), 1);
+        let surfaces = |dict: &UserDictionary| {
+            dict.lookup("あお")
+                .map(|w| w.surface.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(surfaces(&dict), ["青", "蒼", "碧"]);
+        dict.remove(0).unwrap();
+        assert_eq!(surfaces(&dict), ["蒼", "碧"]);
+    }
+
     use super::*;
 
     #[test]
