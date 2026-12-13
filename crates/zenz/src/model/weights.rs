@@ -863,36 +863,38 @@ impl Model {
                 layers.push(layer_from(&rs));
             }
             let key = cache.map(|_| q8cache::key(&file, &map, 16 + hl));
-            let map_len = map.len();
-            let mut store = Store::Mapped {
+            let store = Store::Mapped {
                 map,
                 offset: off,
                 len: n,
             };
-            let mut quantized = false;
-            let q8 = cache.zip(key).map(|(dir, key)| {
-                q8cache::load_or_build(dir, path, key, &Self::q8_shapes(&cfg), || {
-                    quantized = true;
-                    Self::quantize(&cfg, store.data(), &wte_t, &layers)
-                })
-            });
-            if quantized {
-                // Quantizing read every weight, and those pages stay counted
-                // against this process (Android's PSS, the Windows working set)
-                // while the mapping lives. Conversion reads only part of the
-                // file, so map it again to drop the rest.
-                // SAFETY: as above, the file is read-only and must not change.
-                if let Ok(fresh) = unsafe { memmap2::Mmap::map(&file) }
-                    && fresh.len() == map_len
-                {
-                    store = Store::Mapped {
-                        map: Arc::new(fresh),
-                        offset: off,
-                        len: n,
-                    };
+            let shapes = Self::q8_shapes(&cfg);
+            let ranges: Vec<_> = Self::matrix_ranges(&wte_t, &layers).collect();
+            let quantize = |index: usize| {
+                let range = ranges[index];
+                let (k, cols) = shapes[index];
+                // Touch the F32 pages through a short-lived view so they leave
+                // the working set as soon as this matrix has been packed.
+                let mut view = memmap2::MmapOptions::new();
+                view.offset((off + range.start * 4) as u64)
+                    .len(range.len() * 4);
+                // SAFETY: read-only file as above. The tensor and F32 section
+                // bounds were validated before building the list of ranges.
+                if let Ok(mapped) = unsafe { view.map(&file) } {
+                    // SAFETY: the offset is a multiple of four and the mapping
+                    // covers exactly range.len() aligned F32 elements.
+                    let data =
+                        unsafe { std::slice::from_raw_parts(mapped.as_ptr().cast(), range.len()) };
+                    Q8Matrix::from_f32(data, k, cols)
+                } else {
+                    Q8Matrix::from_f32(&store.data()[range.clone()], k, cols)
                 }
-            }
-            let model = Self::build_q8(cfg, store, wte, wte_t, wpe, layers, lnf_w, lnf_b, q8);
+            };
+            let q8 = match cache.zip(key) {
+                Some((dir, key)) => q8cache::load_or_build(dir, path, key, &shapes, quantize),
+                None => (0..shapes.len()).map(quantize).collect(),
+            };
+            let model = Self::build_q8(cfg, store, wte, wte_t, wpe, layers, lnf_w, lnf_b, Some(q8));
             return Ok((model, vocab, merges));
         }
 

@@ -32,11 +32,8 @@ impl<T> TeamCell<T> {
 #[derive(Default)]
 struct ForwardScratch {
     x: Vec<f32>,
-    qkv: Vec<f32>,
-    ff: Vec<f32>,
-    logits: Vec<f32>,
+    projection: Vec<f32>,
     act: TeamCell<QuantizedRows>,
-    att_act: TeamCell<QuantizedRows>,
     ff_act: TeamCell<QuantizedRows>,
     anc_data: Vec<usize>,
     anc_ranges: Vec<(usize, usize)>,
@@ -44,30 +41,22 @@ struct ForwardScratch {
 }
 
 impl ForwardScratch {
-    fn trim(&mut self, e: usize, fc_out: usize, vsz: usize) {
-        let trim_buf = |buf: &mut Vec<f32>, cap: usize| {
+    fn trim(&mut self, e: usize, n_ff: usize, projection_width: usize) {
+        // Retain space for short conversions. Longer batches can use
+        // the full workspace until their final projection is consumed.
+        const RETAINED_ROWS: usize = 64;
+        let trim_buf = |buf: &mut Vec<f32>, width: usize| {
+            let cap = RETAINED_ROWS * width;
             if buf.capacity() > cap {
-                buf.clear();
+                buf.truncate(cap);
                 buf.shrink_to(cap);
             }
         };
-        let row_cap = 128 * e;
-        trim_buf(&mut self.x, row_cap);
-        trim_buf(&mut self.qkv, 128 * 3 * e);
-        trim_buf(&mut self.ff, 128 * fc_out);
-        trim_buf(&mut self.logits, 128 * vsz);
-        if e == 0 {
-            self.act.0.get_mut().trim(0, 0);
-            self.att_act.0.get_mut().trim(0, 0);
-            self.ff_act.0.get_mut().trim(0, 0);
-        } else {
-            let e_s = 128 * (e / GROUP).max(1);
-            self.act.0.get_mut().trim(128 * e, e_s);
-            self.att_act.0.get_mut().trim(128 * e, e_s);
-            self.ff_act
-                .0
-                .get_mut()
-                .trim(128 * fc_out, 128 * (fc_out / GROUP).max(1));
+        trim_buf(&mut self.x, e);
+        trim_buf(&mut self.projection, projection_width);
+        for (buffer, width) in [(&mut self.act, e), (&mut self.ff_act, n_ff)] {
+            let groups = RETAINED_ROWS * width.div_ceil(GROUP);
+            buffer.0.get_mut().trim(groups * GROUP, groups);
         }
         if self.anc_data.capacity() > 4096 {
             self.anc_data.clear();
@@ -267,11 +256,27 @@ impl KvCache {
         self.len = len;
     }
 
-    pub(crate) fn trim_to(&mut self, max_elems: usize) {
+    fn extend_for_forward(&mut self, rows: usize, width: usize) {
+        let required = rows.checked_mul(width).expect("kv cache length overflow");
+        // Leave room for incremental decoding without doubling all K/V
+        // allocations when a single token crosses a capacity boundary.
+        let growth = rows.div_ceil(16).next_power_of_two().max(16);
+        let target = rows.next_multiple_of(growth).saturating_mul(width);
         for buf in self.k.iter_mut().chain(self.v.iter_mut()) {
-            let cap = max_elems.max(buf.len());
-            if buf.capacity() > cap * 2 {
-                buf.shrink_to(cap);
+            if rows > 48 && required > buf.capacity() {
+                buf.reserve_exact(target - buf.len());
+            }
+            buf.resize(required, 0.0);
+        }
+    }
+
+    pub(crate) fn trim_excess(&mut self, width: usize) {
+        // Shrink only after a substantial drop in prefix length. A small
+        // margin avoids reallocating on the next keystroke.
+        let target = (self.len + 8).max(48) * width;
+        for buf in self.k.iter_mut().chain(self.v.iter_mut()) {
+            if buf.capacity() > target + 32.max(self.len / 8) * width {
+                buf.shrink_to(target);
             }
         }
     }
@@ -297,16 +302,12 @@ impl Model {
         shapes
     }
 
-    fn quantize(cfg: &Config, d: &[f32], wte_t: &R, layers: &[Layer]) -> Vec<Q8Matrix> {
-        let ranges = std::iter::once(wte_t).chain(
+    fn matrix_ranges<'a>(wte_t: &'a R, layers: &'a [Layer]) -> impl Iterator<Item = &'a R> {
+        std::iter::once(wte_t).chain(
             layers
                 .iter()
                 .flat_map(|l| [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]),
-        );
-        ranges
-            .zip(Self::q8_shapes(cfg))
-            .map(|(r, (k, n))| Q8Matrix::from_f32(&d[r.clone()], k, n))
-            .collect()
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -321,7 +322,13 @@ impl Model {
         lnf_b: R,
         q8: Option<Vec<Q8Matrix>>,
     ) -> Self {
-        let q8 = q8.unwrap_or_else(|| Self::quantize(&cfg, store.data(), &wte_t, &layers));
+        let q8 = q8.unwrap_or_else(|| {
+            let d = store.data();
+            Self::matrix_ranges(&wte_t, &layers)
+                .zip(Self::q8_shapes(&cfg))
+                .map(|(r, (k, n))| Q8Matrix::from_f32(&d[r.clone()], k, n))
+                .collect()
+        });
         let weights: Vec<WeightMatrix> = q8.into_iter().map(WeightMatrix::Q8).collect();
         Self::build_weights(
             cfg,
@@ -611,11 +618,8 @@ impl Model {
         let out_val = {
             let ForwardScratch {
                 x,
-                qkv,
-                ff,
-                logits,
+                projection,
                 act,
-                att_act,
                 ff_act,
                 anc_data,
                 anc_ranges,
@@ -646,17 +650,14 @@ impl Model {
             }
             let max_ctx = past + max_depth;
             let x_slice = scratch_prefix(x, t * e);
-            let qkv_slice = scratch_prefix(qkv, t * qkv_dim);
-            let ff_slice = scratch_prefix(ff, t * fc_out);
-            let logits_slice = scratch_prefix(logits, rows * vsz);
+            // QKV is consumed by attention, FFN output by activation quantization,
+            // and logits by the caller. Team barriers separate these phases.
+            let logits_len = rows * vsz;
+            let work = scratch_prefix(projection, (t * qkv_dim).max(t * fc_out).max(logits_len));
 
             let save_n = save_kv_prefix.min(t);
             if save_n > 0 {
-                let new_kv_elems = (past + save_n) * kv_dim;
-                for li in 0..self.cfg.n_layer {
-                    cache.k[li].resize(new_kv_elems, 0.0);
-                    cache.v[li].resize(new_kv_elems, 0.0);
-                }
+                cache.extend_for_forward(past + save_n, kv_dim);
             }
             type KvLayerView<'a> = (&'a [f32], &'a [f32], SendMutPtr<f32>, SendMutPtr<f32>);
             let kv_views: Vec<KvLayerView<'_>> = cache
@@ -700,13 +701,10 @@ impl Model {
             };
             let (raw_act_qp, raw_act_sp, e_kpad, e_groups) =
                 act.0.get_mut().prepare_for_team(t, e, shift);
-            let (raw_att_qp, raw_att_sp, _, _) = att_act.0.get_mut().prepare_for_team(t, e, shift);
             let (raw_ff_qp, raw_ff_sp, ff_kpad, ff_groups) =
                 ff_act.0.get_mut().prepare_for_team(t, n_ff, shift);
             let act_qp = SendMutPtr(raw_act_qp);
             let act_sp = SendMutPtr(raw_act_sp);
-            let att_qp = SendMutPtr(raw_att_qp);
-            let att_sp = SendMutPtr(raw_att_sp);
             let ff_qp = SendMutPtr(raw_ff_qp);
             let ff_sp = SendMutPtr(raw_ff_sp);
 
@@ -720,9 +718,7 @@ impl Model {
             let counters_ref: &[AtomicUsize] = &counters[..need_counters];
 
             let xp = SendMutPtr(x_slice.as_mut_ptr());
-            let qkvp = SendMutPtr(qkv_slice.as_mut_ptr());
-            let ffp = SendMutPtr(ff_slice.as_mut_ptr());
-            let logitsp = SendMutPtr(logits_slice.as_mut_ptr());
+            let projection_ptr = SendMutPtr(work.as_mut_ptr());
             let anc_data_ref: &[usize] = anc_data;
             let anc_ranges_ref: &[(usize, usize)] = anc_ranges;
             let team_cancelled = AtomicBool::new(sweet_engine::cancel::is_cancelled());
@@ -735,13 +731,12 @@ impl Model {
             let total_v_blocks = vsz.div_ceil(16);
 
             let act_ref: &TeamCell<QuantizedRows> = act;
-            let att_act_ref: &TeamCell<QuantizedRows> = att_act;
             let ff_act_ref: &TeamCell<QuantizedRows> = ff_act;
             if !team_cancelled.load(Ordering::Relaxed) {
                 run_team(max_threads, |tid, threads, barrier| {
-                    let (xp, qkvp, ffp, logitsp) = (xp, qkvp, ffp, logitsp);
-                    let (act_qp, act_sp, att_qp, att_sp, ff_qp, ff_sp) =
-                        (act_qp, act_sp, att_qp, att_sp, ff_qp, ff_sp);
+                    let (xp, qkvp, ffp, logitsp) =
+                        (xp, projection_ptr, projection_ptr, projection_ptr);
+                    let (act_qp, act_sp, ff_qp, ff_sp) = (act_qp, act_sp, ff_qp, ff_sp);
                     let mut c_idx = 0usize;
                     let split_rows = |n_rows: usize| -> (usize, usize) {
                         let r0 = tid * n_rows / threads;
@@ -901,7 +896,8 @@ impl Model {
                         }
 
                         // 4) Parallel KV cache save + L1d-fused causal/tree attention
-                        // and immediate per-row int8 quantization into `att_act`.
+                        // and immediate per-row int8 quantization into `act`. The QKV
+                        // barrier above retired all readers of the previous rows.
                         let (kc, vc, k_save, v_save) = kv_views[li];
                         let qkv_ro = unsafe { std::slice::from_raw_parts(qkvp.0, t * qkv_dim) };
                         if save_n > 0 {
@@ -974,9 +970,9 @@ impl Model {
                                     }
                                     unsafe {
                                         quantize_one_row_team(
-                                            att_row, e, e_kpad, e_groups, att_qp.0, att_sp.0, rel,
+                                            att_row, e, e_kpad, e_groups, act_qp.0, act_sp.0, rel,
                                         );
-                                        shift_rows(att_qp, e_kpad, rel, rel + 1);
+                                        shift_rows(act_qp, e_kpad, rel, rel + 1);
                                     }
                                 }
                             }
@@ -1025,22 +1021,22 @@ impl Model {
                                     }
                                     unsafe {
                                         quantize_one_row_team(
-                                            att_row, e, e_kpad, e_groups, att_qp.0, att_sp.0, rel,
+                                            att_row, e, e_kpad, e_groups, act_qp.0, act_sp.0, rel,
                                         );
-                                        shift_rows(att_qp, e_kpad, rel, rel + 1);
+                                        shift_rows(act_qp, e_kpad, rel, rel + 1);
                                     }
                                 }
                             }
                         }
                         barrier.wait();
 
-                        // 5) Project `proj_w` (`att_act -> x[start..t]`).
+                        // 5) Project `proj_w` (`act -> x[start..t]`).
                         let proj_counter = &counters_ref[c_idx];
                         c_idx += 1;
                         let x_active_ptr = unsafe { xp.0.add(start * e) };
                         unsafe {
                             matmul_weight_team_blocks(
-                                &*att_act_ref.get(),
+                                &*act_ref.get(),
                                 &ql.proj_w,
                                 (!is_llama).then_some(l.proj_b),
                                 x_active_ptr,
@@ -1208,6 +1204,8 @@ impl Model {
 
             cancelled = team_cancelled.load(Ordering::Relaxed);
             if cancelled {
+                // The shared workspace may still hold intermediate activations.
+                work[..logits_len].fill(0.0);
                 // Earlier layers already appended their K/V rows. Restore the
                 // cache to the state before this call so a retry does not
                 // read those abandoned rows as committed history.
@@ -1216,14 +1214,14 @@ impl Model {
                     cache.v[layer].truncate(past * kv_dim);
                 }
             }
-            consume(logits_slice)
+            consume(&work[..logits_len])
         };
         // Keep steady-state memory bounded after unusually large batches,
         // and release scratch buffers immediately under memory pressure.
         if sweet_engine::system_load::state().high_memory {
             scratch.trim(0, 0, 0);
         } else {
-            scratch.trim(e, fc_out, vsz);
+            scratch.trim(e, n_ff, qkv_dim.max(fc_out).max(vsz));
         }
         let mut slot = FORWARD_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
@@ -1272,6 +1270,27 @@ pub(crate) fn log_prob_at_max(logits: &[f32], max_val: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{KvCache, gelu_new};
+
+    #[test]
+    fn kv_cache_releases_spare_capacity_and_preserves_the_prefix() {
+        let mut cache = KvCache {
+            k: vec![vec![1.0; 128 * 4]],
+            v: vec![vec![2.0; 128 * 4]],
+            len: 128,
+        };
+        cache.extend_for_forward(129, 4);
+        cache.len = 129;
+        for buf in [&cache.k[0], &cache.v[0]] {
+            assert!(buf.capacity() < 256 * 4);
+            assert_eq!(&buf[128 * 4..], &[0.0; 4]);
+        }
+        cache.truncate(8);
+        cache.trim_excess(4);
+        assert_eq!(cache.k[0], [1.0; 32]);
+        assert_eq!(cache.v[0], [2.0; 32]);
+        assert!(cache.k[0].capacity() < 128 * 4);
+        assert!(cache.v[0].capacity() < 128 * 4);
+    }
 
     #[test]
     fn kv_cache_truncate_handles_empty_and_larger_lengths() {
