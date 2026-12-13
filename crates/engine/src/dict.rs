@@ -292,6 +292,82 @@ fn rd_u16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
 }
 
+// FST v3 stores the masked CRC32C of everything except its last four bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+fn masked_crc32c(bytes: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    // Independent chains hide the latency of CRC32. To concatenate two
+    // lanes, advance the first remainder by LANE zero bytes, then XOR the
+    // second remainder (computed with zero initial state).
+    const LANE: usize = 1024;
+    static SHIFT: [[u32; 256]; 4] = {
+        let mut table = [[0; 256]; 4];
+        let mut bit = 0;
+        while bit < 32 {
+            let mut x = 1u32 << bit;
+            let mut i = 0;
+            while i < LANE * 8 {
+                x = (x >> 1) ^ if x & 1 != 0 { 0x82f63b78 } else { 0 };
+                i += 1;
+            }
+            let base = 1 << (bit % 8);
+            let mut j = 0;
+            while j < base {
+                table[bit / 8][base + j] = table[bit / 8][j] ^ x;
+                j += 1;
+            }
+            bit += 1;
+        }
+        table
+    };
+    let shift = |crc: u64| {
+        let [a, b, c, d] = (crc as u32).to_le_bytes();
+        u64::from(
+            SHIFT[0][a as usize]
+                ^ SHIFT[1][b as usize]
+                ^ SHIFT[2][c as usize]
+                ^ SHIFT[3][d as usize],
+        )
+    };
+    let mut crc = u32::MAX as u64;
+    let (blocks, rest) = bytes.as_chunks::<{ LANE * 3 }>();
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        let (mut b, mut c) = (0, 0);
+        for i in 0..LANE / 8 {
+            crc = _mm_crc32_u64(crc, u64::from_le_bytes(words[i]));
+            b = _mm_crc32_u64(b, u64::from_le_bytes(words[i + LANE / 8]));
+            c = _mm_crc32_u64(c, u64::from_le_bytes(words[i + LANE / 4]));
+        }
+        crc = shift(shift(crc) ^ b) ^ c;
+    }
+    let (words, tail) = rest.as_chunks::<8>();
+    for &word in words {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(word));
+    }
+    let mut crc = crc as u32;
+    for &byte in tail {
+        crc = _mm_crc32_u8(crc, byte);
+    }
+    (!crc).rotate_right(15).wrapping_add(0xa282ead8)
+}
+
+fn verify_index(index: &fst::Map<&[u8]>) -> io::Result<()> {
+    let raw = index.as_fst();
+    #[cfg(target_arch = "x86_64")]
+    if rd_u64(raw.as_bytes(), 0) == 3 && is_x86_feature_detected!("sse4.2") {
+        let bytes = raw.as_bytes();
+        let end = bytes.len() - 4;
+        // SAFETY: CPU support checked above.
+        if unsafe { masked_crc32c(&bytes[..end]) } == rd_u32(bytes, end) {
+            return Ok(());
+        }
+        return Err(invalid("dictionary index checksum mismatch"));
+    }
+    raw.verify().map_err(|e| invalid(&e.to_string()))
+}
+
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
@@ -386,15 +462,25 @@ impl Dictionary {
         if !valid_root || usize::try_from(rd_u64(fst_bytes, fst_len - footer)).is_err() {
             return Err(invalid("invalid dictionary index footer"));
         }
-        let fst = fst::Map::new(Bytes(map.clone(), fst_off, fst_len))
+        // Verification touches the entire index. Use a temporary view so only
+        // pages needed for lookups stay resident in each host process.
+        // SAFETY: same read-only file and checked section as above.
+        let validation = unsafe {
+            memmap2::MmapOptions::new()
+                .offset(fst_off as u64)
+                .len(fst_len)
+                .map(&file)
+        }
+        .ok();
+        let checked = fst::Map::new(validation.as_deref().unwrap_or(fst_bytes))
             .map_err(|e| invalid(&e.to_string()))?;
-        fst.as_fst().verify().map_err(|e| invalid(&e.to_string()))?;
+        verify_index(&checked)?;
         if lexicon {
             // The CRC does not cover node addresses. Walk every key so a
             // crafted lexicon panics here (caught) instead of during a lookup
             // in the host process.
             let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut stream = fst.stream();
+                let mut stream = checked.stream();
                 let mut count = 0usize;
                 while let Some((key, _)) = stream.next() {
                     count += 1;
@@ -409,6 +495,9 @@ impl Dictionary {
                 return Err(invalid("invalid dictionary index"));
             }
         }
+        drop(validation);
+        let fst = fst::Map::new(Bytes(map.clone(), fst_off, fst_len))
+            .map_err(|e| invalid(&e.to_string()))?;
         let mut pos_meta = Vec::with_capacity(dim);
         let feat_offs: Box<[u32]> = if feat_off != 0 {
             let mut offs = Vec::with_capacity(dim + 1);
@@ -1002,12 +1091,12 @@ fn write_dictionary(
     let str_off = align(ent_off + ent_bytes.len());
     let conn_off = align(str_off + strings.len());
 
-    let matrix_len = matrix.map_or(0, <[i16]>::len);
-    let mut buf: Vec<u8> = Vec::with_capacity(conn_off + matrix_len * 2 + dim);
-    buf.extend_from_slice(magic);
-    buf.extend_from_slice(&dim_u32.to_le_bytes());
-    buf.extend_from_slice(&unk_id.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
+    let feat_off = conn_off + matrix.map_or(0, |m| m.len() * 2 + dim);
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(magic);
+    header.extend_from_slice(&dim_u32.to_le_bytes());
+    header.extend_from_slice(&unk_id.to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
     for v in [
         fst_off,
         fst_bytes.len(),
@@ -1016,37 +1105,58 @@ fn write_dictionary(
         str_off,
         strings.len(),
         if matrix.is_some() { conn_off } else { 0 },
+        feat_off,
     ] {
-        buf.extend_from_slice(&(v as u64).to_le_bytes());
+        header.extend_from_slice(&(v as u64).to_le_bytes());
     }
-    buf.resize(HEADER_LEN, 0);
-    buf.extend_from_slice(&fst_bytes);
-    buf.resize(ent_off, 0);
-    buf.extend_from_slice(&ent_bytes);
-    buf.resize(str_off, 0);
-    buf.extend_from_slice(&strings);
-    buf.resize(conn_off, 0);
-    if let Some(matrix) = matrix {
-        for c in matrix {
-            buf.extend_from_slice(&c.to_le_bytes());
-        }
-        for f in pos_features {
-            buf.push(PosClass::classify(f) as u8);
-        }
-    }
-    let feat_off = buf.len();
+    debug_assert_eq!(header.len(), HEADER_LEN);
+    // Validate all feature lengths before writing any part of the file.
+    let mut features = Vec::new();
     for f in pos_features {
         let flen = u16::try_from(f.len()).map_err(|_| invalid("POS feature string too long"))?;
-        buf.extend_from_slice(&flen.to_le_bytes());
-        buf.extend_from_slice(f.as_bytes());
+        features.extend_from_slice(&flen.to_le_bytes());
+        features.extend_from_slice(f.as_bytes());
     }
-    buf[72..80].copy_from_slice(&(feat_off as u64).to_le_bytes());
-    out.write_all(&buf)
+
+    // Stream aligned sections without allocating another dictionary-sized buffer.
+    let mut writer = io::BufWriter::new(out);
+    writer.write_all(&header)?;
+    for section in [fst_bytes, ent_bytes, strings] {
+        writer.write_all(&section)?;
+        writer.write_all(&[0; 7][..align(section.len()) - section.len()])?;
+    }
+    if let Some(matrix) = matrix {
+        for cost in matrix {
+            writer.write_all(&cost.to_le_bytes())?;
+        }
+        for f in pos_features {
+            writer.write_all(&[PosClass::classify(f) as u8])?;
+        }
+    }
+    writer.write_all(&features)?;
+    writer.flush()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_verification_matches_fst_for_large_and_damaged_maps() {
+        let mut builder = fst::MapBuilder::memory();
+        for i in 0..4096u64 {
+            builder.insert(i.to_be_bytes(), i * i).unwrap();
+        }
+        let mut bytes = builder.into_inner().unwrap();
+        assert!(bytes.len() > 6144);
+        for offset in [17, 1024, 2048, 3072, bytes.len() - 1] {
+            for _ in 0..2 {
+                let map = fst::Map::new(bytes.as_slice()).unwrap();
+                assert_eq!(verify_index(&map).is_ok(), map.as_fst().verify().is_ok());
+                bytes[offset] ^= 1;
+            }
+        }
+    }
 
     #[test]
     fn rejects_an_old_dictionary_index_version() {

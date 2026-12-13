@@ -60,6 +60,8 @@ impl<'a> Node<'a> {
     }
 }
 
+const MAX_CACHED_NODES: usize = 1024;
+
 struct Lattice<'a> {
     /// First byte offset whose outgoing nodes need their best costs recomputed.
     dirty_from: usize,
@@ -113,6 +115,16 @@ impl Drop for Lattice<'_> {
         let begin_next = std::mem::take(&mut self.begin_next);
         let _ = VITERBI_SCRATCH.try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
+                if self.nodes.capacity() <= MAX_CACHED_NODES
+                    && self.nodes.capacity() > scratch.lat_nodes.capacity()
+                {
+                    let mut nodes = std::mem::take(&mut self.nodes);
+                    nodes.clear();
+                    // SAFETY: the empty allocation contains no borrowed surfaces.
+                    // Node's layout is independent of its lifetime.
+                    scratch.lat_nodes =
+                        unsafe { std::mem::transmute::<Vec<Node<'_>>, Vec<Node<'static>>>(nodes) };
+                }
                 if end_head.capacity() <= 2048
                     && end_head.capacity() > scratch.lat_end_head.capacity()
                 {
@@ -328,13 +340,14 @@ struct ViterbiScratch {
     cost_predecessors: Vec<(u16, i32)>,
     successors: Vec<u16>,
     cost_lattice: CostLattice,
+    lat_nodes: Vec<Node<'static>>,
     lat_end_head: Vec<u32>,
     lat_end_next: Vec<u32>,
     lat_begin_head: Vec<u32>,
     lat_begin_next: Vec<u32>,
     astar_arena: Vec<(u32, u32)>,
-    deferred: Vec<(Reverse<i32>, Reverse<u32>)>,
-    astar_heap: BinaryHeap<(Reverse<i32>, Reverse<u32>)>,
+    deferred: Vec<Reverse<i64>>,
+    astar_heap: BinaryHeap<Reverse<i64>>,
     path_buf: Vec<u32>,
     next_tag: u32,
 }
@@ -348,6 +361,7 @@ impl ViterbiScratch {
             cost_predecessors: Vec::new(),
             successors: Vec::new(),
             cost_lattice: CostLattice::default(),
+            lat_nodes: Vec::new(),
             lat_end_head: Vec::new(),
             lat_end_next: Vec::new(),
             lat_begin_head: Vec::new(),
@@ -998,9 +1012,10 @@ impl Converter {
             self.context_bos_state(left_context);
         let len = text.len();
         let cap = (len * 4).max(32);
-        let (mut end_head, mut end_next, mut begin_head, mut begin_next) =
+        let (mut nodes, mut end_head, mut end_next, mut begin_head, mut begin_next) =
             with_viterbi_scratch(|scratch| {
                 (
+                    std::mem::take(&mut scratch.lat_nodes),
                     std::mem::take(&mut scratch.lat_end_head),
                     std::mem::take(&mut scratch.lat_end_next),
                     std::mem::take(&mut scratch.lat_begin_head),
@@ -1015,9 +1030,15 @@ impl Converter {
         begin_head.resize(len + 1, NONE);
         begin_next.clear();
         begin_next.reserve(cap);
+        // Round small allocations so doubling stays within the reuse limit.
+        nodes.reserve(if cap <= MAX_CACHED_NODES {
+            cap.next_power_of_two()
+        } else {
+            cap
+        });
         let mut lat = Lattice {
             dirty_from: 0,
-            nodes: Vec::with_capacity(cap),
+            nodes,
             end_head,
             end_next,
             begin_head,
@@ -1859,22 +1880,27 @@ impl Converter {
             arena.clear();
             heap.clear();
             let cap = n.saturating_mul(4).clamp(64, 4096);
-            if arena.capacity() < cap {
-                arena.reserve(cap - arena.capacity());
-            }
+            arena.reserve(cap);
             heap.reserve(cap.min(256));
             arena.push((EOS, NONE));
-            heap.push((Reverse(lat.nodes[EOS as usize].best), Reverse(0u32)));
+            // Signed high bits order by cost. Low bits preserve insertion
+            // order on ties, with one integer comparison per heap step.
+            let priority = |cost: i32, id: u32| Reverse((i64::from(cost) << 32) | i64::from(id));
+            heap.push(priority(lat.nodes[EOS as usize].best, 0));
             let mut pops = 0usize;
             let mut yielded = 0usize;
             while pops < 20_000 {
                 if heap.is_empty() && !deferred.is_empty() {
-                    heap.extend(deferred.drain(..));
+                    let empty = heap.into_vec();
+                    heap = BinaryHeap::from(deferred);
+                    deferred = empty;
                     cutoff = i32::MAX;
                 }
-                let Some((Reverse(f), Reverse(ai))) = heap.pop() else {
+                let Some(Reverse(key)) = heap.pop() else {
                     break;
                 };
+                let f = (key >> 32) as i32;
+                let ai = key as u32;
                 pops += 1;
                 let (node, parent) = arena[ai as usize];
                 if node == BOS {
@@ -1903,7 +1929,7 @@ impl Converter {
                     let g3 = g2.saturating_add(self.dict.connection(prev.rid, nd.lid));
                     arena.push((p, ai));
                     let score = prev.best.saturating_add(g3);
-                    let item = (Reverse(score), Reverse((arena.len() - 1) as u32));
+                    let item = priority(score, (arena.len() - 1) as u32);
                     if score > cutoff {
                         deferred.push(item);
                     } else {
@@ -2282,6 +2308,13 @@ impl Converter {
     /// Group words into bunsetsu. If `boundaries` is non-empty the segments
     /// are exactly the given spans.
     pub(super) fn segment(&self, mut words: Vec<Word>, boundaries: &[usize]) -> Vec<Segment> {
+        if let [word] = words.as_slice() {
+            return vec![Segment {
+                reading: word.reading.clone(),
+                surface: word.surface.clone(),
+                words,
+            }];
+        }
         ascii_hyphens(&mut words);
         let mut segs = Vec::with_capacity(words.len().div_ceil(2).min(4));
         let mut prev_class = PosClass::Boundary;
@@ -2590,24 +2623,21 @@ impl Converter {
             let maybe_ascii_hyphen = text_has_prolonged
                 && surface_buf.contains('ー')
                 && surface_buf.bytes().any(|b| b.is_ascii_alphanumeric());
-            let (words, surface) = if maybe_ascii_hyphen {
-                // Compare the surfaces as shown, with ASCII hyphens: a learned
-                // text-input-v3 and the path textーinputーv3 are one candidate.
+            let words = if maybe_ascii_hyphen {
+                // Compare candidates after applying the displayed hyphens.
                 let mut words = self.to_words(&lat, text, path);
                 ascii_hyphens(&mut words);
-                let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
-                if seen.contains(&surface) {
-                    return true;
+                surface_buf.clear();
+                for word in &words {
+                    surface_buf.push_str(&word.surface);
                 }
-                (words, surface)
+                Some(words)
             } else {
-                if seen.contains(&surface_buf) {
-                    return true;
-                }
-                let words = self.to_words(&lat, text, path);
-                (words, surface_buf.clone())
+                None
             };
-            if seen.insert(surface) {
+            if !seen.contains(&surface_buf) {
+                seen.insert(surface_buf.clone());
+                let words = words.unwrap_or_else(|| self.to_words(&lat, text, path));
                 let segments = self.segment(words, boundaries);
                 let candidate = Conversion { segments, cost };
                 if expand_homophones
