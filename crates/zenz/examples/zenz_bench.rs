@@ -14,8 +14,19 @@ fn main() {
         println!("T={t:>2}: {el:>9.2?}  ({:.2?}/token)", el / t as u32);
     }
     let p = Zenz::prompt("きょうはいいてんきですね", "");
-    let c: Vec<String> = ["今日はいい天気ですね", "今日は良い天気ですね", "京はいい天気ですね", "今日はいい転機ですね", "教派いい天気ですね"].iter().map(|s| s.to_string()).collect();
+    let c: Vec<String> = [
+        "今日はいい天気ですね",
+        "今日は良い天気ですね",
+        "京はいい天気ですね",
+        "今日はいい転機ですね",
+        "教派いい天気ですね",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     let s = std::time::Instant::now();
-    for _ in 0..20 { std::hint::black_box(z.score(&p, &c)); }
+    for _ in 0..20 {
+        std::hint::black_box(z.score(&p, &c));
+    }
     println!("score 5 cands: {:.2?}", s.elapsed() / 20);
 }

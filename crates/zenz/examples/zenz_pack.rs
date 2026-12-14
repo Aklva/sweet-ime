@@ -7,5 +7,10 @@ fn main() {
     let t2 = std::time::Instant::now();
     let z = sweet_zenz::Zenz::load(&a[2]).expect("reload");
     let p = sweet_zenz::Zenz::prompt("きょうはいいてんきですね", "");
-    println!("packed in {:.2?}, reloaded in {:.2?}: {}", t2 - t, t2.elapsed(), z.generate(&p, 30));
+    println!(
+        "packed in {:.2?}, reloaded in {:.2?}: {}",
+        t2 - t,
+        t2.elapsed(),
+        z.generate(&p, 30)
+    );
 }

@@ -17,12 +17,17 @@ fn main() {
         println!("cargo:rerun-if-changed=src/{name}");
         std::fs::read_to_string(src.join(name)).unwrap()
     };
-    let (tech, vrchat, english, words) =
-        (read("tech_terms.tsv"), read("vrchat.tsv"), read("english.tsv"), read("english_words.txt"));
+    let (tech, vrchat, english, words) = (
+        read("tech_terms.tsv"),
+        read("vrchat.tsv"),
+        read("english.tsv"),
+        read("english_words.txt"),
+    );
     println!("cargo:rerun-if-changed=src/romaji.rs");
     println!("cargo:rerun-if-changed=src/word_keys.rs");
 
-    let bundled = word_keys::bundled_readings(word_keys::bundled_spellings(&tech, &vrchat, &english));
+    let bundled =
+        word_keys::bundled_readings(word_keys::bundled_spellings(&tech, &vrchat, &english));
     let bundled: HashSet<&str> = bundled.iter().map(|(r, _)| r.as_str()).collect();
     let (readings, entries) = word_keys::build_index(&words, &bundled);
     let max_len = entries.iter().map(|e| e.1 as usize).max().unwrap_or(0);

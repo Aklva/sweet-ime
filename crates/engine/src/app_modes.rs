@@ -35,7 +35,9 @@ impl AppMode {
     }
 
     pub(crate) fn from_id(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|m| m.id().eq_ignore_ascii_case(s.trim()))
+        Self::ALL
+            .into_iter()
+            .find(|m| m.id().eq_ignore_ascii_case(s.trim()))
     }
 }
 
@@ -53,8 +55,12 @@ impl AppModes {
     pub fn parse(text: &str) -> Self {
         let mut out = Self::default();
         for l in text.lines() {
-            let Some((exe, mode)) = l.split('#').next().and_then(|l| l.split_once('=')) else { continue };
-            let (exe, Some(mode)) = (exe.trim(), AppMode::from_id(mode)) else { continue };
+            let Some((exe, mode)) = l.split('#').next().and_then(|l| l.split_once('=')) else {
+                continue;
+            };
+            let (exe, Some(mode)) = (exe.trim(), AppMode::from_id(mode)) else {
+                continue;
+            };
             match exe {
                 "" => {}
                 "*" => {
@@ -69,7 +75,8 @@ impl AppModes {
     }
 
     pub fn to_text(&self) -> String {
-        let mut s = String::from("# Sweet IME per-application modes: program = normal | english | off\n");
+        let mut s =
+            String::from("# Sweet IME per-application modes: program = normal | english | off\n");
         if self.default != AppMode::Normal {
             s.push_str(&format!("* = {}\n", self.default.id()));
         }
@@ -82,7 +89,11 @@ impl AppModes {
     /// The mode for the program at `exe` (a path or a file name).
     pub fn mode_for(&self, exe: &str) -> AppMode {
         let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
-        self.entries.iter().rev().find(|(e, _)| e.eq_ignore_ascii_case(name)).map_or(self.default, |e| e.1)
+        self.entries
+            .iter()
+            .rev()
+            .find(|(e, _)| e.eq_ignore_ascii_case(name))
+            .map_or(self.default, |e| e.1)
     }
 }
 
@@ -92,7 +103,8 @@ mod tests {
 
     #[test]
     fn parse_and_match_by_file_name() {
-        let m = AppModes::parse("# c\nmstsc.exe = off\nCode.exe=english\nbad line\nx.exe = unknown\n");
+        let m =
+            AppModes::parse("# c\nmstsc.exe = off\nCode.exe=english\nbad line\nx.exe = unknown\n");
         assert_eq!(m.entries.len(), 2);
         assert_eq!(m.mode_for(r"C:\Windows\System32\MSTSC.EXE"), AppMode::Off);
         assert_eq!(m.mode_for("code.exe"), AppMode::English);
