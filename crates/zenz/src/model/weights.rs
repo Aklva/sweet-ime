@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::kernels::{Iq4XsMatrix, Q8_0Matrix, Q8Matrix, WeightMatrix};
 
-use super::{Arch, Config, EmbeddingTable, Layer, Model, R, Store, q8cache};
+use super::{Arch, Config, EmbeddingTable, Layer, Model, ModelParts, R, Store, q8cache};
 
 pub(super) fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -369,14 +369,16 @@ impl Model {
         }
         let wte_t = start..start + embed;
         Ok(Self::build_q8(
-            cfg,
-            Store::Owned(data),
-            wte,
-            wte_t,
-            wpe,
-            layers,
-            lnf_w,
-            lnf_b,
+            ModelParts {
+                cfg,
+                store: Store::Owned(data),
+                wte,
+                wte_t,
+                wpe,
+                layers,
+                lnf_w,
+                lnf_b,
+            },
             None,
         ))
     }
@@ -547,14 +549,16 @@ impl Model {
             ]));
         }
         let qmodel = Self::build_weights(
-            self.cfg,
-            Store::Owned(f32_buf),
-            wte,
-            wte_t,
-            wpe,
-            layers,
-            lnf_w,
-            lnf_b,
+            ModelParts {
+                cfg: self.cfg,
+                store: Store::Owned(f32_buf),
+                wte,
+                wte_t,
+                wpe,
+                layers,
+                lnf_w,
+                lnf_b,
+            },
             weights,
         );
         qmodel.pack(vocab_json, merges_txt, out)
@@ -894,7 +898,19 @@ impl Model {
                 Some((dir, key)) => q8cache::load_or_build(dir, path, key, &shapes, quantize),
                 None => (0..shapes.len()).map(quantize).collect(),
             };
-            let model = Self::build_q8(cfg, store, wte, wte_t, wpe, layers, lnf_w, lnf_b, Some(q8));
+            let model = Self::build_q8(
+                ModelParts {
+                    cfg,
+                    store,
+                    wte,
+                    wte_t,
+                    wpe,
+                    layers,
+                    lnf_w,
+                    lnf_b,
+                },
+                Some(q8),
+            );
             return Ok((model, vocab, merges));
         }
 
@@ -1020,7 +1036,19 @@ impl Model {
             }
             layers.push(layer_from(&rs));
         }
-        let model = Self::build_weights(cfg, store, wte, wte_t, wpe, layers, lnf_w, lnf_b, weights);
+        let model = Self::build_weights(
+            ModelParts {
+                cfg,
+                store,
+                wte,
+                wte_t,
+                wpe,
+                layers,
+                lnf_w,
+                lnf_b,
+            },
+            weights,
+        );
         Ok((model, vocab, merges))
     }
 }
