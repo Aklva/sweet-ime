@@ -174,6 +174,77 @@ impl Drop for CancelGuard {
     }
 }
 
+/// How a Linux or macOS input method runs the conversion core, from
+/// `SWEET_IME_CORE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreMode {
+    /// A private sandboxed server when one is installed, otherwise in the
+    /// input method's process (the default).
+    Auto,
+    /// Always in the input method's process (`inproc`, `local`).
+    InProcess,
+    /// Only a server: a private sandboxed child (`remote`, `sandbox`, `wai`,
+    /// `stdio`) or the shared per-user socket (`serve`, `socket`).
+    Server { shared_socket: bool },
+}
+
+/// Where [`CoreMode::connect`] says to convert.
+pub enum CoreChoice {
+    Server(RemoteConverter),
+    /// Load the dictionary in this process.
+    InProcess,
+    /// The mode requires a server that could not be started.
+    Unavailable,
+}
+
+impl CoreMode {
+    pub fn from_env() -> Self {
+        std::env::var("SWEET_IME_CORE").map_or(Self::Auto, |value| Self::parse(&value))
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "inproc" | "local" => Self::InProcess,
+            "remote" | "sandbox" | "wai" | "stdio" => Self::Server {
+                shared_socket: false,
+            },
+            "serve" | "socket" => Self::Server {
+                shared_socket: true,
+            },
+            _ => Self::Auto,
+        }
+    }
+
+    /// Starts the server this mode asks for. `server` finds the
+    /// `sweet-core-server` executable; `dict` is the dictionary it opens.
+    pub fn connect(
+        self,
+        server: impl FnOnce() -> Option<PathBuf>,
+        dict: Option<PathBuf>,
+    ) -> CoreChoice {
+        let shared_socket = match self {
+            Self::InProcess => return CoreChoice::InProcess,
+            Self::Auto => false,
+            Self::Server { shared_socket } => shared_socket,
+        };
+        if let Some(server) = server() {
+            let remote = if shared_socket {
+                RemoteConverter::with_server_and_dict(server, dict)
+            } else {
+                RemoteConverter::with_stdio_server(server, dict)
+            };
+            if remote.is_available() {
+                return CoreChoice::Server(remote);
+            }
+        }
+        if self == Self::Auto {
+            CoreChoice::InProcess
+        } else {
+            CoreChoice::Unavailable
+        }
+    }
+}
+
 /// The remote core used by the TSF when `SWEET_IME_CORE=remote` (medium-IL
 /// core) or `wai` (medium-IL broker + AppContainer core), and by Linux/macOS
 /// frontends over a private `--stdio` `socketpair`.
@@ -871,6 +942,43 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn core_mode_reads_the_environment_names() {
+        assert_eq!(CoreMode::parse(""), CoreMode::Auto);
+        assert_eq!(CoreMode::parse("unknown"), CoreMode::Auto);
+        assert_eq!(CoreMode::parse(" InProc "), CoreMode::InProcess);
+        assert_eq!(CoreMode::parse("local"), CoreMode::InProcess);
+        for name in ["remote", "sandbox", "wai", "stdio"] {
+            assert_eq!(
+                CoreMode::parse(name),
+                CoreMode::Server {
+                    shared_socket: false
+                }
+            );
+        }
+        for name in ["serve", "SOCKET"] {
+            assert_eq!(
+                CoreMode::parse(name),
+                CoreMode::Server {
+                    shared_socket: true
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn core_mode_without_a_server_falls_back_only_when_automatic() {
+        let choice = |mode: CoreMode| mode.connect(|| None, None);
+        assert!(matches!(choice(CoreMode::Auto), CoreChoice::InProcess));
+        assert!(matches!(choice(CoreMode::InProcess), CoreChoice::InProcess));
+        assert!(matches!(
+            choice(CoreMode::Server {
+                shared_socket: false
+            }),
+            CoreChoice::Unavailable
+        ));
+    }
 
     #[test]
     fn convert_best_while_sends_cancel_over_ipc() {

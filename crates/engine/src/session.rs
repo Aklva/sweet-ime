@@ -74,6 +74,32 @@ pub enum Key {
     ReportCommit,
 }
 
+impl Key {
+    /// The key for the printable ASCII character `c` a frontend got from the
+    /// keyboard layout, `None` for anything else (controls, space, non-ASCII),
+    /// which the application keeps. A letter typed with `shift` starts an
+    /// English word.
+    pub fn typed(c: char, shift: bool) -> Option<Self> {
+        if !c.is_ascii_graphic() {
+            return None;
+        }
+        Some(if shift && c.is_ascii_alphabetic() {
+            Self::ShiftedLetter(c)
+        } else {
+            Self::Char(c)
+        })
+    }
+
+    /// Whether the key starts a composition when none is active. Other keys
+    /// belong to the application until then.
+    pub fn starts_composition(self) -> bool {
+        matches!(
+            self,
+            Self::Char(_) | Self::ShiftedLetter(_) | Self::Space | Self::HalfSpace
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KanaForm {
     Small = 1,
@@ -1631,6 +1657,38 @@ fn append_left_context(buf: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_keys_are_printable_ascii() {
+        assert_eq!(Key::typed('a', false), Some(Key::Char('a')));
+        assert_eq!(Key::typed('a', true), Some(Key::ShiftedLetter('a')));
+        assert_eq!(Key::typed('A', true), Some(Key::ShiftedLetter('A')));
+        // Shift only starts an English word on letters.
+        assert_eq!(Key::typed('!', true), Some(Key::Char('!')));
+        for c in [' ', '\t', '\u{7f}', 'あ', 'é'] {
+            assert_eq!(Key::typed(c, false), None, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn only_typing_starts_a_composition() {
+        for key in [
+            Key::Char('a'),
+            Key::ShiftedLetter('A'),
+            Key::Space,
+            Key::HalfSpace,
+        ] {
+            assert!(key.starts_composition(), "{key:?}");
+        }
+        for key in [
+            Key::Enter,
+            Key::Backspace,
+            Key::UndoCommit,
+            Key::ReportCommit,
+        ] {
+            assert!(!key.starts_composition(), "{key:?}");
+        }
+    }
 
     #[test]
     fn transliteration() {

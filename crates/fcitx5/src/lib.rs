@@ -16,9 +16,9 @@ use std::ffi::{CString, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use sweet_core_client::RemoteConverter;
+use sweet_core_client::{CoreChoice, CoreMode};
 use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap, is_modifier_key};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::simeji;
@@ -134,13 +134,6 @@ fn idle_release_worker() {
     }
 }
 
-fn core_mode() -> Option<String> {
-    std::env::var("SWEET_IME_CORE")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty())
-}
-
 fn remote_core_server_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
         let path = PathBuf::from(path);
@@ -179,28 +172,13 @@ fn remote_core_server_path() -> Option<PathBuf> {
 /// (shared per-user Unix socket) is set.
 pub fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
     CONV.get_or_init(|| {
-        let mode = core_mode();
-        let force_inproc = matches!(mode.as_deref(), Some("inproc" | "local"));
-        let use_shared_socket = matches!(mode.as_deref(), Some("serve" | "socket"));
-        let force_remote = matches!(
-            mode.as_deref(),
-            Some("remote" | "sandbox" | "wai" | "stdio" | "serve" | "socket")
-        );
-        if !force_inproc && let Some(server) = remote_core_server_path() {
-            let dict = dictionary_paths().into_iter().find(|p| p.is_file());
-            let remote = if use_shared_socket {
-                RemoteConverter::with_server_and_dict(server, dict)
-            } else {
-                RemoteConverter::with_stdio_server(server, dict)
-            };
-            if remote.is_available() {
+        let dict = dictionary_paths().into_iter().find(|p| p.is_file());
+        match CoreMode::from_env().connect(remote_core_server_path, dict) {
+            CoreChoice::Server(remote) => {
                 return Some(Box::new(remote) as Box<dyn ConverterApi + Send + Sync>);
             }
-            if force_remote {
-                return None;
-            }
-        } else if force_remote {
-            return None;
+            CoreChoice::Unavailable => return None,
+            CoreChoice::InProcess => {}
         }
         let conv = dictionary_paths()
             .into_iter()
@@ -225,19 +203,8 @@ fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
     v.extend(paths::zenz_file());
     let cache = paths::zenz_cache_dir();
     v.into_iter()
-        .find_map(|p| match &cache {
-            Some(c) => sweet_zenz::Zenz::load_cached(&p, c).ok(),
-            None => sweet_zenz::Zenz::load(&p).ok(),
-        })
+        .find_map(|p| sweet_zenz::Zenz::load_with_cache(&p, cache.as_deref()).ok())
         .map(sweet_zenz::ZenzReranker::new)
-}
-
-fn settings_stamp() -> [Option<SystemTime>; 3] {
-    [
-        paths::modified(paths::config_file()),
-        paths::modified(paths::keymap_file()),
-        paths::modified(paths::romaji_table_file()),
-    ]
 }
 
 type NotifyFn = extern "C" fn(*mut c_void);
@@ -282,8 +249,7 @@ pub struct SweetContext {
     keymap: Keymap,
     modifier_tap: ModifierTap,
     open: bool,
-    stamp: [Option<SystemTime>; 3],
-    stamp_checked_at: Option<std::time::Instant>,
+    settings: paths::SettingsWatch,
     live: Arc<LiveShared>,
     snap: Snapshot,
     /// The Alpha feedback consent in effect for the current composition,
@@ -315,8 +281,7 @@ impl SweetContext {
             keymap: Keymap::default(),
             modifier_tap: ModifierTap::default(),
             open: true,
-            stamp: [None; 3],
-            stamp_checked_at: None,
+            settings: paths::SettingsWatch::default(),
             live: Arc::default(),
             snap: Snapshot::default(),
             feedback: None,
@@ -325,8 +290,7 @@ impl SweetContext {
     }
 
     fn reload_settings(&mut self) {
-        self.stamp = settings_stamp();
-        self.stamp_checked_at = Some(std::time::Instant::now());
+        self.settings.loaded();
         let o = paths::load_options();
         if let Some(c) = converter() {
             c.apply_options(&o);
@@ -338,14 +302,7 @@ impl SweetContext {
     }
 
     fn reload_settings_if_changed(&mut self) {
-        let now = std::time::Instant::now();
-        if self.stamp_checked_at.is_some_and(|t| {
-            now.saturating_duration_since(t) < std::time::Duration::from_millis(500)
-        }) {
-            return;
-        }
-        self.stamp_checked_at = Some(now);
-        if settings_stamp() != self.stamp {
+        if self.settings.changed(false) {
             self.reload_settings();
         }
     }
@@ -380,26 +337,14 @@ impl SweetContext {
         if ctrl || alt {
             return None;
         }
-        let c = char::from_u32(unicode)?;
-        if c.is_control() || !c.is_ascii() || c == ' ' {
-            return None;
-        }
-        Some(Input::Key(if shift && c.is_ascii_alphabetic() {
-            Key::ShiftedLetter(c)
-        } else {
-            Key::Char(c)
-        }))
+        Key::typed(char::from_u32(unicode)?, shift).map(Input::Key)
     }
 
     fn allows(&self, key: Key) -> bool {
         if converter().is_none() || !self.open {
             return false;
         }
-        self.session.is_active()
-            || matches!(
-                key,
-                Key::Char(_) | Key::ShiftedLetter(_) | Key::Space | Key::HalfSpace
-            )
+        self.session.is_active() || key.starts_composition()
     }
 
     fn process_key(&mut self, sym: u32, unicode: u32, mods: u32, allow_cloud: bool) -> u32 {
@@ -797,7 +742,7 @@ mod tests {
     fn mode_indicator_can_be_hidden() {
         unsafe {
             let p = Box::into_raw(Box::new(SweetContext::bare()));
-            (*p).stamp_checked_at = Some(std::time::Instant::now());
+            (*p).settings.loaded();
             assert!(sweet_mode_indicator(p));
             (*p).session.options.mode_indicator = false;
             assert!(!sweet_mode_indicator(p));

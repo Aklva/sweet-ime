@@ -276,14 +276,6 @@ pub(crate) fn theme_colors() -> sweet_engine::theme::Colors {
     }
 }
 
-pub(crate) type SettingsStamp = [Option<std::time::SystemTime>; 4];
-
-/// Modification times of the settings files; a change means the settings
-/// app saved something and the service should reload.
-pub(crate) fn settings_stamp() -> SettingsStamp {
-    sweet_engine::paths::windows_settings_stamp()
-}
-
 /// This application's mode from the per-application settings (the text
 /// service runs inside the application's process).
 pub(crate) fn app_mode() -> sweet_engine::app_modes::AppMode {
@@ -329,10 +321,7 @@ fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
             if sweet_engine::trust::verify_sidecar(&p).is_err() {
                 return None;
             }
-            match &cache {
-                Some(c) => sweet_zenz::Zenz::load_cached(&p, c).ok(),
-                None => sweet_zenz::Zenz::load(&p).ok(),
-            }
+            sweet_zenz::Zenz::load_with_cache(&p, cache.as_deref()).ok()
         })
         .map(sweet_zenz::ZenzReranker::new)
 }

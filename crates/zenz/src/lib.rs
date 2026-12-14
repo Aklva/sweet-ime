@@ -186,7 +186,9 @@ impl Zenz {
         Self::load_with_cache(path, Some(cache.as_ref()))
     }
 
-    fn load_with_cache(path: impl AsRef<Path>, cache: Option<&Path>) -> io::Result<Self> {
+    /// [`Zenz::load_cached`] when there is a `cache` directory, otherwise
+    /// [`Zenz::load`].
+    pub fn load_with_cache(path: impl AsRef<Path>, cache: Option<&Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let (mut model, vocab, merges) = if path.is_file() {
             let mut magic = [0u8; 4];

@@ -2,7 +2,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
-use super::{Notify, NotifyFn, SweetContext, converter, settings_stamp};
+use super::{Notify, NotifyFn, SweetContext, converter};
 
 fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
@@ -227,7 +227,7 @@ pub unsafe extern "C" fn sweet_keyboard_state(p: *mut SweetContext) -> u32 {
 pub unsafe extern "C" fn sweet_undoable_commit(p: *mut SweetContext) -> *const c_char {
     unsafe {
         with_ctx(p, std::ptr::null(), |c| {
-            if settings_stamp() != c.stamp {
+            if c.settings.changed(true) {
                 c.reload_settings();
             }
             let text = c.undoable_commit().map(str::to_owned);
