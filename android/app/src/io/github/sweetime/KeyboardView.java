@@ -888,26 +888,24 @@ final class KeyboardView extends View {
      * and right by characters, up and down by lines (#368).
      */
     private void swipeArrow(float x, float y) {
-        if (!swiped) {
-            float threshold = FLICK_THRESHOLD_DP * density;
-            if (Math.max(Math.abs(x - flickStartX), Math.abs(y - flickStartY)) < threshold) return;
-            // Repeating already moved the caret: keep doing only that.
-            if (used) return;
-            swiped = true;
-            handler.removeCallbacks(repeat);
-            swipeX = flickStartX;
-            swipeY = flickStartY;
-        }
+        // Repeating already moved the caret: keep doing only that.
+        if (used) return;
+        float threshold = FLICK_THRESHOLD_DP * density;
+        if (Math.max(Math.abs(x - flickStartX), Math.abs(y - flickStartY)) < threshold) return;
+        handler.removeCallbacks(repeat);
         float stepX = 14 * density;
         float stepY = 28 * density;
+        // Only a move makes this a swipe; a shorter slide still taps on release.
         while (Math.abs(x - swipeX) >= stepX) {
             boolean right = x > swipeX;
             swipeX += right ? stepX : -stepX;
+            swiped = true;
             if (listener != null) listener.onKey(right ? Native.KEY_RIGHT : Native.KEY_LEFT);
         }
         while (Math.abs(y - swipeY) >= stepY) {
             boolean down = y > swipeY;
             swipeY += down ? stepY : -stepY;
+            swiped = true;
             if (listener != null) listener.onKey(down ? Native.KEY_DOWN : Native.KEY_UP);
         }
     }
