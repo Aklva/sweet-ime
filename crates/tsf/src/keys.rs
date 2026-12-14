@@ -95,16 +95,7 @@ pub fn translate(
     if n != 1 {
         return None;
     }
-    let c = char::from_u32(buf[0] as u32)?;
-    if c.is_control() || !c.is_ascii() || c == ' ' {
-        return None;
-    }
-    let key = if chord.shift && c.is_ascii_alphabetic() {
-        Key::ShiftedLetter(c)
-    } else {
-        Key::Char(c)
-    };
-    Some(Input::Key(key))
+    Key::typed(char::from_u32(buf[0] as u32)?, chord.shift).map(Input::Key)
 }
 
 #[cfg(test)]
