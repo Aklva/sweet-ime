@@ -192,9 +192,78 @@ fn read_setting_text(path: &std::path::Path, limit: u64) -> std::io::Result<Stri
 #[cfg(windows)]
 const SHARED_SETTINGS: [&str; 2] = [crate::config_toml::CONFIG_FILE_NAME, "romaji.tsv"];
 
+/// Images the Windows text service draws, shared with app containers too.
 #[cfg(windows)]
-pub fn windows_settings_stamp() -> [Option<std::time::SystemTime>; 2] {
-    SHARED_SETTINGS.map(|name| modified(settings_read_path(name)))
+const SHARED_ICONS: [IconFile; 2] = [IconFile::ModeOn, IconFile::ModeOff];
+
+/// Modification times of everything the Windows text service reads from
+/// the settings, so a change to any of them reloads the settings.
+#[cfg(windows)]
+pub fn windows_settings_stamp() -> [Option<std::time::SystemTime>; 4] {
+    let [config, romaji] = SHARED_SETTINGS.map(|name| modified(settings_read_path(name)));
+    let [on, off] = SHARED_ICONS.map(|icon| modified(settings_read_path(icon.file_name())));
+    [config, romaji, on, off]
+}
+
+/// A user's own icon image, stored next to `config.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconFile {
+    /// The taskbar's input mode icon while the IME is on ("あ").
+    ModeOn,
+    /// The taskbar's input mode icon while the IME is off ("A").
+    ModeOff,
+    /// The settings app's window icon.
+    App,
+}
+
+/// Largest icon image accepted, in bytes.
+pub const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+
+impl IconFile {
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::ModeOn => "mode-icon-on.png",
+            Self::ModeOff => "mode-icon-off.png",
+            Self::App => "app-icon.png",
+        }
+    }
+}
+
+/// Where the settings app stores `icon`.
+pub fn icon_file(icon: IconFile) -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(icon.file_name()))
+}
+
+/// Stores `bytes` (a PNG image the caller has checked) as `icon`.
+pub fn save_icon_file(icon: IconFile, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.len() as u64 > MAX_ICON_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the image is too large",
+        ));
+    }
+    let path = icon_file(icon).ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::user_file::write_bytes_synced(&path, bytes)?;
+    settings_saved()
+}
+
+/// Removes the stored `icon`, if any.
+pub fn remove_icon_file(icon: IconFile) -> std::io::Result<()> {
+    let path = icon_file(icon).ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    settings_saved()
+}
+
+/// The stored `icon` as the current process can read it (app containers
+/// read the shared copy), or `None` when there is none or it is too large.
+pub fn load_icon_file(icon: IconFile) -> Option<Vec<u8>> {
+    read_limited(&settings_read_path(icon.file_name())?, MAX_ICON_BYTES).ok()
 }
 
 /// Publishes only the settings read by the Windows text service.
@@ -225,13 +294,19 @@ pub fn sync_app_container_settings() -> std::io::Result<()> {
         *prepared = true;
     }
 
-    for name in SHARED_SETTINGS {
+    let shared_files = SHARED_SETTINGS
+        .map(|name| {
+            let limit = if name == "romaji.tsv" {
+                1024 * 1024
+            } else {
+                crate::config_toml::MAX_CONFIG_BYTES
+            };
+            (name, limit)
+        })
+        .into_iter()
+        .chain(SHARED_ICONS.map(|icon| (icon.file_name(), MAX_ICON_BYTES)));
+    for (name, limit) in shared_files {
         let dest = shared.join(name);
-        let limit = if name == "romaji.tsv" {
-            1024 * 1024
-        } else {
-            crate::config_toml::MAX_CONFIG_BYTES
-        };
         match read_limited(&source.join(name), limit) {
             Ok(bytes) => {
                 if read_limited(&dest, limit).is_ok_and(|existing| existing == bytes) {

@@ -6,11 +6,11 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -24,6 +24,12 @@ use windows::Win32::Graphics::Gdi::{
     DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, GdiFlush, HBITMAP, HDC,
     HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::TextServices::{
     GUID_LBI_INPUTMODE, ITfLangBarItem, ITfLangBarItem_Impl, ITfLangBarItemButton,
@@ -35,6 +41,8 @@ use windows::Win32::UI::TextServices::{
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, SM_CXSMICON};
 use windows_core::{BSTR, GUID, IUnknown, Interface, Ref, Result, implement, w};
 use windows_numerics::Vector2;
+
+use sweet_engine::ModeIconStyle;
 
 use crate::CLSID_SWEET_IME;
 use crate::candidate_window::{create_text_format, rgb, wide};
@@ -117,6 +125,7 @@ type ButtonHandler = Box<dyn Fn(ButtonEvent)>;
 pub struct ModeButton {
     open: Cell<bool>,
     private: Cell<bool>,
+    icon_style: Cell<ModeIconStyle>,
     /// Private mode applies only to this process because saving it failed.
     private_local: Cell<bool>,
     detached: Cell<bool>,
@@ -126,10 +135,16 @@ pub struct ModeButton {
 }
 
 impl ModeButton {
-    pub(crate) fn new(open: bool, private: bool, on_event: impl Fn(ButtonEvent) + 'static) -> Self {
+    pub(crate) fn new(
+        open: bool,
+        private: bool,
+        icon_style: ModeIconStyle,
+        on_event: impl Fn(ButtonEvent) + 'static,
+    ) -> Self {
         Self {
             open: Cell::new(open),
             private: Cell::new(private),
+            icon_style: Cell::new(icon_style),
             private_local: Cell::new(false),
             detached: Cell::new(false),
             next_cookie: Cell::new(SINK_COOKIE),
@@ -152,6 +167,13 @@ impl ModeButton {
         if self.private.replace(private) == private {
             return;
         }
+        self.notify();
+    }
+
+    /// Redraws the icon in `style`. Called whenever the settings change,
+    /// because the user's own images may have changed with them.
+    pub fn set_icon_style(&self, style: ModeIconStyle) {
+        self.icon_style.set(style);
         self.notify();
     }
 
@@ -305,7 +327,26 @@ impl ITfLangBarItemButton_Impl for ModeButton_Impl {
 
     fn GetIcon(&self) -> Result<HICON> {
         // The caller owns (and destroys) the returned icon.
-        crate::guard(|| make_icon(self.label(), self.private.get()))
+        crate::guard(|| {
+            let style = self.icon_style.get();
+            let custom = (style == ModeIconStyle::Custom && !sweet_core_client::is_elevated())
+                .then(|| {
+                    use sweet_engine::paths::{IconFile, load_icon_file};
+                    load_icon_file(if self.open.get() {
+                        IconFile::ModeOn
+                    } else {
+                        IconFile::ModeOff
+                    })
+                })
+                .flatten();
+            make_icon(
+                self.label(),
+                self.open.get(),
+                self.private.get(),
+                style,
+                custom.as_deref(),
+            )
+        })
     }
 
     fn GetText(&self) -> Result<BSTR> {
@@ -357,10 +398,39 @@ fn light_taskbar() -> bool {
     .is_some_and(|v| v != 0)
 }
 
-fn render_icon_d2d(dc: HDC, size: i32, text: &str, light: bool, private: bool) -> Result<()> {
+/// Fill of the badge and circle icons: the app icon's candy pink while
+/// the IME is on, a neutral grey while it is off.
+const SHAPE_ON: (u8, u8, u8) = (226, 38, 112);
+const SHAPE_OFF: (u8, u8, u8) = (96, 96, 104);
+
+/// What `render_icon_d2d` draws behind the glyph.
+#[derive(Clone, Copy, PartialEq)]
+enum IconShape {
+    /// No background: the glyph in the taskbar's text colour.
+    None,
+    RoundedSquare,
+    Circle,
+}
+
+fn render_icon_d2d(
+    dc: HDC,
+    size: i32,
+    text: &str,
+    light: bool,
+    private: bool,
+    shape: IconShape,
+    on: bool,
+) -> Result<()> {
     let d2d: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
     let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
-    let font_size = size as f32 * if text == "A" { 0.94 } else { 0.90 };
+    // On a shape the glyph is smaller so it stays inside it.
+    let glyph_scale = match (shape, text == "A") {
+        (IconShape::None, true) => 0.94,
+        (IconShape::None, false) => 0.90,
+        (IconShape::RoundedSquare, _) => 0.72,
+        (IconShape::Circle, _) => 0.66,
+    };
+    let font_size = size as f32 * glyph_scale;
     let format = create_text_format(&dwrite, "", font_size, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
     unsafe {
         format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -387,11 +457,13 @@ fn render_icon_d2d(dc: HDC, size: i32, text: &str, light: bool, private: bool) -
     };
     unsafe { target.BindDC(dc, &rc)? };
     let rt: ID2D1RenderTarget = target.cast()?;
-    let fg = if light {
-        rgb(24, 24, 24, 1.0)
-    } else {
+    let fg = if shape != IconShape::None || !light {
         rgb(255, 255, 255, 1.0)
+    } else {
+        rgb(24, 24, 24, 1.0)
     };
+    let (fr, fg_g, fb) = if on { SHAPE_ON } else { SHAPE_OFF };
+    let fill = rgb(fr, fg_g, fb, 1.0);
     let halo_col = if light {
         rgb(255, 255, 255, 0.78)
     } else {
@@ -407,6 +479,11 @@ fn render_icon_d2d(dc: HDC, size: i32, text: &str, light: bool, private: bool) -
         rt.SetDpi(96.0, 96.0);
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         let fg_brush = rt.CreateSolidColorBrush(&fg, None)?;
+        let fill_brush = if shape == IconShape::None {
+            None
+        } else {
+            Some(rt.CreateSolidColorBrush(&fill, None)?)
+        };
         let private_brushes = if private {
             Some((
                 rt.CreateSolidColorBrush(&halo_col, None)?,
@@ -422,6 +499,36 @@ fn render_icon_d2d(dc: HDC, size: i32, text: &str, light: bool, private: bool) -
             b: 0.0,
             a: 0.0,
         }));
+        if let Some(fill_brush) = &fill_brush {
+            let inset = 0.5;
+            if shape == IconShape::Circle {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: side / 2.0,
+                            Y: side / 2.0,
+                        },
+                        radiusX: side / 2.0 - inset,
+                        radiusY: side / 2.0 - inset,
+                    },
+                    fill_brush,
+                );
+            } else {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: inset,
+                            top: inset,
+                            right: side - inset,
+                            bottom: side - inset,
+                        },
+                        radiusX: side * 0.22,
+                        radiusY: side * 0.22,
+                    },
+                    fill_brush,
+                );
+            }
+        }
         rt.DrawTextLayout(
             Vector2 {
                 X: 0.0,
@@ -520,8 +627,63 @@ unsafe fn draw_icon_gdi(
     }
 }
 
-/// Renders `text` into a small-icon-sized HICON with premultiplied alpha.
-fn make_icon(text: &str, private: bool) -> Result<HICON> {
+/// Decodes the PNG `png` with WIC and draws it, scaled to fit and centred,
+/// into the `size` x `size` premultiplied BGRA pixels `px`.
+fn draw_png(px: &mut [u32], size: i32, png: &[u8]) -> Result<()> {
+    let side = size as u32;
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(png)?;
+        let decoder = factory.CreateDecoderFromStream(
+            &stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return Err(E_INVALIDARG.into());
+        }
+        let scale = f64::from(side) / f64::from(w.max(h));
+        let dw = ((f64::from(w) * scale).round() as u32).clamp(1, side);
+        let dh = ((f64::from(h) * scale).round() as u32).clamp(1, side);
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, dw, dh, WICBitmapInterpolationModeHighQualityCubic)?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let mut image = vec![0u8; (dw * dh * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), dw * 4, &mut image)?;
+        let (ox, oy) = ((side - dw) / 2, (side - dh) / 2);
+        for y in 0..dh {
+            for x in 0..dw {
+                let i = ((y * dw + x) * 4) as usize;
+                let p = u32::from_le_bytes([image[i], image[i + 1], image[i + 2], image[i + 3]]);
+                px[((oy + y) * side + ox + x) as usize] = p;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Renders the input mode icon into a small-icon-sized HICON with
+/// premultiplied alpha. `custom` is the user's image for this mode.
+fn make_icon(
+    text: &str,
+    on: bool,
+    private: bool,
+    style: ModeIconStyle,
+    custom: Option<&[u8]>,
+) -> Result<HICON> {
     let dpi = unsafe { GetDpiForSystem() }.max(96);
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
     let light = light_taskbar();
@@ -556,8 +718,26 @@ fn make_icon(text: &str, private: bool) -> Result<HICON> {
             return Err(E_FAIL.into());
         }
         let old_bmp = SelectObject(dc, HGDIOBJ(color.0));
-        if render_icon_d2d(dc, size, text, light, private).is_err() {
-            draw_icon_gdi(dc, bits, size, text, light, private);
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
+        // The user's image, or the built-in look when it is missing or broken.
+        let drawn = style == ModeIconStyle::Custom
+            && custom.is_some_and(|png| draw_png(px, size, png).is_ok());
+        if drawn {
+            if private {
+                let radius = (size as f32 * 0.165).max(2.2);
+                let center = (size as f32 - radius - 0.5, size as f32 - radius - 0.5);
+                crate::pixels::paint_private_dot(px, size, size, center, radius, true);
+            }
+        } else {
+            let shape = match style {
+                ModeIconStyle::Badge => IconShape::RoundedSquare,
+                ModeIconStyle::Circle => IconShape::Circle,
+                ModeIconStyle::Current | ModeIconStyle::Custom => IconShape::None,
+            };
+            if render_icon_d2d(dc, size, text, light, private, shape, on).is_err() {
+                px.fill(0);
+                draw_icon_gdi(dc, bits, size, text, light, private);
+            }
         }
         let _ = GdiFlush();
         SelectObject(dc, old_bmp);
@@ -633,7 +813,7 @@ mod tests {
     fn init_menu_adds_the_taskbar_items() {
         let recorded = Rc::new(RefCell::new(Vec::new()));
         let menu: ITfMenu = RecordingMenu(recorded.clone()).into();
-        let obj = ComObject::new(ModeButton::new(true, false, |_| {}));
+        let obj = ComObject::new(ModeButton::new(true, false, ModeIconStyle::Current, |_| {}));
         let button: ITfLangBarItemButton = obj.to_interface();
         unsafe {
             button.InitMenu(&menu).unwrap();
@@ -655,9 +835,12 @@ mod tests {
     fn button_reports_mode_clicks_and_multiple_sinks() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let e2 = events.clone();
-        let obj = ComObject::new(ModeButton::new(true, false, move |ev| {
-            e2.borrow_mut().push(ev)
-        }));
+        let obj = ComObject::new(ModeButton::new(
+            true,
+            false,
+            ModeIconStyle::Current,
+            move |ev| e2.borrow_mut().push(ev),
+        ));
         let button: ITfLangBarItemButton = obj.to_interface();
         unsafe {
             let mut info = TF_LANGBARITEMINFO::default();
@@ -725,12 +908,17 @@ mod tests {
         let slot2 = slot.clone();
         let calls = Rc::new(Cell::new(0));
         let calls2 = calls.clone();
-        let obj = ComObject::new(ModeButton::new(true, false, move |_| {
-            calls2.set(calls2.get() + 1);
-            if let Some(b) = slot2.borrow().as_ref() {
-                b.detach();
-            }
-        }));
+        let obj = ComObject::new(ModeButton::new(
+            true,
+            false,
+            ModeIconStyle::Current,
+            move |_| {
+                calls2.set(calls2.get() + 1);
+                if let Some(b) = slot2.borrow().as_ref() {
+                    b.detach();
+                }
+            },
+        ));
         *slot.borrow_mut() = Some(obj.clone());
         let button: ITfLangBarItemButton = obj.to_interface();
         unsafe {
@@ -744,68 +932,140 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
+    /// The premultiplied BGRA pixels of `icon` (destroyed afterwards), top-down.
+    fn icon_pixels(icon: HICON) -> (i32, Vec<u32>) {
+        assert!(!icon.is_invalid());
+        unsafe {
+            let mut info = ICONINFO::default();
+            GetIconInfo(icon, &mut info).unwrap();
+            let dc = CreateCompatibleDC(None);
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_ne!(
+                GetDIBits(dc, info.hbmColor, 0, 0, None, &mut bmi, DIB_RGB_COLORS),
+                0
+            );
+            let w = bmi.bmiHeader.biWidth;
+            let h = bmi.bmiHeader.biHeight.abs();
+            assert!(w >= 16 && w == h);
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            let mut pixels = vec![0u32; (w * h) as usize];
+            assert_ne!(
+                GetDIBits(
+                    dc,
+                    info.hbmColor,
+                    0,
+                    h as u32,
+                    Some(pixels.as_mut_ptr().cast()),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                ),
+                0
+            );
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+            let _ = DestroyIcon(icon);
+            (w, pixels)
+        }
+    }
+
+    fn channels(p: u32) -> (u32, u32, u32, u32) {
+        (
+            (p >> 24) & 0xFF,
+            (p >> 16) & 0xFF,
+            (p >> 8) & 0xFF,
+            p & 0xFF,
+        )
+    }
+
+    /// Whether the private-mode dot is drawn: its centre pixel is the
+    /// opaque private red.
+    fn has_red_dot(w: i32, pixels: &[u32]) -> bool {
+        let radius = (w as f32 * 0.165).max(2.2);
+        let c = (w as f32 - radius - 0.5) as i32;
+        let (a, r, g, b) = channels(pixels[(c * w + c) as usize]);
+        let near = |v: u32, want: f32| (v as f32 - want).abs() <= 3.0;
+        a == 0xFF && near(r, PRIVATE_RED.0) && near(g, PRIVATE_RED.1) && near(b, PRIVATE_RED.2)
+    }
+
     #[test]
     fn icon_renders_premultiplied_glyph_and_red_private_dot() {
-        for (t, private) in [("あ", false), ("A", false), ("あ", true)] {
-            let icon = super::make_icon(t, private).expect("icon");
-            assert!(!icon.is_invalid());
-            unsafe {
-                let mut info = ICONINFO::default();
-                GetIconInfo(icon, &mut info).unwrap();
-                let dc = CreateCompatibleDC(None);
-                let mut bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                assert_ne!(
-                    GetDIBits(dc, info.hbmColor, 0, 0, None, &mut bmi, DIB_RGB_COLORS),
-                    0
-                );
-                let w = bmi.bmiHeader.biWidth;
-                let h = bmi.bmiHeader.biHeight.abs();
-                assert!(w >= 16 && h >= 16);
-                bmi.bmiHeader.biHeight = -h;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = BI_RGB.0;
-                let mut pixels = vec![0u32; (w * h) as usize];
-                assert_ne!(
-                    GetDIBits(
-                        dc,
-                        info.hbmColor,
-                        0,
-                        h as u32,
-                        Some(pixels.as_mut_ptr().cast()),
-                        &mut bmi,
-                        DIB_RGB_COLORS,
-                    ),
-                    0
-                );
-                assert_eq!(
-                    pixels[0], 0,
-                    "transparent background stays premultiplied zero"
-                );
+        for (t, on, private) in [("あ", true, false), ("A", false, false), ("あ", true, true)] {
+            let icon = super::make_icon(t, on, private, ModeIconStyle::Current, None);
+            let (w, pixels) = icon_pixels(icon.expect("icon"));
+            assert_eq!(
+                pixels[0], 0,
+                "transparent background stays premultiplied zero"
+            );
+            assert!(
+                pixels.iter().any(|&p| (p >> 24) > 0),
+                "icon renders visible glyph pixels"
+            );
+            if private {
                 assert!(
-                    pixels.iter().any(|&p| (p >> 24) > 0),
-                    "icon renders visible glyph pixels"
+                    has_red_dot(w, &pixels),
+                    "private mode icon has an opaque red dot"
                 );
-                if private {
-                    let has_red = pixels.iter().any(|&p| {
-                        let a = (p >> 24) & 0xFF;
-                        let r = (p >> 16) & 0xFF;
-                        let g = (p >> 8) & 0xFF;
-                        let b = p & 0xFF;
-                        a == 0xFF && r > g && r > b
-                    });
-                    assert!(has_red, "private mode icon has an opaque red dot");
-                }
-                let _ = DeleteDC(dc);
-                let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
-                let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
-                let _ = DestroyIcon(icon);
             }
+        }
+    }
+
+    #[test]
+    fn badge_and_circle_fill_a_shape_in_the_mode_colour() {
+        for style in [ModeIconStyle::Badge, ModeIconStyle::Circle] {
+            for (t, on) in [("あ", true), ("A", false)] {
+                let icon = super::make_icon(t, on, false, style, None);
+                let (w, pixels) = icon_pixels(icon.expect("icon"));
+                assert_eq!(pixels[0], 0, "{style:?}: the corner stays transparent");
+                // Just inside the left edge, at mid height: the fill, not the glyph.
+                let (a, r, g, b) = channels(pixels[(w / 2 * w + 2) as usize]);
+                let (er, eg, eb) = if on { SHAPE_ON } else { SHAPE_OFF };
+                assert_eq!(a, 0xFF, "{style:?} {t}: the fill is opaque");
+                assert_eq!((r, g, b), (u32::from(er), u32::from(eg), u32::from(eb)));
+                // The glyph is white on the fill.
+                assert!(
+                    pixels
+                        .iter()
+                        .any(|&p| channels(p) == (0xFF, 0xFF, 0xFF, 0xFF)),
+                    "{style:?} {t}: the glyph is white"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_icon_draws_the_image_or_falls_back_to_the_glyph() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let png: &[u8] = include_bytes!("../../../assets/icon/sweet-ime-256.png");
+        for private in [false, true] {
+            let icon = super::make_icon("あ", true, private, ModeIconStyle::Custom, Some(png));
+            let (w, pixels) = icon_pixels(icon.expect("icon"));
+            // The app icon is a pink tile: its middle-left is opaque pink.
+            let (a, r, g, b) = channels(pixels[(w / 2 * w + w / 8) as usize]);
+            assert_eq!(a, 0xFF, "the image is drawn");
+            assert!(r > g && r > b, "the image keeps its colours");
+            assert_eq!(has_red_dot(w, &pixels), private);
+        }
+        // A broken or missing image shows the current glyph instead.
+        for custom in [Some(&b"not a png"[..]), None] {
+            let icon = super::make_icon("A", false, false, ModeIconStyle::Custom, custom);
+            let (w, pixels) = icon_pixels(icon.expect("icon"));
+            assert_eq!(pixels[0], 0);
+            assert_eq!(
+                pixels[(w / 2 * w + 1) as usize] >> 24,
+                0,
+                "no fill behind the glyph"
+            );
+            assert!(pixels.iter().any(|&p| (p >> 24) > 0));
         }
     }
 }

@@ -15,6 +15,8 @@ mod dict_page;
 mod fcitx_theme;
 #[cfg(not(target_os = "macos"))]
 mod font_picker;
+#[cfg(not(target_os = "macos"))]
+mod icon_page;
 mod keys_page;
 mod learning_page;
 mod lucide_icons;
@@ -98,7 +100,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
-            .with_icon(sweet_ui::app_icon())
+            .with_icon(window_icon())
             // Matches sweet-settings.desktop (Wayland uses it to find the icon).
             .with_app_id("sweet-settings")
             .with_inner_size([820.0, 600.0])
@@ -113,6 +115,14 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, page.unwrap_or(Page::Input))?))),
     )
+}
+
+/// The window icon the user chose in the settings.
+pub(crate) fn window_icon() -> egui::IconData {
+    #[cfg(not(target_os = "macos"))]
+    return icon_page::app_icon(paths::load_options().app_icon_style);
+    #[cfg(target_os = "macos")]
+    return sweet_ui::app_icon();
 }
 
 /// A settings page the IME asked this launch to open (taskbar menu). The
@@ -253,6 +263,8 @@ struct App {
     theme_file_presets: bool,
     #[cfg(not(target_os = "macos"))]
     font_picker: Option<font_picker::FontPicker>,
+    #[cfg(not(target_os = "macos"))]
+    icons: icon_page::IconSettings,
     status: Option<(String, bool)>,
     history: Option<UserHistory>,
     learned: Vec<(String, Learned)>,
@@ -363,6 +375,8 @@ impl App {
             #[cfg(not(target_os = "macos"))]
             // Start listing the installed fonts before the page opens.
             font_picker: Some(font_picker::FontPicker::new()),
+            #[cfg(not(target_os = "macos"))]
+            icons: icon_page::IconSettings::default(),
             status: None,
             history,
             learned: Vec::new(),
@@ -1292,8 +1306,7 @@ impl App {
                             "変換中に、文節ごとに区切った変換結果を候補の上に表示します。アプリ側で文節の区切りが見えないとき（Wayland など）に使います。fcitx5 のみ。",
                             |ui| {
                                 display_changed |=
-                                    toggle(ui, &mut self.opts.candidate_segment_preview)
-                                        .changed();
+                                    toggle(ui, &mut self.opts.candidate_segment_preview).changed();
                             },
                         );
                     }
@@ -1388,6 +1401,20 @@ impl App {
             if self.status.as_ref().is_none_or(|(_, ok)| *ok) {
                 fcitx_theme::reload_sweetui();
             }
+        }
+
+        section_header(ui, "アイコン");
+        let mut icon_changes = icon_page::Changes::default();
+        card_group(ui, |ui| {
+            icon_changes = self.icons.ui(ui, &mut self.opts, &mut self.status);
+        });
+        if icon_changes.options {
+            self.save();
+        }
+        if icon_changes.app_icon {
+            let icon = icon_page::app_icon(self.opts.app_icon_style);
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
         }
 
         section_header(ui, "カラーテーマ");

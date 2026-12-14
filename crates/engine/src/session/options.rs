@@ -160,6 +160,78 @@ impl ReadingColor {
     }
 }
 
+/// How the Windows taskbar draws the input mode icon ("あ" / "A").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModeIconStyle {
+    /// The glyph alone, in the taskbar's text colour (the current look).
+    #[default]
+    Current,
+    /// A white glyph on a rounded square.
+    Badge,
+    /// A white glyph on a circle.
+    Circle,
+    /// The user's own images (`mode-icon-on.png` / `mode-icon-off.png`).
+    Custom,
+}
+
+impl ModeIconStyle {
+    pub const ALL: [Self; 4] = [Self::Current, Self::Badge, Self::Circle, Self::Custom];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Badge => "badge",
+            Self::Circle => "circle",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+}
+
+/// Which icon the settings app shows in its title bar and taskbar button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppIconStyle {
+    /// The bundled strawberry icon (the current look).
+    #[default]
+    Default,
+    /// The bundled icon in other colours.
+    Mint,
+    Soda,
+    Lavender,
+    Mono,
+    /// The user's own image (`app-icon.png`).
+    Custom,
+}
+
+impl AppIconStyle {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Mint,
+        Self::Soda,
+        Self::Lavender,
+        Self::Mono,
+        Self::Custom,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Mint => "mint",
+            Self::Soda => "soda",
+            Self::Lavender => "lavender",
+            Self::Mono => "mono",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+}
+
 /// User-facing behaviour switches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -200,6 +272,10 @@ pub struct Options {
     pub private_mode: bool,
     /// Show "あ" / "A" near the caret when the input mode changes.
     pub mode_indicator: bool,
+    /// Look of the Windows taskbar's input mode icon.
+    pub mode_icon_style: ModeIconStyle,
+    /// Icon of the settings app's window.
+    pub app_icon_style: AppIconStyle,
     /// Colors of the candidate window and the mode badge.
     pub theme: crate::Theme,
     /// Fade the candidate window in and out when appearing/disappearing.
@@ -282,6 +358,8 @@ impl Default for Options {
             learning: true,
             private_mode: false,
             mode_indicator: true,
+            mode_icon_style: ModeIconStyle::Current,
+            app_icon_style: AppIconStyle::Default,
             theme: crate::Theme::Default,
             window_fade: true,
             animation_speed: AnimationSpeed::Fast,
@@ -359,6 +437,10 @@ impl Options {
                 "learning" => o.learning = on,
                 "private_mode" => o.private_mode = on,
                 "mode_indicator" => o.mode_indicator = on,
+                "mode_icon_style" => {
+                    o.mode_icon_style = ModeIconStyle::from_id(v).unwrap_or_default()
+                }
+                "app_icon_style" => o.app_icon_style = AppIconStyle::from_id(v).unwrap_or_default(),
                 "theme" => o.theme = crate::Theme::from_id(v).unwrap_or_default(),
                 "window_fade" => o.window_fade = on,
                 "animation_speed" => {
@@ -465,6 +547,8 @@ impl Options {
              learning = {}
              private_mode = {}
              mode_indicator = {}
+             mode_icon_style = {}
+             app_icon_style = {}
              theme = {}
              window_fade = {}
              animation_speed = {}
@@ -509,6 +593,8 @@ impl Options {
             b(self.learning),
             b(self.private_mode),
             b(self.mode_indicator),
+            self.mode_icon_style.id(),
+            self.app_icon_style.id(),
             self.theme.id(),
             b(self.window_fade),
             self.animation_speed.id(),
@@ -574,6 +660,8 @@ mod tests {
             learning: true,
             private_mode: false,
             mode_indicator: false,
+            mode_icon_style: super::ModeIconStyle::Badge,
+            app_icon_style: super::AppIconStyle::Mint,
             theme: crate::Theme::Sakura,
             window_fade: false,
             animation_speed: super::AnimationSpeed::Slow,
@@ -743,5 +831,26 @@ mod tests {
             5
         );
         assert!(!Options::parse("private_mode = off").private_mode);
+    }
+
+    #[test]
+    fn icon_styles_default_to_the_current_icons() {
+        use super::{AppIconStyle, ModeIconStyle};
+        let o = Options::parse("");
+        assert_eq!(o.mode_icon_style, ModeIconStyle::Current);
+        assert_eq!(o.app_icon_style, AppIconStyle::Default);
+        let o = Options::parse("mode_icon_style = bogus\napp_icon_style = bogus");
+        assert_eq!(o.mode_icon_style, ModeIconStyle::Current);
+        assert_eq!(o.app_icon_style, AppIconStyle::Default);
+        for style in ModeIconStyle::ALL {
+            let o = Options::parse(&format!("mode_icon_style = {}", style.id()));
+            assert_eq!(o.mode_icon_style, style);
+            assert_eq!(Options::parse(&o.to_text()).mode_icon_style, style);
+        }
+        for style in AppIconStyle::ALL {
+            let o = Options::parse(&format!("app_icon_style = {}", style.id()));
+            assert_eq!(o.app_icon_style, style);
+            assert_eq!(Options::parse(&o.to_text()).app_icon_style, style);
+        }
     }
 }
