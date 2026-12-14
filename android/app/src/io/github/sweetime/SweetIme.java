@@ -1382,6 +1382,10 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             case Native.KEY_RIGHT:
                 moveCaret(ic, code == Native.KEY_RIGHT);
                 break;
+            case Native.KEY_UP:
+            case Native.KEY_DOWN:
+                moveCaretVertically(ic, code == Native.KEY_DOWN);
+                break;
             case Native.KEY_ESCAPE:
                 break;
             default:
@@ -1416,6 +1420,21 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         }
         pos += et.startOffset;
         ic.setSelection(pos, pos);
+    }
+
+    /**
+     * Moves the caret one line in a multi-line editor, which knows its line
+     * layout. Single-line fields and the text ends get nothing: there a DPAD
+     * key would jump to the start or end, or move the focus to another view.
+     */
+    private void moveCaretVertically(InputConnection ic, boolean down) {
+        EditorInfo info = getCurrentInputEditorInfo();
+        if (info == null || (info.inputType & EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) == 0) return;
+        ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+        if (et == null || et.text == null || et.selectionStart < 0) return;
+        int caret = et.selectionEnd;
+        if (down ? caret >= et.text.length() : et.startOffset + caret <= 0) return;
+        sendDownUpKeyEvents(down ? KeyEvent.KEYCODE_DPAD_DOWN : KeyEvent.KEYCODE_DPAD_UP);
     }
 
     /** Shows a snapshot from the engine. */

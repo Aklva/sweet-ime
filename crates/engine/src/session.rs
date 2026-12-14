@@ -13,7 +13,7 @@ mod live;
 pub(crate) mod options;
 mod url;
 
-use conversion::{Converting, SegState};
+use conversion::{Converting, SegState, SegmentSource};
 use live::{LiveConversion, LiveTypo};
 pub use options::{
     AnimationSpeed, AppIconStyle, CandidateFontWeight, CandidateNumberLabelStyle, ModeIconStyle,
@@ -48,6 +48,8 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    /// Ctrl+Backspace removes the last segment regardless of focus.
+    DeleteSegment,
     /// Shift+Left / Shift+Right: shrink / extend the focused segment.
     ShrinkSegment,
     ExtendSegment,
@@ -597,9 +599,9 @@ impl CommitFeedback {
     fn capture(allowed: bool, conversion: Option<&Converting>) -> Self {
         if !allowed
             || conversion.is_some_and(|cv| {
-                cv.segs
-                    .iter()
-                    .any(|seg| seg.predicted || seg.cloud.contains(&seg.selected))
+                cv.segs.iter().any(|seg| {
+                    seg.source != SegmentSource::Conversion || seg.cloud.contains(&seg.selected)
+                })
             })
         {
             return Self::Ineligible;
@@ -1049,8 +1051,15 @@ impl Session {
         self.undo.take()
     }
 
+    fn should_bypass_session(&self, key: Key) -> bool {
+        key == Key::DeleteSegment && !self.can_delete_segment()
+    }
+
     /// Handles a key. Returns whether the key was consumed.
     pub fn handle(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {
+        if self.should_bypass_session(key) {
+            return false;
+        }
         let _punctuation = self.punctuation_scope();
         self.note_restriction();
         if !matches!(
@@ -1366,7 +1375,10 @@ impl Session {
         // key ends it.
         if self.options.emoji
             && !self.comp.literal
-            && !matches!(key, Key::Char(_) | Key::Backspace | Key::KanaForm(_))
+            && !matches!(
+                key,
+                Key::Char(_) | Key::Backspace | Key::DeleteSegment | Key::KanaForm(_)
+            )
             && self.comp.reopen_shortcode(self.options.halfwidth_symbols)
         {
             self.refresh(conv);
@@ -1445,7 +1457,13 @@ impl Session {
                 true
             }
             Key::Tab if !self.comp.suggestions.is_empty() => {
-                let kana = self.comp.live_kana();
+                let (kana, source) = match self.comp.live_segment_prefix() {
+                    Some((reading, start)) => (
+                        reading.to_owned(),
+                        SegmentSource::PredictionWithLiveSegment { start },
+                    ),
+                    None => (self.comp.live_kana(), SegmentSource::PredictionOnly),
+                };
                 let cands = std::mem::take(&mut self.comp.suggestions);
                 self.conv = Some(Converting {
                     segs: vec![SegState {
@@ -1453,7 +1471,7 @@ impl Session {
                         cands,
                         expanded: true,
                         selected: 0,
-                        predicted: true,
+                        source,
                         cloud: 0..0,
                     }],
                     focus: 0,
@@ -1532,7 +1550,7 @@ impl Session {
                         cands: vec![text],
                         expanded: false,
                         selected: 0,
-                        predicted: false,
+                        source: SegmentSource::Conversion,
                         cloud: 0..0,
                     }],
                     focus: 0,
@@ -1542,6 +1560,7 @@ impl Session {
                 });
                 true
             }
+            Key::DeleteSegment => self.delete_live_segment(),
             _ => true,
         }
     }
@@ -1879,7 +1898,7 @@ mod tests {
                     cands: vec!["あ".into()],
                     expanded: false,
                     selected: 0,
-                    predicted: false,
+                    source: SegmentSource::Conversion,
                     cloud: 0..0,
                 },
                 SegState {
@@ -1887,7 +1906,7 @@ mod tests {
                     cands: vec!["い".into()],
                     expanded: false,
                     selected: 0,
-                    predicted: false,
+                    source: SegmentSource::Conversion,
                     cloud: 0..0,
                 },
                 SegState {
@@ -1895,7 +1914,7 @@ mod tests {
                     cands: vec!["う".into()],
                     expanded: false,
                     selected: 0,
-                    predicted: false,
+                    source: SegmentSource::Conversion,
                     cloud: 0..0,
                 },
             ],
@@ -1925,7 +1944,7 @@ mod tests {
             cands: vec![reading.into()],
             expanded: false,
             selected: 0,
-            predicted: false,
+            source: SegmentSource::Conversion,
             cloud: 0..0,
         };
         for key in [Key::ExtendSegment, Key::ShrinkSegment] {

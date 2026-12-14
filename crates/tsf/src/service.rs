@@ -1205,6 +1205,9 @@ impl TextService_Impl {
         if crate::converter().is_none() || !self.is_open() {
             return false;
         }
+        if key == sweet_engine::Key::DeleteSegment {
+            return self.st.borrow().session.can_delete_segment();
+        }
         if self.st.borrow().session.is_active() {
             return true;
         }
