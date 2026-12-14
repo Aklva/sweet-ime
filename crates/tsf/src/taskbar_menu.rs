@@ -598,25 +598,25 @@ impl ActiveMenu {
         } else {
             None
         };
-        render_menu_surface(
-            &rt,
-            self.pal,
-            &self.stroke_round,
-            &self.rows,
-            &self.rects,
-            &self.labels,
-            &self.hints,
-            &self.badges,
-            self.width_dip,
-            self.height_dip,
-            self.pad(),
-            self.scale,
+        let frame = MenuFrame {
+            pal: self.pal,
+            stroke_round: &self.stroke_round,
+            rows: &self.rows,
+            rects: &self.rects,
+            labels: &self.labels,
+            hints: &self.hints,
+            badges: &self.badges,
+            width: self.width_dip,
+            height: self.height_dip,
+            pad: self.pad(),
+            scale: self.scale,
             per_pixel_alpha,
-            self.has_dwm_border,
-            self.highlight_visible.then(|| self.highlight_y()),
-            self.rainbow_border.as_ref(),
-            self.shown_at.elapsed().as_secs_f32(),
-        )?;
+            has_dwm_border: self.has_dwm_border,
+            highlight_y: self.highlight_visible.then(|| self.highlight_y()),
+            rainbow_border: self.rainbow_border.as_ref(),
+            elapsed: self.shown_at.elapsed().as_secs_f32(),
+        };
+        render_menu_surface(&rt, &frame)?;
         let fade = self.fade_factor();
         let alpha = if per_pixel_alpha {
             (255.0 * fade).round().clamp(0.0, 255.0) as u8
@@ -643,26 +643,49 @@ fn accent_knob_color(c: D2D1_COLOR_F) -> D2D1_COLOR_F {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_menu_surface(
-    rt: &ID2D1RenderTarget,
+/// Everything one frame of the menu draws, laid out in DIPs.
+struct MenuFrame<'a> {
     pal: Palette,
-    stroke_round: &ID2D1StrokeStyle,
-    rows: &[RowKind],
-    rects: &[RowRect],
-    labels: &[Option<(IDWriteTextLayout, f32)>],
-    hints: &[Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)>],
-    badges: &[Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)>],
+    stroke_round: &'a ID2D1StrokeStyle,
+    rows: &'a [RowKind],
+    rects: &'a [RowRect],
+    labels: &'a [Option<(IDWriteTextLayout, f32)>],
+    hints: &'a [Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)>],
+    badges: &'a [Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)>],
     width: f32,
     height: f32,
     pad: f32,
+    /// Device pixels per DIP.
     scale: f32,
+    /// The surface has its own alpha channel (grayscale text antialiasing).
     per_pixel_alpha: bool,
     has_dwm_border: bool,
+    /// Top of the hover highlight, when it shows.
     highlight_y: Option<f32>,
-    rainbow_border: Option<&RainbowBorder>,
+    rainbow_border: Option<&'a RainbowBorder>,
+    /// Seconds since the menu opened, for the rainbow border.
     elapsed: f32,
-) -> Result<()> {
+}
+
+fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> {
+    let MenuFrame {
+        pal,
+        stroke_round,
+        rows,
+        rects,
+        labels,
+        hints,
+        badges,
+        width,
+        height,
+        pad,
+        scale,
+        per_pixel_alpha,
+        has_dwm_border,
+        highlight_y,
+        rainbow_border,
+        elapsed,
+    } = *frame;
     let dpi = 96.0 * scale;
     unsafe {
         rt.SetDpi(dpi, dpi);
@@ -1672,26 +1695,25 @@ mod tests {
                 separator: rgb(0x40, 0x40, 0x40, 0.5),
                 dark: true,
             };
-            render_menu_surface(
-                &rt,
+            let frame = MenuFrame {
                 pal,
-                &stroke_round,
-                &rows,
-                &rects,
-                &labels,
-                &hints,
-                &badges,
+                stroke_round: &stroke_round,
+                rows: &rows,
+                rects: &rects,
+                labels: &labels,
+                hints: &hints,
+                badges: &badges,
                 width,
                 height,
-                PAD,
-                1.0,
-                true,
-                false,
-                Some(rects[0].top),
-                None,
-                0.0,
-            )
-            .unwrap();
+                pad: PAD,
+                scale: 1.0,
+                per_pixel_alpha: true,
+                has_dwm_border: false,
+                highlight_y: Some(rects[0].top),
+                rainbow_border: None,
+                elapsed: 0.0,
+            };
+            render_menu_surface(&rt, &frame).unwrap();
 
             // Read the DIB section's bits directly: GetDIBits must not be
             // given a bitmap that is selected into a DC, as this one is.

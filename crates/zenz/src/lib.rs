@@ -122,6 +122,40 @@ enum PruneReason {
     InvalidToken,
 }
 
+/// How [`Zenz::decode_with_draft`] continues after the prompt.
+#[derive(Clone, Copy, Default)]
+struct DraftDecode<'a> {
+    /// Tokens already decided after the prompt, and their score.
+    initial_prefix: Option<(&'a [u32], f32)>,
+    max_tokens: usize,
+    /// The candidate checked in batches (see [`Zenz::generate_with_draft`]).
+    draft_ids: &'a [u32],
+    alt_drafts: &'a [Vec<u32>],
+    /// Sum the output's log-probability.
+    track_score: bool,
+    /// The draft's score when an earlier decode already found it.
+    known_draft_score: Option<f32>,
+    /// Stop once the output falls this far below the draft.
+    min_margin: Option<f32>,
+    max_chars: Option<usize>,
+    /// Alternative first tokens with the score each needs to stay in.
+    alt_branches: Option<&'a [(usize, u32, f32)]>,
+    gen_floor_margin: Option<f32>,
+}
+
+/// What a draft decode produced.
+#[derive(Default)]
+struct Decoded {
+    tokens: Vec<u32>,
+    score: Option<f32>,
+    draft_score: Option<f32>,
+    pruned: Option<PruneReason>,
+    /// Whether each of the `alt_branches` could still win, and its score.
+    alt_survives: Option<Vec<(bool, f32)>>,
+    /// The decoded text; empty when the decode was pruned.
+    text: String,
+}
+
 fn is_repeating_tail(out: &[u32]) -> bool {
     let n = out.len();
     if n < 12 {
@@ -410,127 +444,55 @@ impl Zenz {
         draft_ids: &[u32],
     ) -> String {
         let cancel = sweet_engine::cancel::current();
-        let (out, _, _, _, _) = kernels::pool().install(|| {
+        let decoded = kernels::pool().install(|| {
             model::in_pool_with(cancel, || {
                 self.generate_tokens_scored(
                     ids,
-                    None,
-                    max_tokens,
-                    draft_ids,
-                    &[],
-                    false,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    &DraftDecode {
+                        max_tokens,
+                        draft_ids,
+                        ..DraftDecode::default()
+                    },
                 )
             })
         });
-        self.tokenizer.decode(&out)
+        self.tokenizer.decode(&decoded.tokens)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn decode_with_draft_tokens_scored(
-        &self,
-        ids: &[u32],
-        initial_prefix: Option<(&[u32], f32)>,
-        max_tokens: usize,
-        draft_ids: &[u32],
-        alt_drafts: &[Vec<u32>],
-        known_draft_score: Option<f32>,
-        min_margin: Option<f32>,
-        max_chars: Option<usize>,
-    ) -> (
-        Vec<u32>,
-        Option<f32>,
-        Option<f32>,
-        Option<PruneReason>,
-        String,
-    ) {
-        let (out, score, draft_score, pruned, _, text) = self.decode_with_draft_and_bounds(
-            ids,
+    /// Decodes with the score tracked, and the text unless pruned.
+    fn decode_with_draft(&self, ids: &[u32], options: DraftDecode) -> Decoded {
+        let cancel = sweet_engine::cancel::current();
+        let mut decoded = kernels::pool().install(|| {
+            model::in_pool_with(cancel, || {
+                self.generate_tokens_scored(
+                    ids,
+                    &DraftDecode {
+                        track_score: true,
+                        ..options
+                    },
+                )
+            })
+        });
+        if decoded.pruned.is_none() {
+            decoded.text = self.tokenizer.decode(&decoded.tokens);
+        }
+        decoded
+    }
+
+    /// The tokens after the prompt `ids`; `Decoded::text` stays empty.
+    fn generate_tokens_scored(&self, ids: &[u32], options: &DraftDecode) -> Decoded {
+        let DraftDecode {
             initial_prefix,
             max_tokens,
             draft_ids,
             alt_drafts,
+            track_score,
             known_draft_score,
             min_margin,
             max_chars,
-            None,
-            None,
-        );
-        (out, score, draft_score, pruned, text)
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn decode_with_draft_and_bounds(
-        &self,
-        ids: &[u32],
-        initial_prefix: Option<(&[u32], f32)>,
-        max_tokens: usize,
-        draft_ids: &[u32],
-        alt_drafts: &[Vec<u32>],
-        known_draft_score: Option<f32>,
-        min_margin: Option<f32>,
-        max_chars: Option<usize>,
-        alt_branches: Option<&[(usize, u32, f32)]>,
-        gen_floor_margin: Option<f32>,
-    ) -> (
-        Vec<u32>,
-        Option<f32>,
-        Option<f32>,
-        Option<PruneReason>,
-        Option<Vec<(bool, f32)>>,
-        String,
-    ) {
-        let cancel = sweet_engine::cancel::current();
-        let (out, score, draft_score, pruned, survives) = kernels::pool().install(|| {
-            model::in_pool_with(cancel, || {
-                self.generate_tokens_scored(
-                    ids,
-                    initial_prefix,
-                    max_tokens,
-                    draft_ids,
-                    alt_drafts,
-                    true,
-                    known_draft_score,
-                    min_margin,
-                    max_chars,
-                    alt_branches,
-                    gen_floor_margin,
-                )
-            })
-        });
-        let text = if pruned.is_some() {
-            String::new()
-        } else {
-            self.tokenizer.decode(&out)
-        };
-        (out, score, draft_score, pruned, survives, text)
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn generate_tokens_scored(
-        &self,
-        ids: &[u32],
-        initial_prefix: Option<(&[u32], f32)>,
-        max_tokens: usize,
-        draft_ids: &[u32],
-        alt_drafts: &[Vec<u32>],
-        track_score: bool,
-        known_draft_score: Option<f32>,
-        min_margin: Option<f32>,
-        max_chars: Option<usize>,
-        alt_branches: Option<&[(usize, u32, f32)]>,
-        gen_floor_margin: Option<f32>,
-    ) -> (
-        Vec<u32>,
-        Option<f32>,
-        Option<f32>,
-        Option<PruneReason>,
-        Option<Vec<(bool, f32)>>,
-    ) {
+            alt_branches,
+            gen_floor_margin,
+        } = *options;
         let eos = self.tokenizer.eos;
         let cached = self
             .prefix_cache
@@ -1238,7 +1200,14 @@ impl Zenz {
             (track_score && hit_eos && pruned.is_none() && !cancelled()).then_some(total_score);
         let draft_score = (!cancelled()).then_some(draft_score).flatten();
         let alt_survives = (!cancelled()).then_some(alt_survives).flatten();
-        (out, score, draft_score, pruned, alt_survives)
+        Decoded {
+            tokens: out,
+            score,
+            draft_score,
+            pruned,
+            alt_survives,
+            text: String::new(),
+        }
     }
 
     /// Looks up any cached greedy-path trace, cached exact score for `draft_ids`,
@@ -2243,6 +2212,15 @@ impl sweet_engine::Reranker for ZenzReranker {
         let (cached_greedy, cached_draft_score, alt_drafts) =
             self.zenz
                 .cached_greedy_and_draft(&prompt_ids, &draft_ids, max_tokens);
+        let options = DraftDecode {
+            max_tokens,
+            draft_ids: &draft_ids,
+            alt_drafts: &alt_drafts,
+            known_draft_score: cached_draft_score,
+            min_margin: Some(min_margin),
+            max_chars: Some(max_chars),
+            ..DraftDecode::default()
+        };
         let (raw_ids, raw_score, draft_score, decoded) = match cached_greedy {
             Some(CachedGreedy::Complete { tokens, score }) => {
                 if tokens == draft_ids {
@@ -2299,38 +2277,34 @@ impl sweet_engine::Reranker for ZenzReranker {
                 {
                     return None;
                 }
-                let (raw_ids, raw_score, ds, pruned, decoded) =
-                    self.zenz.decode_with_draft_tokens_scored(
-                        &prompt_ids,
-                        Some((&prefix, prefix_score)),
-                        max_tokens,
-                        &draft_ids,
-                        &alt_drafts,
-                        cached_draft_score,
-                        Some(min_margin),
-                        Some(max_chars),
-                    );
-                if pruned.is_some() {
+                let d = self.zenz.decode_with_draft(
+                    &prompt_ids,
+                    DraftDecode {
+                        initial_prefix: Some((&prefix, prefix_score)),
+                        ..options
+                    },
+                );
+                if d.pruned.is_some() {
                     return None;
                 }
-                (raw_ids, raw_score, ds.or(cached_draft_score), decoded)
+                (
+                    d.tokens,
+                    d.score,
+                    d.draft_score.or(cached_draft_score),
+                    d.text,
+                )
             }
             None => {
-                let (raw_ids, raw_score, ds, pruned, decoded) =
-                    self.zenz.decode_with_draft_tokens_scored(
-                        &prompt_ids,
-                        None,
-                        max_tokens,
-                        &draft_ids,
-                        &alt_drafts,
-                        cached_draft_score,
-                        Some(min_margin),
-                        Some(max_chars),
-                    );
-                if pruned.is_some() {
+                let d = self.zenz.decode_with_draft(&prompt_ids, options);
+                if d.pruned.is_some() {
                     return None;
                 }
-                (raw_ids, raw_score, ds.or(cached_draft_score), decoded)
+                (
+                    d.tokens,
+                    d.score,
+                    d.draft_score.or(cached_draft_score),
+                    d.text,
+                )
             }
         };
         if let Some(score) = draft_score {
@@ -2569,19 +2543,26 @@ impl sweet_engine::Reranker for ZenzReranker {
         } else {
             req_alt.min(req_gen)
         };
-        let (raw_ids, raw_score, draft_score, pruned, alt_survives, decoded) =
-            self.zenz.decode_with_draft_and_bounds(
-                &prompt_ids,
-                None,
+        let Decoded {
+            tokens: raw_ids,
+            score: raw_score,
+            draft_score,
+            pruned,
+            alt_survives,
+            text: decoded,
+        } = self.zenz.decode_with_draft(
+            &prompt_ids,
+            DraftDecode {
                 max_tokens,
-                &draft_ids,
-                &alt_drafts,
-                None,
-                Some(prune_margin),
-                Some(reading_chars + 2),
-                (!alt_branches.is_empty()).then_some(alt_branches.as_slice()),
-                Some(req_gen),
-            );
+                draft_ids: &draft_ids,
+                alt_drafts: &alt_drafts,
+                min_margin: Some(prune_margin),
+                max_chars: Some(reading_chars + 2),
+                alt_branches: (!alt_branches.is_empty()).then_some(alt_branches.as_slice()),
+                gen_floor_margin: Some(req_gen),
+                ..DraftDecode::default()
+            },
+        );
         if sweet_engine::cancel::is_cancelled() {
             return None;
         }
@@ -2863,7 +2844,7 @@ impl sweet_engine::Reranker for ZenzReranker {
 
 #[cfg(test)]
 mod tests {
-    use super::{Zenz, ZenzReranker, changes_kanji, is_mid_sentence, respells};
+    use super::{DraftDecode, Zenz, ZenzReranker, changes_kanji, is_mid_sentence, respells};
     use sweet_engine::{Converter, Dictionary, Reranker};
 
     #[test]
@@ -3248,18 +3229,17 @@ mod tests {
             zenz.tokenizer.encode("今日は橋を渡る"),
             zenz.tokenizer.encode("今日は端を渡る"),
         ];
-        let (_, _, _, pruned, multi) = zenz.decode_with_draft_tokens_scored(
+        let decoded = zenz.decode_with_draft(
             &prompt_ids,
-            None,
-            24,
-            &draft0,
-            &alt,
-            None,
-            None,
-            None,
+            DraftDecode {
+                max_tokens: 24,
+                draft_ids: &draft0,
+                alt_drafts: &alt,
+                ..DraftDecode::default()
+            },
         );
-        assert!(pruned.is_none());
-        assert_eq!(multi, plain);
+        assert!(decoded.pruned.is_none());
+        assert_eq!(decoded.text, plain);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::kernels::{
 };
 
 use super::weights::{checked_config, f16_to_f32, invalid, layer_from};
-use super::{Arch, Config, EmbeddingTable, Model, R, Store};
+use super::{Arch, Config, EmbeddingTable, Model, ModelParts, R, Store};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// A model larger than this is refused before its bytes are allocated.
@@ -1229,14 +1229,16 @@ impl Model {
         }
 
         let model = Self::build_weights(
-            cfg,
-            Store::Owned(flat),
-            wte,
-            wte_t,
-            wpe,
-            layers,
-            lnf_w,
-            lnf_b,
+            ModelParts {
+                cfg,
+                store: Store::Owned(flat),
+                wte,
+                wte_t,
+                wpe,
+                layers,
+                lnf_w,
+                lnf_b,
+            },
             weights,
         );
         Ok((model, vocab_json, merges_txt))

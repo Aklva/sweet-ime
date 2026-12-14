@@ -1554,6 +1554,46 @@ fn parallel_run(threads: usize, f: &(impl Fn() + Sync)) {
     rayon::join(|| parallel_run(left, f), || parallel_run(right, f));
 }
 
+/// One matrix product `y (+)= act @ w (+ bias)` over the first `rows`
+/// quantized activation rows, which the kernels compute in column ranges.
+pub(crate) struct Product<'a, W> {
+    pub act: &'a QuantizedRows,
+    pub w: &'a W,
+    pub bias: Option<&'a [f32]>,
+    pub rows: usize,
+    /// Add to `y` instead of overwriting it.
+    pub accumulate: bool,
+}
+
+impl<W> Clone for Product<'_, W> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<W> Copy for Product<'_, W> {}
+
+impl<'a, W> Product<'a, W> {
+    /// The fields as the kernels use them, with the bias as a pointer
+    /// (null without one).
+    #[inline(always)]
+    pub fn parts(&self) -> (&'a QuantizedRows, &'a W, *const f32, usize, bool) {
+        let bias = self.bias.map_or(std::ptr::null(), <[f32]>::as_ptr);
+        (self.act, self.w, bias, self.rows, self.accumulate)
+    }
+
+    /// The same product with other weights (one variant of an enum).
+    pub fn with<V>(&self, w: &'a V) -> Product<'a, V> {
+        Product {
+            act: self.act,
+            w,
+            bias: self.bias,
+            rows: self.rows,
+            accumulate: self.accumulate,
+        }
+    }
+}
+
 /// `y[m,n] (+)= act[m,k] @ w_q8[k,n] (+ bias[n])` using pre-quantized activations.
 pub fn matmul_q8_prequantized(
     act: &QuantizedRows,
@@ -1563,23 +1603,35 @@ pub fn matmul_q8_prequantized(
     m: usize,
     accumulate: bool,
 ) {
-    matmul_q8_prequantized_blocks(act, w, bias, y, m, 0, w.n_blocks, accumulate);
+    let product = Product {
+        act,
+        w,
+        bias,
+        rows: m,
+        accumulate,
+    };
+    matmul_q8_prequantized_blocks(product, y, 0..w.n_blocks);
 }
 
 /// Like [`matmul_q8_prequantized`], computing only column blocks `[b_start, b_end)`.
 /// Each row of `y` still has stride `w.n`; columns outside `[b_start*16, b_end*16)`
 /// are untouched.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_q8_prequantized_blocks(
-    act: &QuantizedRows,
-    w: &Q8Matrix,
-    bias: Option<&[f32]>,
+    p: Product<Q8Matrix>,
     y: &mut [f32],
-    m: usize,
-    b_start: usize,
-    b_end: usize,
-    accumulate: bool,
+    blocks: std::ops::Range<usize>,
 ) {
+    let Product {
+        act,
+        w,
+        bias,
+        rows: m,
+        ..
+    } = p;
+    let std::ops::Range {
+        start: b_start,
+        end: b_end,
+    } = blocks;
     let (k, n, n_blocks) = (w.k, w.n, w.n_blocks);
     let b_end = b_end.min(n_blocks);
     if b_start >= b_end || m == 0 {
@@ -1627,7 +1679,7 @@ pub(crate) fn matmul_q8_prequantized_blocks(
     let run = |b0: usize, b1: usize| {
         let out = yp;
         // SAFETY: each task writes a disjoint column range [b0*16, min(b1*16, n)) of y.
-        unsafe { matmul_q8_blocks(act, w, bias, out.0, m, b0, b1, accumulate) };
+        unsafe { matmul_q8_blocks(&p, out.0, b0..b1) };
     };
     if threads == 1 {
         run(b_start, b_end);
@@ -1660,19 +1712,20 @@ pub(crate) fn matmul_q8_prequantized_blocks(
 }
 
 /// Team-participating Q8 matmul over blocks `[b_start, b_end)`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn matmul_q8_team_blocks(
-    act: &QuantizedRows,
-    w: &Q8Matrix,
-    bias: Option<&[f32]>,
+    p: Product<Q8Matrix>,
     y: *mut f32,
-    m: usize,
-    b_start: usize,
-    b_end: usize,
-    accumulate: bool,
+    blocks: std::ops::Range<usize>,
     threads: usize,
     next_counter: &std::sync::atomic::AtomicUsize,
 ) {
+    let Product {
+        act, w, rows: m, ..
+    } = p;
+    let std::ops::Range {
+        start: b_start,
+        end: b_end,
+    } = blocks;
     let b_end = b_end.min(w.n_blocks);
     if b_start >= b_end || m == 0 {
         return;
@@ -1681,7 +1734,7 @@ pub(crate) unsafe fn matmul_q8_team_blocks(
     debug_assert!(m <= act.rows);
     let active_blocks = b_end - b_start;
     if threads <= 1 {
-        unsafe { matmul_q8_blocks(act, w, bias, y, m, b_start, b_end, accumulate) };
+        unsafe { matmul_q8_blocks(&p, y, b_start..b_end) };
         return;
     }
     let step = if m == 1 {
@@ -1696,7 +1749,7 @@ pub(crate) unsafe fn matmul_q8_team_blocks(
             break;
         }
         let b1 = (b0 + step).min(b_end);
-        unsafe { matmul_q8_blocks(act, w, bias, y, m, b0, b1, accumulate) };
+        unsafe { matmul_q8_blocks(&p, y, b0..b1) };
     }
 }
 
@@ -1755,45 +1808,34 @@ pub fn q8_kernel() -> &'static str {
     "generic"
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_q8_blocks(
-    a: &QuantizedRows,
-    w: &Q8Matrix,
-    bias: Option<&[f32]>,
-    y: *mut f32,
-    m: usize,
-    b0: usize,
-    b1: usize,
-    accumulate: bool,
-) {
-    let bp = bias.map_or(std::ptr::null(), |b| b.as_ptr());
+unsafe fn matmul_q8_blocks(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
     #[cfg(target_arch = "x86_64")]
     if has_avx512vnni() {
-        unsafe { matmul_q8_avx512vnni(a, w, bp, y, m, b0, b1, accumulate) };
+        unsafe { matmul_q8_avx512vnni(p, y, blocks) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avxvnni() {
-        unsafe { matmul_q8_avxvnni(a, w, bp, y, m, b0, b1, accumulate) };
+        unsafe { matmul_q8_avxvnni(p, y, blocks) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() {
-        unsafe { matmul_q8_avx2(a, w, bp, y, m, b0, b1, accumulate) };
+        unsafe { matmul_q8_avx2(p, y, blocks) };
         return;
     }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            unsafe { matmul_q8_dotprod(a, w, bp, y, m, b0, b1, accumulate) };
+            unsafe { matmul_q8_dotprod(p, y, blocks) };
         } else {
-            unsafe { matmul_q8_neon(a, w, bp, y, m, b0, b1, accumulate) };
+            unsafe { matmul_q8_neon(p, y, blocks) };
         }
         return;
     }
     #[allow(unreachable_code)]
     unsafe {
-        matmul_q8_generic(a, w, bp, y, m, b0, b1, accumulate);
+        matmul_q8_generic(p, y, blocks);
     }
 }
 
@@ -1829,17 +1871,9 @@ unsafe fn store_tile(
 }
 
 /// Portable fallback with the same integer arithmetic as the SIMD kernels.
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_q8_generic(
-    a: &QuantizedRows,
-    w: &Q8Matrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    b0: usize,
-    b1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_q8_generic(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let std::ops::Range { start: b0, end: b1 } = blocks;
     let k_pad = w.k_pad;
     let q = w.q();
     let scales = w.scales().as_ptr();
@@ -1874,17 +1908,9 @@ unsafe fn matmul_q8_generic(
 ///   YMM registers so both integer and float accumulators stay register-resident.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_q8_avx512vnni(
-    a: &QuantizedRows,
-    w: &Q8Matrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    b0: usize,
-    b1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_q8_avx512vnni(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let std::ops::Range { start: b0, end: b1 } = blocks;
     let qp = w.q().as_ptr();
     let sp = w.scales().as_ptr();
     let wsp = w.w_sum().as_ptr();
@@ -2126,17 +2152,9 @@ unsafe fn micro_q8_vnni<const R: usize>(
 /// dot-product sequence with a single `vpdpbusd` instruction.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma,avxvnni")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_q8_avxvnni(
-    a: &QuantizedRows,
-    w: &Q8Matrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    b0: usize,
-    b1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_q8_avxvnni(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let std::ops::Range { start: b0, end: b1 } = blocks;
     let qp = w.q().as_ptr();
     let sp = w.scales().as_ptr();
     let wsp = w.w_sum().as_ptr();
@@ -2562,17 +2580,9 @@ const AVX2_ROWS: usize = 2;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_q8_avx2(
-    a: &QuantizedRows,
-    w: &Q8Matrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    b0: usize,
-    b1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_q8_avx2(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let std::ops::Range { start: b0, end: b1 } = blocks;
     #[cfg(target_arch = "x86_64")]
     if m == 1 {
         // Single-row kernels apply the activation sign to the weights.
@@ -3328,17 +3338,9 @@ unsafe fn micro_q8_avx2<const R: usize, const SHIFTED: bool>(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_q8_dotprod(
-    a: &QuantizedRows,
-    w: &Q8Matrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    b0: usize,
-    b1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_q8_dotprod(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let std::ops::Range { start: b0, end: b1 } = blocks;
     let qp = w.q().as_ptr();
     let sp = w.scales().as_ptr();
     if m == 1 {
@@ -3564,17 +3566,9 @@ unsafe fn micro_q8_dotprod<const R: usize>(
 
 /// For aarch64 CPUs without `SDOT` (Cortex-A53, A73 and older phones).
 #[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_q8_neon(
-    a: &QuantizedRows,
-    w: &Q8Matrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    b0: usize,
-    b1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_q8_neon(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let std::ops::Range { start: b0, end: b1 } = blocks;
     let qp = w.q().as_ptr();
     let sp = w.scales().as_ptr();
     for jb in b0..b1 {
@@ -5314,22 +5308,55 @@ pub(crate) fn apply_rope_interleaved_f32(
 
 /// Multi-head / grouped-query attention for one token row `i` when
 /// `n_kv_head < nh`. `qkv` has row stride `qkv_dim = e + 2 * kv_dim`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn attention_row_gqa_f32(
-    qkv: &[f32],
-    kc: &[f32],
-    vc: &[f32],
-    anc_i: &[usize],
-    past: usize,
-    e: usize,
-    nh: usize,
-    n_kv_head: usize,
-    hd: usize,
-    scale: f32,
+/// One layer's attention over a batch: the batch's fused query, key and
+/// value rows, and the cached keys and values of the `past` earlier tokens.
+#[derive(Clone, Copy)]
+pub(crate) struct Attention<'a> {
+    pub qkv: &'a [f32],
+    pub kc: &'a [f32],
+    pub vc: &'a [f32],
+    pub past: usize,
+    /// Model width, `nh * hd`.
+    pub e: usize,
+    pub nh: usize,
+    /// Key and value heads, fewer than `nh` with grouped-query attention.
+    pub n_kv_head: usize,
+    pub hd: usize,
+    pub scale: f32,
+}
+
+impl Attention<'_> {
+    /// Writes the attention output of batch row `i` to `att_row`. The row
+    /// attends to the cached tokens and the batch rows `anc_i`; `row_scores`
+    /// holds at least `past + anc_i.len()` scores.
+    #[inline]
+    pub fn row(&self, i: usize, anc_i: &[usize], att_row: &mut [f32], row_scores: &mut [f32]) {
+        if self.n_kv_head == self.nh {
+            attention_row_f32(self, i, anc_i, att_row, row_scores);
+        } else {
+            attention_row_gqa_f32(self, i, anc_i, att_row, row_scores);
+        }
+    }
+}
+
+fn attention_row_gqa_f32(
+    a: &Attention,
     i: usize,
+    anc_i: &[usize],
     att_row: &mut [f32],
     row_scores: &mut [f32],
 ) {
+    let Attention {
+        qkv,
+        kc,
+        vc,
+        past,
+        e,
+        nh,
+        n_kv_head,
+        hd,
+        scale,
+    } = *a;
     let kv_dim = n_kv_head * hd;
     let qkv_dim = e + 2 * kv_dim;
     let group_size = nh / n_kv_head;
@@ -5372,40 +5399,35 @@ pub(crate) fn attention_row_gqa_f32(
 
 /// Computes multi-head attention for a single token row `i`, dispatching SIMD
 /// once per row instead of on every head/key dot product.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn attention_row_f32(
-    qkv: &[f32],
-    kc: &[f32],
-    vc: &[f32],
-    anc_i: &[usize],
-    past: usize,
-    e: usize,
-    nh: usize,
-    hd: usize,
-    scale: f32,
+fn attention_row_f32(
+    a: &Attention,
     i: usize,
+    anc_i: &[usize],
     att_row: &mut [f32],
     row_scores: &mut [f32],
 ) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        unsafe {
-            attention_row_avx2(
-                qkv, kc, vc, anc_i, past, e, nh, hd, scale, i, att_row, row_scores,
-            )
-        };
+        unsafe { attention_row_avx2(a, i, anc_i, att_row, row_scores) };
         return;
     }
     #[cfg(target_arch = "aarch64")]
     {
-        unsafe {
-            attention_row_neon(
-                qkv, kc, vc, anc_i, past, e, nh, hd, scale, i, att_row, row_scores,
-            )
-        };
+        unsafe { attention_row_neon(a, i, anc_i, att_row, row_scores) };
         return;
     }
     #[allow(unreachable_code)]
+    let Attention {
+        qkv,
+        kc,
+        vc,
+        past,
+        e,
+        nh,
+        hd,
+        scale,
+        ..
+    } = *a;
     let n_ctx = past + anc_i.len();
     for hh in 0..nh {
         let off = hh * hd;
@@ -5443,21 +5465,24 @@ pub(crate) fn attention_row_f32(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn attention_row_avx2(
-    qkv: &[f32],
-    kc: &[f32],
-    vc: &[f32],
-    anc_i: &[usize],
-    past: usize,
-    e: usize,
-    nh: usize,
-    hd: usize,
-    scale: f32,
+    a: &Attention,
     i: usize,
+    anc_i: &[usize],
     att_row: &mut [f32],
     row_scores: &mut [f32],
 ) {
+    let Attention {
+        qkv,
+        kc,
+        vc,
+        past,
+        e,
+        nh,
+        hd,
+        scale,
+        ..
+    } = *a;
     use std::arch::x86_64::*;
     let n_ctx = past
         .checked_add(anc_i.len())
@@ -5623,21 +5648,24 @@ unsafe fn attention_row_avx2(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn attention_row_neon(
-    qkv: &[f32],
-    kc: &[f32],
-    vc: &[f32],
-    anc_i: &[usize],
-    past: usize,
-    e: usize,
-    nh: usize,
-    hd: usize,
-    scale: f32,
+    a: &Attention,
     i: usize,
+    anc_i: &[usize],
     att_row: &mut [f32],
     row_scores: &mut [f32],
 ) {
+    let Attention {
+        qkv,
+        kc,
+        vc,
+        past,
+        e,
+        nh,
+        hd,
+        scale,
+        ..
+    } = *a;
     use std::arch::aarch64::*;
     let n_ctx = past
         .checked_add(anc_i.len())
@@ -5780,8 +5808,7 @@ unsafe fn attention_row_neon(
 mod tests {
     use super::*;
 
-    type Kernel =
-        unsafe fn(&QuantizedRows, &Q8Matrix, *const f32, *mut f32, usize, usize, usize, bool);
+    type Kernel = unsafe fn(&Product<Q8Matrix>, *mut f32, std::ops::Range<usize>);
 
     /// Every integer kernel this CPU can run, the portable one included.
     fn kernels() -> Vec<(&'static str, Kernel)> {
@@ -5869,24 +5896,26 @@ mod tests {
         // SAFETY: feature check above and buffers cover all rows and columns.
         unsafe {
             matmul_q8_generic(
-                &a,
-                &q,
-                std::ptr::null(),
+                &Product {
+                    act: &a,
+                    w: &q,
+                    bias: None,
+                    rows: m,
+                    accumulate: false,
+                },
                 expected.as_mut_ptr(),
-                m,
-                0,
-                q.n_blocks,
-                false,
+                0..q.n_blocks,
             );
             matmul_q8_avx2(
-                &a,
-                &q,
-                std::ptr::null(),
+                &Product {
+                    act: &a,
+                    w: &q,
+                    bias: None,
+                    rows: m,
+                    accumulate: false,
+                },
                 actual.as_mut_ptr(),
-                m,
-                0,
-                q.n_blocks,
-                false,
+                0..q.n_blocks,
             );
         }
         assert_eq!(actual, expected);
@@ -5895,14 +5924,15 @@ mod tests {
         // SAFETY: same feature check and buffers as above, using only row 0.
         unsafe {
             matmul_q8_avx2(
-                &a,
-                &q,
-                std::ptr::null(),
+                &Product {
+                    act: &a,
+                    w: &q,
+                    bias: None,
+                    rows: 1,
+                    accumulate: false,
+                },
                 actual.as_mut_ptr(),
-                1,
-                0,
-                q.n_blocks,
-                false,
+                0..q.n_blocks,
             );
         }
         assert_eq!(actual[..n], expected[..n]);
@@ -5915,14 +5945,15 @@ mod tests {
             // SAFETY: same AVX2 check and buffers as above, with fewer rows.
             unsafe {
                 matmul_q8_avx2(
-                    &a,
-                    &q,
-                    std::ptr::null(),
+                    &Product {
+                        act: &a,
+                        w: &q,
+                        bias: None,
+                        rows,
+                        accumulate: false,
+                    },
                     actual.as_mut_ptr(),
-                    rows,
-                    0,
-                    q.n_blocks,
-                    false,
+                    0..q.n_blocks,
                 );
             }
             assert_eq!(actual[..rows * n], expected[..rows * n]);
@@ -5951,17 +5982,20 @@ mod tests {
                 let mut y = vec![1.0f32; m * n];
                 let mut yb = vec![99.0f32; m * n];
                 unsafe {
-                    kernel(
-                        &a,
-                        &q,
-                        std::ptr::null(),
-                        y.as_mut_ptr(),
-                        m,
-                        0,
-                        q.n_blocks,
-                        true,
-                    );
-                    kernel(&a, &q, b.as_ptr(), yb.as_mut_ptr(), m, 0, q.n_blocks, false);
+                    let product = Product {
+                        act: &a,
+                        w: &q,
+                        bias: None,
+                        rows: m,
+                        accumulate: true,
+                    };
+                    kernel(&product, y.as_mut_ptr(), 0..q.n_blocks);
+                    let product = Product {
+                        bias: Some(&b),
+                        accumulate: false,
+                        ..product
+                    };
+                    kernel(&product, yb.as_mut_ptr(), 0..q.n_blocks);
                 }
                 for i in 0..m {
                     for j in 0..n {

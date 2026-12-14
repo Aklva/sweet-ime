@@ -88,6 +88,18 @@ const ROW_H: f32 = 32.0;
 /// default keeps the long-standing look.
 const DEFAULT_ROW_GAP: f32 = 2.0;
 
+/// How the settings ask the candidate list to look.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ListLook<'a> {
+    /// The rainbow border (`gaming_mode`), drawn only with a list.
+    pub gaming_mode: bool,
+    /// Fade the window in and out (`window_fade`).
+    pub window_fade: bool,
+    /// The candidate font; empty for the default.
+    pub font_family: &'a str,
+    pub rows: RowStyle,
+}
+
 /// How the candidate rows are spaced and divided.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowStyle {
@@ -1124,17 +1136,19 @@ impl CandidateWindow {
     }
 
     /// Shows the candidate list and/or typed input next to the focused text.
-    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &self,
         list: Option<&CandidateList>,
         input: Option<&str>,
         anchor: RECT,
-        gaming_mode: bool,
-        window_fade: bool,
-        font_family: &str,
-        rows_style: RowStyle,
+        look: &ListLook,
     ) {
+        let ListLook {
+            gaming_mode,
+            window_fade,
+            font_family,
+            rows: rows_style,
+        } = *look;
         let gaming_mode = gaming_mode && list.is_some();
         let hwnd = self.hwnd;
         unsafe {
@@ -2305,7 +2319,11 @@ mod tests {
                 separator,
                 ..RowStyle::default()
             };
-            popup.show(Some(&candidates), None, anchor, false, false, "", style);
+            let look = ListLook {
+                rows: style,
+                ..ListLook::default()
+            };
+            popup.show(Some(&candidates), None, anchor, &look);
             with_state(popup.hwnd, |state| {
                 state.size_from = state.size_to;
                 state.target = None;
@@ -2424,15 +2442,7 @@ mod tests {
             right: 120,
             bottom: 100,
         };
-        popup.show(
-            Some(&candidates),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&candidates), None, anchor, &ListLook::default());
         let work = unsafe { monitor_work_area(anchor) };
         with_state(popup.hwnd, |state| {
             let (layout, _) = state.rows[0].as_ref().unwrap();
@@ -2460,27 +2470,11 @@ mod tests {
             right: 120,
             bottom: 100,
         };
-        popup.show(
-            Some(&candidates),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&candidates), None, anchor, &ListLook::default());
         let wide = with_state(popup.hwnd, |state| state.size_to.0).unwrap();
 
         candidates.items[0] = "ああ".into();
-        popup.show(
-            Some(&candidates),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&candidates), None, anchor, &ListLook::default());
         let narrow = with_state(popup.hwnd, |state| state.size_to.0).unwrap();
         assert!(narrow < wide, "candidate width stayed at {wide}");
     }
@@ -2502,15 +2496,7 @@ mod tests {
             right: 120,
             bottom: 100,
         };
-        popup.show(
-            Some(&candidates),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&candidates), None, anchor, &ListLook::default());
         with_state(popup.hwnd, |state| {
             render(popup.hwnd, state).unwrap();
             let Some((_, bitmap)) = &state.target else {
@@ -2638,15 +2624,7 @@ mod tests {
             page_size: 9,
             kind: ListKind::Conversion,
         };
-        popup.show(
-            Some(&short_list),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&short_list), None, anchor, &ListLook::default());
         // First show starts directly at target size without animating from zero.
         let initial_to = with_state(popup.hwnd, |st| {
             assert!(!st.is_resizing());
@@ -2666,15 +2644,7 @@ mod tests {
             kind: ListKind::Conversion,
         };
         let before_resize = Instant::now();
-        popup.show(
-            Some(&tall_list),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&tall_list), None, anchor, &ListLook::default());
         with_state(popup.hwnd, |st| {
             assert_eq!(st.size_from, initial_to);
             assert!(st.size_to.0 > initial_to.0);
