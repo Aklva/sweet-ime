@@ -384,8 +384,9 @@ lists at all.
 
 ## References
 
-- `crates/core-ipc/src/lib.rs`: pipe DACL, frame limits, `CALL_TIMEOUT`,
-  `check_server_image`, `connect_app_container`.
+- `crates/core-ipc/src/lib.rs`: frame limits, `CALL_TIMEOUT`,
+  `connect_app_container`.
+- `crates/core-ipc/src/peer.rs`: pipe DACL, `check_server_image`.
 - `crates/core-broker/src/main.rs`: broker loop, AppContainer spawn, job object.
 - `crates/core-client/src/lib.rs`: fallback, version restart, spawn policy.
 - `crates/tsf/src/service.rs`: key gate, focus tracking, compartment sinks.
