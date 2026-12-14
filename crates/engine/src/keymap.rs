@@ -205,6 +205,12 @@ pub fn is_character_key(vk: u16) -> bool {
     matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
 }
 
+/// Numeric keypad digits and operators (VK_NUMPAD0..VK_DIVIDE). Frontends
+/// map their keypad codes to these.
+pub const fn is_numpad_key(vk: u16) -> bool {
+    matches!(vk, 0x60..=0x6F)
+}
+
 pub const fn is_modifier_key(vk: u16) -> bool {
     matches!(vk, 0xA0..=0xA5)
 }

@@ -34,6 +34,8 @@ pub fn to_vk(sym: u32) -> Option<u16> {
         0xff56 | 0xff9b => 0x22,                           // Next
         0xff57 | 0xff9c => 0x23,                           // End
         0xffbe..=0xffc9 => (0x70 + (sym - 0xffbe)) as u16, // F1..F12
+        0xffb0..=0xffb9 => (0x60 + (sym - 0xffb0)) as u16, // KP_0..KP_9
+        0xffaa..=0xffaf => (0x6A + (sym - 0xffaa)) as u16, // KP_Multiply..KP_Divide
         0xffe1 => 0xA0,                                    // Shift_L
         0xffe2 => 0xA1,                                    // Shift_R
         0xffe3 => 0xA2,                                    // Control_L
@@ -65,5 +67,14 @@ mod tests {
         assert_eq!(to_vk(0xff2a), Some(0x19));
         assert_eq!(to_vk(0xff51), Some(0x25));
         assert_eq!(to_vk(0x1234), None);
+    }
+
+    #[test]
+    fn maps_the_numeric_keypad_to_numpad_codes() {
+        assert_eq!(to_vk(0xffb0), Some(0x60)); // KP_0
+        assert_eq!(to_vk(0xffb9), Some(0x69)); // KP_9
+        assert_eq!(to_vk(0xffaa), Some(0x6A)); // KP_Multiply
+        assert_eq!(to_vk(0xffae), Some(0x6E)); // KP_Decimal
+        assert_eq!(to_vk(0xffaf), Some(0x6F)); // KP_Divide
     }
 }
