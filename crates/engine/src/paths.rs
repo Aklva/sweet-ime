@@ -219,6 +219,9 @@ pub enum IconFile {
 /// Largest icon image accepted, in bytes.
 pub const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
 
+/// The largest width or height of an icon image the apps decode.
+pub const MAX_ICON_SIDE: u32 = 4096;
+
 impl IconFile {
     pub fn file_name(self) -> &'static str {
         match self {
@@ -264,6 +267,13 @@ pub fn remove_icon_file(icon: IconFile) -> std::io::Result<()> {
 /// read the shared copy), or `None` when there is none or it is too large.
 pub fn load_icon_file(icon: IconFile) -> Option<Vec<u8>> {
     read_limited(&settings_read_path(icon.file_name())?, MAX_ICON_BYTES).ok()
+}
+
+/// The modification time and length of the `icon` that
+/// [`load_icon_file`] reads, so callers can cache what they decode.
+pub fn icon_file_stamp(icon: IconFile) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(settings_read_path(icon.file_name())?).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// Publishes only the settings read by the Windows text service.

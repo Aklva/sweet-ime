@@ -189,6 +189,20 @@ impl ModeIconStyle {
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|s| s.id() == id.trim())
     }
+
+    /// Fill behind the glyph of [`Self::Badge`] and [`Self::Circle`]: the
+    /// app icon's candy pink while the IME is on, a neutral grey while off.
+    pub fn shape_rgb(on: bool) -> (u8, u8, u8) {
+        if on { (226, 38, 112) } else { (96, 96, 104) }
+    }
+
+    /// The glyph's size as a fraction of the icon on [`Self::Badge`] and
+    /// [`Self::Circle`], smaller than without a shape so it stays inside.
+    pub const BADGE_GLYPH_SCALE: f32 = 0.72;
+    pub const CIRCLE_GLYPH_SCALE: f32 = 0.66;
+
+    /// Corner radius of [`Self::Badge`] as a fraction of the icon's side.
+    pub const BADGE_RADIUS: f32 = 0.22;
 }
 
 /// Which icon the settings app shows in its title bar and taskbar button.

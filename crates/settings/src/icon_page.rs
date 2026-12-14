@@ -11,19 +11,10 @@ use eframe::egui::{
 };
 #[cfg(windows)]
 use sweet_engine::ModeIconStyle;
-use sweet_engine::paths::{self, IconFile, MAX_ICON_BYTES};
+use sweet_engine::paths::{self, IconFile, MAX_ICON_BYTES, MAX_ICON_SIDE};
 use sweet_engine::{AppIconStyle, Options};
 use sweet_ui::metrics::RADIUS_CARD;
 use sweet_ui::{eframe, setting_divider, setting_row};
-
-/// Largest width or height the text service decodes (see `langbar.rs`).
-const MAX_ICON_SIDE: u32 = 4096;
-
-/// Fill of the badge and circle mode icons, as `langbar.rs` draws them.
-#[cfg(windows)]
-const SHAPE_ON: Color32 = Color32::from_rgb(226, 38, 112);
-#[cfg(windows)]
-const SHAPE_OFF: Color32 = Color32::from_rgb(96, 96, 104);
 
 /// The settings app's window icon for `style`. A missing or unreadable
 /// custom image falls back to the bundled icon.
@@ -55,7 +46,7 @@ enum Tint {
 /// Recolours `icon`. White and grey parts (icing, outlines) keep their
 /// colour because they have no saturation to rotate.
 fn recolor(mut icon: egui::IconData, tint: Tint) -> egui::IconData {
-    for px in icon.rgba.chunks_exact_mut(4) {
+    for px in icon.rgba.as_chunks_mut::<4>().0 {
         let [r, g, b] = [px[0], px[1], px[2]].map(|c| f32::from(c) / 255.0);
         let (r, g, b) = match tint {
             Tint::Gray => {
@@ -121,7 +112,9 @@ fn read_png(path: &Path) -> Result<Vec<u8>, String> {
         return Err("画像が空です。".into());
     }
     if icon.width > MAX_ICON_SIDE || icon.height > MAX_ICON_SIDE {
-        return Err("画像の幅と高さは 4096 ピクセルまでにしてください。".into());
+        return Err(format!(
+            "画像の幅と高さは {MAX_ICON_SIDE} ピクセルまでにしてください。"
+        ));
     }
     Ok(bytes)
 }
@@ -449,19 +442,20 @@ fn mode_icon_preview(
         );
         return;
     }
-    let fill = if on { SHAPE_ON } else { SHAPE_OFF };
+    let (r, g, b) = ModeIconStyle::shape_rgb(on);
+    let fill = Color32::from_rgb(r, g, b);
     let (scale, color) = match style {
         ModeIconStyle::Badge => {
             painter.rect_filled(
                 rect.shrink(0.5),
-                CornerRadius::same((side * 0.22) as u8),
+                CornerRadius::same((side * ModeIconStyle::BADGE_RADIUS) as u8),
                 fill,
             );
-            (0.72, Color32::WHITE)
+            (ModeIconStyle::BADGE_GLYPH_SCALE, Color32::WHITE)
         }
         ModeIconStyle::Circle => {
             painter.circle_filled(rect.center(), side / 2.0 - 0.5, fill);
-            (0.66, Color32::WHITE)
+            (ModeIconStyle::CIRCLE_GLYPH_SCALE, Color32::WHITE)
         }
         ModeIconStyle::Current | ModeIconStyle::Custom => (0.9, ui.visuals().text_color()),
     };
@@ -498,7 +492,13 @@ mod tests {
             let icon = app_icon(style);
             assert_eq!((icon.width, icon.height), (base.width, base.height));
             assert_ne!(icon.rgba, base.rgba, "{style:?} changes the colours");
-            for (a, b) in base.rgba.chunks_exact(4).zip(icon.rgba.chunks_exact(4)) {
+            for (a, b) in base
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(icon.rgba.as_chunks::<4>().0)
+            {
                 assert_eq!(a[3], b[3], "{style:?} keeps the alpha");
                 if a[..3] == [255, 255, 255] {
                     assert_eq!(b[..3], [255, 255, 255], "{style:?} keeps white white");
@@ -508,7 +508,9 @@ mod tests {
         let mono = app_icon(AppIconStyle::Mono);
         assert!(
             mono.rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[0] == p[1] && p[1] == p[2])
         );
     }

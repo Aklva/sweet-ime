@@ -3,6 +3,7 @@
 //! Left-clicking toggles the IME on and off; right-clicking opens the menu.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -43,6 +44,7 @@ use windows_core::{BSTR, GUID, IUnknown, Interface, Ref, Result, implement, w};
 use windows_numerics::Vector2;
 
 use sweet_engine::ModeIconStyle;
+use sweet_engine::paths::{IconFile, MAX_ICON_SIDE};
 
 use crate::CLSID_SWEET_IME;
 use crate::candidate_window::{create_text_format, rgb, wide};
@@ -329,22 +331,21 @@ impl ITfLangBarItemButton_Impl for ModeButton_Impl {
         // The caller owns (and destroys) the returned icon.
         crate::guard(|| {
             let style = self.icon_style.get();
-            let custom = (style == ModeIconStyle::Custom && !sweet_core_client::is_elevated())
-                .then(|| {
-                    use sweet_engine::paths::{IconFile, load_icon_file};
-                    load_icon_file(if self.open.get() {
-                        IconFile::ModeOn
-                    } else {
-                        IconFile::ModeOff
-                    })
-                })
-                .flatten();
+            let file = if self.open.get() {
+                IconFile::ModeOn
+            } else {
+                IconFile::ModeOff
+            };
             make_icon(
                 self.label(),
                 self.open.get(),
                 self.private.get(),
                 style,
-                custom.as_deref(),
+                |size| {
+                    (style == ModeIconStyle::Custom && !sweet_core_client::is_elevated())
+                        .then(|| scaled_icon_file(file, size))
+                        .flatten()
+                },
             )
         })
     }
@@ -398,11 +399,6 @@ fn light_taskbar() -> bool {
     .is_some_and(|v| v != 0)
 }
 
-/// Fill of the badge and circle icons: the app icon's candy pink while
-/// the IME is on, a neutral grey while it is off.
-const SHAPE_ON: (u8, u8, u8) = (226, 38, 112);
-const SHAPE_OFF: (u8, u8, u8) = (96, 96, 104);
-
 /// What `render_icon_d2d` draws behind the glyph.
 #[derive(Clone, Copy, PartialEq)]
 enum IconShape {
@@ -427,8 +423,8 @@ fn render_icon_d2d(
     let glyph_scale = match (shape, text == "A") {
         (IconShape::None, true) => 0.94,
         (IconShape::None, false) => 0.90,
-        (IconShape::RoundedSquare, _) => 0.72,
-        (IconShape::Circle, _) => 0.66,
+        (IconShape::RoundedSquare, _) => ModeIconStyle::BADGE_GLYPH_SCALE,
+        (IconShape::Circle, _) => ModeIconStyle::CIRCLE_GLYPH_SCALE,
     };
     let font_size = size as f32 * glyph_scale;
     let format = create_text_format(&dwrite, "", font_size, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
@@ -462,7 +458,7 @@ fn render_icon_d2d(
     } else {
         rgb(24, 24, 24, 1.0)
     };
-    let (fr, fg_g, fb) = if on { SHAPE_ON } else { SHAPE_OFF };
+    let (fr, fg_g, fb) = ModeIconStyle::shape_rgb(on);
     let fill = rgb(fr, fg_g, fb, 1.0);
     let halo_col = if light {
         rgb(255, 255, 255, 0.78)
@@ -522,8 +518,8 @@ fn render_icon_d2d(
                             right: side - inset,
                             bottom: side - inset,
                         },
-                        radiusX: side * 0.22,
-                        radiusY: side * 0.22,
+                        radiusX: side * ModeIconStyle::BADGE_RADIUS,
+                        radiusY: side * ModeIconStyle::BADGE_RADIUS,
                     },
                     fill_brush,
                 );
@@ -644,7 +640,7 @@ fn draw_png(px: &mut [u32], size: i32, png: &[u8]) -> Result<()> {
         let frame = decoder.GetFrame(0)?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h)?;
-        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        if w == 0 || h == 0 || w > MAX_ICON_SIDE || h > MAX_ICON_SIDE {
             return Err(E_INVALIDARG.into());
         }
         let scale = f64::from(side) / f64::from(w.max(h));
@@ -675,14 +671,58 @@ fn draw_png(px: &mut [u32], size: i32, png: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Decodes `png` and scales it to fit a `size` x `size` icon.
+fn scale_png(png: &[u8], size: i32) -> Option<Rc<[u32]>> {
+    let mut px = vec![0u32; (size * size) as usize];
+    draw_png(&mut px, size, png).ok()?;
+    Some(px.into())
+}
+
+/// The user's image for one mode, scaled to the icon size.
+struct ScaledIcon {
+    file: IconFile,
+    size: i32,
+    stamp: (std::time::SystemTime, u64),
+    pixels: Option<Rc<[u32]>>,
+}
+
+thread_local! {
+    static SCALED_ICONS: RefCell<Vec<ScaledIcon>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `file` scaled to `size`, decoded again only after the file changes:
+/// the taskbar asks for the icon on every あ/A switch.
+fn scaled_icon_file(file: IconFile, size: i32) -> Option<Rc<[u32]>> {
+    let stamp = sweet_engine::paths::icon_file_stamp(file)?;
+    SCALED_ICONS.with_borrow_mut(|cache| {
+        if let Some(hit) = cache
+            .iter()
+            .find(|c| c.file == file && c.size == size && c.stamp == stamp)
+        {
+            return hit.pixels.clone();
+        }
+        let pixels =
+            sweet_engine::paths::load_icon_file(file).and_then(|png| scale_png(&png, size));
+        cache.retain(|c| c.file != file);
+        cache.push(ScaledIcon {
+            file,
+            size,
+            stamp,
+            pixels: pixels.clone(),
+        });
+        pixels
+    })
+}
+
 /// Renders the input mode icon into a small-icon-sized HICON with
-/// premultiplied alpha. `custom` is the user's image for this mode.
+/// premultiplied alpha. `custom` gives the user's image for this mode,
+/// scaled to the icon size it is called with.
 fn make_icon(
     text: &str,
     on: bool,
     private: bool,
     style: ModeIconStyle,
-    custom: Option<&[u8]>,
+    custom: impl FnOnce(i32) -> Option<Rc<[u32]>>,
 ) -> Result<HICON> {
     let dpi = unsafe { GetDpiForSystem() }.max(96);
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
@@ -720,9 +760,12 @@ fn make_icon(
         let old_bmp = SelectObject(dc, HGDIOBJ(color.0));
         let px = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
         // The user's image, or the built-in look when it is missing or broken.
-        let drawn = style == ModeIconStyle::Custom
-            && custom.is_some_and(|png| draw_png(px, size, png).is_ok());
-        if drawn {
+        let image = (style == ModeIconStyle::Custom)
+            .then(|| custom(size))
+            .flatten()
+            .filter(|image| image.len() == px.len());
+        if let Some(image) = image {
+            px.copy_from_slice(&image);
             if private {
                 let radius = (size as f32 * 0.165).max(2.2);
                 let center = (size as f32 - radius - 0.5, size as f32 - radius - 0.5);
@@ -999,7 +1042,7 @@ mod tests {
     #[test]
     fn icon_renders_premultiplied_glyph_and_red_private_dot() {
         for (t, on, private) in [("あ", true, false), ("A", false, false), ("あ", true, true)] {
-            let icon = super::make_icon(t, on, private, ModeIconStyle::Current, None);
+            let icon = super::make_icon(t, on, private, ModeIconStyle::Current, |_| None);
             let (w, pixels) = icon_pixels(icon.expect("icon"));
             assert_eq!(
                 pixels[0], 0,
@@ -1022,12 +1065,12 @@ mod tests {
     fn badge_and_circle_fill_a_shape_in_the_mode_colour() {
         for style in [ModeIconStyle::Badge, ModeIconStyle::Circle] {
             for (t, on) in [("あ", true), ("A", false)] {
-                let icon = super::make_icon(t, on, false, style, None);
+                let icon = super::make_icon(t, on, false, style, |_| None);
                 let (w, pixels) = icon_pixels(icon.expect("icon"));
                 assert_eq!(pixels[0], 0, "{style:?}: the corner stays transparent");
                 // Just inside the left edge, at mid height: the fill, not the glyph.
                 let (a, r, g, b) = channels(pixels[(w / 2 * w + 2) as usize]);
-                let (er, eg, eb) = if on { SHAPE_ON } else { SHAPE_OFF };
+                let (er, eg, eb) = ModeIconStyle::shape_rgb(on);
                 assert_eq!(a, 0xFF, "{style:?} {t}: the fill is opaque");
                 assert_eq!((r, g, b), (u32::from(er), u32::from(eg), u32::from(eb)));
                 // The glyph is white on the fill.
@@ -1047,7 +1090,9 @@ mod tests {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let png: &[u8] = include_bytes!("../../../assets/icon/sweet-ime-256.png");
         for private in [false, true] {
-            let icon = super::make_icon("あ", true, private, ModeIconStyle::Custom, Some(png));
+            let icon = super::make_icon("あ", true, private, ModeIconStyle::Custom, |size| {
+                scale_png(png, size)
+            });
             let (w, pixels) = icon_pixels(icon.expect("icon"));
             // The app icon is a pink tile: its middle-left is opaque pink.
             let (a, r, g, b) = channels(pixels[(w / 2 * w + w / 8) as usize]);
@@ -1057,7 +1102,9 @@ mod tests {
         }
         // A broken or missing image shows the current glyph instead.
         for custom in [Some(&b"not a png"[..]), None] {
-            let icon = super::make_icon("A", false, false, ModeIconStyle::Custom, custom);
+            let icon = super::make_icon("A", false, false, ModeIconStyle::Custom, |size| {
+                custom.and_then(|png| scale_png(png, size))
+            });
             let (w, pixels) = icon_pixels(icon.expect("icon"));
             assert_eq!(pixels[0], 0);
             assert_eq!(
