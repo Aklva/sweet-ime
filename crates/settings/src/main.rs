@@ -268,6 +268,8 @@ struct App {
     status: Option<(String, bool)>,
     history: Option<UserHistory>,
     learned: Vec<(String, Learned)>,
+    /// Computed with `learned`, not every frame.
+    learning_stats: Option<learning_page::LearningStats>,
     filter: String,
     /// Whether the settings window had keyboard focus on the last frame.
     focused: bool,
@@ -380,6 +382,7 @@ impl App {
             status: None,
             history,
             learned: Vec::new(),
+            learning_stats: None,
             filter: String::new(),
             focused: false,
             confirm_clear: false,
@@ -407,6 +410,11 @@ impl App {
     fn reload_history(&mut self) {
         if let Some(h) = &mut self.history {
             self.learned = h.all();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            self.learning_stats = (!self.learned.is_empty())
+                .then(|| learning_page::LearningStats::new(&self.learned, now));
         }
     }
 

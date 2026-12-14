@@ -10,11 +10,12 @@ use sweet_engine::learning::Learned;
 
 use super::App;
 
-const DAY: u64 = 24 * 3600;
+/// A day in the unit of [`Learned::last`] (Unix milliseconds).
+const DAY: u64 = 24 * 3600 * 1000;
 
 /// Totals over the learned conversions, for the statistics card.
 #[derive(Debug, PartialEq)]
-struct LearningStats {
+pub(super) struct LearningStats {
     words: usize,
     readings: usize,
     choices: u64,
@@ -25,7 +26,8 @@ struct LearningStats {
 }
 
 impl LearningStats {
-    fn new(learned: &[(String, Learned)], now: u64) -> Self {
+    /// `now` is in Unix milliseconds, like [`Learned::last`].
+    pub(super) fn new(learned: &[(String, Learned)], now: u64) -> Self {
         let within = |secs: u64| {
             learned
                 .iter()
@@ -201,11 +203,8 @@ impl App {
             };
         }
 
-        if !self.learned.is_empty() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            learning_stats_card(ui, &LearningStats::new(&self.learned, now));
+        if let Some(stats) = &self.learning_stats {
+            learning_stats_card(ui, stats);
         }
 
         section_header(ui, "学習履歴");
