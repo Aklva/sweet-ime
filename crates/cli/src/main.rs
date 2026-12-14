@@ -46,10 +46,8 @@ fn main() -> Result<()> {
     let rerank = if args[2] == "audit" { None } else { std::env::var("SWEET_ZENZ").ok() };
     if let Some(path) = rerank {
         let t = Instant::now();
-        let zenz = match std::env::var_os("SWEET_ZENZ_CACHE") {
-            Some(cache) => sweet_zenz::Zenz::load_cached(&path, cache)?,
-            None => sweet_zenz::Zenz::load(&path)?,
-        };
+        let cache = std::env::var_os("SWEET_ZENZ_CACHE").map(std::path::PathBuf::from);
+        let zenz = sweet_zenz::Zenz::load_with_cache(&path, cache.as_deref())?;
         let mut r = sweet_zenz::ZenzReranker::new(zenz);
         if let Some(n) = std::env::var("SWEET_RERANK_N").ok().and_then(|v| v.parse().ok()) {
             r.n = n;

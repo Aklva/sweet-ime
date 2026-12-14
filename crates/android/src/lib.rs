@@ -91,11 +91,9 @@ fn wanted_zenz(neural: bool) -> Option<PathBuf> {
 fn build(dict: &Path, zenz: Option<&Path>) -> Option<Converter> {
     let mut conv = paths::with_user_data(Converter::new(Dictionary::open(dict).ok()?));
     // The cache saves quantizing the model each time the process starts.
-    let load = |p: &Path| match paths::zenz_cache_dir() {
-        Some(cache) => sweet_zenz::Zenz::load_cached(p, cache),
-        None => sweet_zenz::Zenz::load(p),
-    };
-    if let Some(z) = zenz.and_then(|p| load(p).ok()) {
+    let cache = paths::zenz_cache_dir();
+    if let Some(z) = zenz.and_then(|p| sweet_zenz::Zenz::load_with_cache(p, cache.as_deref()).ok())
+    {
         conv = conv.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(z)));
     }
     let o = paths::load_options();
@@ -377,8 +375,7 @@ impl Context {
                 .then(|| self.snapshot());
         }
         let key = Self::key_of(code)?;
-        let typing = matches!(key, Key::Char(_) | Key::ShiftedLetter(_));
-        if !self.session.is_active() && !typing && !matches!(key, Key::Space | Key::HalfSpace) {
+        if !self.session.is_active() && !key.starts_composition() {
             return None;
         }
         // With the list open, digits pick candidates on the desktop; on the
