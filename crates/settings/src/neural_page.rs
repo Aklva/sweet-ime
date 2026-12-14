@@ -1337,9 +1337,12 @@ fn start_import(src_path: &Path, data_dir: &Path, ctx: egui::Context) -> Result<
 impl App {
     pub(super) fn poll_download(&mut self, ctx: &egui::Context) {
         let finished = self.download.as_mut().and_then(Download::poll);
-        if let Some(true) = finished {
+        if let Some(true) = finished
+            && let Some(download) = self.download.take()
+        {
             invalidate_inventory_cache(ctx);
-            let target = self.download.take().unwrap().target.clone();
+            let target = download.target.clone();
+            drop(download);
             if let Some(dir) = paths::data_dir() {
                 match target {
                     DownloadTarget::Builtin(kind) => match activate_model(&dir, kind) {

@@ -88,6 +88,18 @@ const ROW_H: f32 = 32.0;
 /// default keeps the long-standing look.
 const DEFAULT_ROW_GAP: f32 = 2.0;
 
+/// How the settings ask the candidate list to look.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ListLook<'a> {
+    /// The rainbow border (`gaming_mode`), drawn only with a list.
+    pub gaming_mode: bool,
+    /// Fade the window in and out (`window_fade`).
+    pub window_fade: bool,
+    /// The candidate font; empty for the default.
+    pub font_family: &'a str,
+    pub rows: RowStyle,
+}
+
 /// How the candidate rows are spaced and divided.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowStyle {
@@ -366,6 +378,9 @@ pub(crate) fn palette() -> Palette {
     }
 }
 
+/// The candidate window's brushes, kept with the colors they were set to.
+/// Clones share the same brushes.
+#[derive(Clone)]
 struct CachedBrushes {
     text: ID2D1SolidColorBrush,
     sub: ID2D1SolidColorBrush,
@@ -377,6 +392,51 @@ struct CachedBrushes {
     hover_color: D2D1_COLOR_F,
     accent_color: D2D1_COLOR_F,
     separator_color: D2D1_COLOR_F,
+}
+
+impl CachedBrushes {
+    fn new(rt: &ID2D1RenderTarget, pal: &Palette) -> Result<Self> {
+        unsafe {
+            Ok(Self {
+                text: rt.CreateSolidColorBrush(&pal.text, None)?,
+                sub: rt.CreateSolidColorBrush(&pal.sub, None)?,
+                hover: rt.CreateSolidColorBrush(&pal.hover, None)?,
+                accent: rt.CreateSolidColorBrush(&pal.accent, None)?,
+                separator: rt.CreateSolidColorBrush(&pal.separator, None)?,
+                text_color: pal.text,
+                sub_color: pal.sub,
+                hover_color: pal.hover,
+                accent_color: pal.accent,
+                separator_color: pal.separator,
+            })
+        }
+    }
+
+    /// Sets the colors that changed since the last frame.
+    fn sync(&mut self, pal: &Palette) {
+        unsafe {
+            if !color_eq(self.text_color, pal.text) {
+                self.text.SetColor(&pal.text);
+                self.text_color = pal.text;
+            }
+            if !color_eq(self.sub_color, pal.sub) {
+                self.sub.SetColor(&pal.sub);
+                self.sub_color = pal.sub;
+            }
+            if !color_eq(self.hover_color, pal.hover) {
+                self.hover.SetColor(&pal.hover);
+                self.hover_color = pal.hover;
+            }
+            if !color_eq(self.accent_color, pal.accent) {
+                self.accent.SetColor(&pal.accent);
+                self.accent_color = pal.accent;
+            }
+            if !color_eq(self.separator_color, pal.separator) {
+                self.separator.SetColor(&pal.separator);
+                self.separator_color = pal.separator;
+            }
+        }
+    }
 }
 
 fn color_eq(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> bool {
@@ -1124,17 +1184,19 @@ impl CandidateWindow {
     }
 
     /// Shows the candidate list and/or typed input next to the focused text.
-    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &self,
         list: Option<&CandidateList>,
         input: Option<&str>,
         anchor: RECT,
-        gaming_mode: bool,
-        window_fade: bool,
-        font_family: &str,
-        rows_style: RowStyle,
+        look: &ListLook,
     ) {
+        let ListLook {
+            gaming_mode,
+            window_fade,
+            font_family,
+            rows: rows_style,
+        } = *look;
         let gaming_mode = gaming_mode && list.is_some();
         let hwnd = self.hwnd;
         unsafe {
@@ -1819,77 +1881,54 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
-        if let Some((target, bitmap)) = st.target.as_mut() {
-            if size.width > bitmap.size.width || size.height > bitmap.size.height {
-                let grown = D2D_SIZE_U {
-                    width: size.width.max(bitmap.size.width),
-                    height: size.height.max(bitmap.size.height),
-                };
-                *bitmap = LayeredBitmap::new(grown)?;
+        let rt: ID2D1RenderTarget = match st.target.as_mut() {
+            Some((target, bitmap)) => {
+                if size.width > bitmap.size.width || size.height > bitmap.size.height {
+                    let grown = D2D_SIZE_U {
+                        width: size.width.max(bitmap.size.width),
+                        height: size.height.max(bitmap.size.height),
+                    };
+                    *bitmap = LayeredBitmap::new(grown)?;
+                }
+                target.BindDC(bitmap.dc, &rc)?;
+                target.cast()?
             }
-            target.BindDC(bitmap.dc, &rc)?;
-        }
-        if st.target.is_none() {
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: if st.per_pixel_alpha {
-                        D2D1_ALPHA_MODE_PREMULTIPLIED
-                    } else {
-                        D2D1_ALPHA_MODE_IGNORE
+            None => {
+                let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: if st.per_pixel_alpha {
+                            D2D1_ALPHA_MODE_PREMULTIPLIED
+                        } else {
+                            D2D1_ALPHA_MODE_IGNORE
+                        },
                     },
-                },
-                ..Default::default()
-            };
-            let bitmap = LayeredBitmap::new(size)?;
-            let target = st.d2d.CreateDCRenderTarget(&props)?;
-            target.BindDC(bitmap.dc, &rc)?;
-            st.target = Some((target, bitmap));
-            st.brushes = None;
-        }
-        let rt: ID2D1RenderTarget = st.target.as_ref().unwrap().0.cast()?;
+                    ..Default::default()
+                };
+                let bitmap = LayeredBitmap::new(size)?;
+                let target = st.d2d.CreateDCRenderTarget(&props)?;
+                target.BindDC(bitmap.dc, &rc)?;
+                let rt = target.cast()?;
+                st.target = Some((target, bitmap));
+                st.brushes = None;
+                rt
+            }
+        };
         if st.gaming_mode && st.rainbow_border.is_none() {
             st.rainbow_border = make_rainbow_border(&rt).ok();
         }
-        match st.brushes.as_mut() {
-            Some(b) => {
-                if !color_eq(b.text_color, st.pal.text) {
-                    b.text.SetColor(&st.pal.text);
-                    b.text_color = st.pal.text;
-                }
-                if !color_eq(b.sub_color, st.pal.sub) {
-                    b.sub.SetColor(&st.pal.sub);
-                    b.sub_color = st.pal.sub;
-                }
-                if !color_eq(b.hover_color, st.pal.hover) {
-                    b.hover.SetColor(&st.pal.hover);
-                    b.hover_color = st.pal.hover;
-                }
-                if !color_eq(b.accent_color, st.pal.accent) {
-                    b.accent.SetColor(&st.pal.accent);
-                    b.accent_color = st.pal.accent;
-                }
-                if !color_eq(b.separator_color, st.pal.separator) {
-                    b.separator.SetColor(&st.pal.separator);
-                    b.separator_color = st.pal.separator;
-                }
+        let brushes = match &mut st.brushes {
+            Some(cached) => {
+                cached.sync(&st.pal);
+                cached.clone()
             }
             None => {
-                st.brushes = Some(CachedBrushes {
-                    text: rt.CreateSolidColorBrush(&st.pal.text, None)?,
-                    sub: rt.CreateSolidColorBrush(&st.pal.sub, None)?,
-                    hover: rt.CreateSolidColorBrush(&st.pal.hover, None)?,
-                    accent: rt.CreateSolidColorBrush(&st.pal.accent, None)?,
-                    separator: rt.CreateSolidColorBrush(&st.pal.separator, None)?,
-                    text_color: st.pal.text,
-                    sub_color: st.pal.sub,
-                    hover_color: st.pal.hover,
-                    accent_color: st.pal.accent,
-                    separator_color: st.pal.separator,
-                });
+                let created = CachedBrushes::new(&rt, &st.pal)?;
+                st.brushes = Some(created.clone());
+                created
             }
-        }
+        };
         let dpi = 96.0 * st.scale;
         rt.SetDpi(dpi, dpi);
         rt.BeginDraw();
@@ -1926,7 +1965,6 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
                     });
             }
         }
-        let brushes = st.brushes.as_ref().unwrap();
         let brush = &brushes.text;
         let sub = &brushes.sub;
         let hover = &brushes.hover;
@@ -2305,7 +2343,11 @@ mod tests {
                 separator,
                 ..RowStyle::default()
             };
-            popup.show(Some(&candidates), None, anchor, false, false, "", style);
+            let look = ListLook {
+                rows: style,
+                ..ListLook::default()
+            };
+            popup.show(Some(&candidates), None, anchor, &look);
             with_state(popup.hwnd, |state| {
                 state.size_from = state.size_to;
                 state.target = None;
@@ -2424,15 +2466,7 @@ mod tests {
             right: 120,
             bottom: 100,
         };
-        popup.show(
-            Some(&candidates),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&candidates), None, anchor, &ListLook::default());
         let work = unsafe { monitor_work_area(anchor) };
         with_state(popup.hwnd, |state| {
             let (layout, _) = state.rows[0].as_ref().unwrap();
@@ -2460,27 +2494,11 @@ mod tests {
             right: 120,
             bottom: 100,
         };
-        popup.show(
-            Some(&candidates),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&candidates), None, anchor, &ListLook::default());
         let wide = with_state(popup.hwnd, |state| state.size_to.0).unwrap();
 
         candidates.items[0] = "ああ".into();
-        popup.show(
-            Some(&candidates),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&candidates), None, anchor, &ListLook::default());
         let narrow = with_state(popup.hwnd, |state| state.size_to.0).unwrap();
         assert!(narrow < wide, "candidate width stayed at {wide}");
     }
@@ -2502,15 +2520,7 @@ mod tests {
             right: 120,
             bottom: 100,
         };
-        popup.show(
-            Some(&candidates),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&candidates), None, anchor, &ListLook::default());
         with_state(popup.hwnd, |state| {
             render(popup.hwnd, state).unwrap();
             let Some((_, bitmap)) = &state.target else {
@@ -2638,15 +2648,7 @@ mod tests {
             page_size: 9,
             kind: ListKind::Conversion,
         };
-        popup.show(
-            Some(&short_list),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&short_list), None, anchor, &ListLook::default());
         // First show starts directly at target size without animating from zero.
         let initial_to = with_state(popup.hwnd, |st| {
             assert!(!st.is_resizing());
@@ -2666,15 +2668,7 @@ mod tests {
             kind: ListKind::Conversion,
         };
         let before_resize = Instant::now();
-        popup.show(
-            Some(&tall_list),
-            None,
-            anchor,
-            false,
-            false,
-            "",
-            RowStyle::default(),
-        );
+        popup.show(Some(&tall_list), None, anchor, &ListLook::default());
         with_state(popup.hwnd, |st| {
             assert_eq!(st.size_from, initial_to);
             assert!(st.size_to.0 > initial_to.0);

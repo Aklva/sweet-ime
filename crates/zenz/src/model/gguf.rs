@@ -16,7 +16,7 @@ use crate::kernels::{
 };
 
 use super::weights::{checked_config, f16_to_f32, invalid, layer_from};
-use super::{Arch, Config, EmbeddingTable, Model, R, Store};
+use super::{Arch, Config, EmbeddingTable, Model, ModelParts, R, Store};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// A model larger than this is refused before its bytes are allocated.
@@ -111,28 +111,35 @@ impl<'a> Cursor<'a> {
         Ok(v)
     }
 
+    fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        self.take(N)?
+            .first_chunk()
+            .copied()
+            .ok_or_else(|| invalid("truncated gguf file"))
+    }
+
     fn u8(&mut self) -> io::Result<u8> {
         Ok(self.take(1)?[0])
     }
 
     fn u16(&mut self) -> io::Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        self.array().map(u16::from_le_bytes)
     }
 
     fn u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        self.array().map(u32::from_le_bytes)
     }
 
     fn u64(&mut self) -> io::Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        self.array().map(u64::from_le_bytes)
     }
 
     fn f32(&mut self) -> io::Result<f32> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        self.array().map(f32::from_le_bytes)
     }
 
     fn f64(&mut self) -> io::Result<f64> {
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        self.array().map(f64::from_le_bytes)
     }
 
     fn string(&mut self) -> io::Result<String> {
@@ -1202,12 +1209,15 @@ impl Model {
                 (r, WeightMatrix::Q8(Q8Matrix::from_f32(&vals, e, v)))
             }
         } else {
-            match &wte {
-                EmbeddingTable::Q8_0(mat) => (0..0, WeightMatrix::Q8_0(mat.clone())),
-                EmbeddingTable::F32(_) => {
-                    let vals = transpose_2d(wte_f32_vals.as_deref().unwrap(), v, e);
+            match (&wte, wte_f32_vals.as_deref()) {
+                (EmbeddingTable::Q8_0(mat), _) => (0..0, WeightMatrix::Q8_0(mat.clone())),
+                (EmbeddingTable::F32(_), Some(wte_vals)) => {
+                    let vals = transpose_2d(wte_vals, v, e);
                     let r = push_aligned(&vals);
                     (r, WeightMatrix::Q8(Q8Matrix::from_f32(&vals, e, v)))
+                }
+                (EmbeddingTable::F32(_), None) => {
+                    return Err(invalid("gguf token embedding values are missing"));
                 }
             }
         };
@@ -1229,14 +1239,16 @@ impl Model {
         }
 
         let model = Self::build_weights(
-            cfg,
-            Store::Owned(flat),
-            wte,
-            wte_t,
-            wpe,
-            layers,
-            lnf_w,
-            lnf_b,
+            ModelParts {
+                cfg,
+                store: Store::Owned(flat),
+                wte,
+                wte_t,
+                wpe,
+                layers,
+                lnf_w,
+                lnf_b,
+            },
             weights,
         );
         Ok((model, vocab_json, merges_txt))

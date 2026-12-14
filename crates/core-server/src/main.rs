@@ -699,11 +699,9 @@ fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
             log(&format!("skipping {}: {err}", path.display()));
             return None;
         }
-        match &cache {
-            Some(cache) => sweet_zenz::Zenz::load_cached(&path, cache).ok(),
-            None => sweet_zenz::Zenz::load(&path).ok(),
-        }
-        .map(sweet_zenz::ZenzReranker::new)
+        sweet_zenz::Zenz::load_with_cache(&path, cache.as_deref())
+            .ok()
+            .map(sweet_zenz::ZenzReranker::new)
     })
 }
 

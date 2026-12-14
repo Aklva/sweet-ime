@@ -130,10 +130,8 @@ struct State {
     keymap: Keymap,
     modifier_tap: ModifierTap,
     modifier_context: Option<ITfContext>,
-    /// Settings file times when last loaded.
-    settings_stamp: crate::SettingsStamp,
-    /// When the settings files were last checked.
-    settings_checked_at: Option<std::time::Instant>,
+    /// Notices when the settings app saves new settings.
+    settings: sweet_engine::paths::SettingsWatch,
     /// Cached open/close state while `openclose_sink` is advised.
     open_cached: Option<bool>,
     /// The per-application settings turn the IME off in this application.
@@ -755,26 +753,10 @@ impl TextService_Impl {
     /// Pass `force = true` on thread focus so changes made in the settings app
     /// take effect immediately upon returning to an app.
     fn reload_settings_if_changed(&self, force: bool) {
-        let now = std::time::Instant::now();
-        {
-            let Ok(mut st) = self.st.try_borrow_mut() else {
-                return;
-            };
-            if !force
-                && st.settings_checked_at.is_some_and(|t| {
-                    now.saturating_duration_since(t) < std::time::Duration::from_millis(500)
-                })
-            {
-                return;
-            }
-            st.settings_checked_at = Some(now);
-        }
-        let stamp = crate::settings_stamp();
         let Ok(mut st) = self.st.try_borrow_mut() else {
             return;
         };
-        if st.settings_stamp != stamp {
-            st.settings_stamp = stamp;
+        if st.settings.changed(force) {
             st.session.options = crate::load_options();
             st.candidate_font = sweet_engine::paths::load_candidate_font();
             st.keymap = sweet_engine::paths::load_keymap();
@@ -1067,6 +1049,12 @@ impl TextService_Impl {
                 .inspect_err(|e| crate::debug_log!("private mode: save failed: {e}"))
                 .is_ok()
         };
+        // Every setting is read again below, as the periodic reload would.
+        // Mark them loaded first (after our own save) so a save that lands
+        // meanwhile is seen next time.
+        if let Ok(mut st) = self.st.try_borrow_mut() {
+            st.settings.loaded();
+        }
         // Force the flipped state in-process even if save_options failed (e.g.
         // inside an AppContainer where config.txt is read-only).
         let mut loaded = crate::load_options();
@@ -1074,9 +1062,6 @@ impl TextService_Impl {
         if let Some(c) = crate::converter() {
             c.apply_options(&loaded);
         }
-        // Taking the new stamp marks every setting as loaded, so refresh
-        // the others as the periodic reload would.
-        let stamp = crate::settings_stamp();
         let button = {
             let Ok(mut st) = self.st.try_borrow_mut() else {
                 return;
@@ -1085,7 +1070,6 @@ impl TextService_Impl {
             st.candidate_font = sweet_engine::paths::load_candidate_font();
             st.keymap = sweet_engine::paths::load_keymap();
             st.app_off = crate::app_mode() == sweet_engine::app_modes::AppMode::Off;
-            st.settings_stamp = stamp;
             st.mode_button.clone()
         };
         self.update_preserved_keys();
@@ -1235,13 +1219,7 @@ impl TextService_Impl {
         if key == sweet_engine::Key::ReportCommit {
             return self.st.borrow().session.reportable_commit().is_some();
         }
-        matches!(
-            key,
-            sweet_engine::Key::Char(_)
-                | sweet_engine::Key::ShiftedLetter(_)
-                | sweet_engine::Key::Space
-                | sweet_engine::Key::HalfSpace
-        )
+        key.starts_composition()
     }
 
     /// Whether the document still has the last commit right before the caret.
@@ -1706,11 +1684,10 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
             let this: ComObject<TextService> = self.to_object();
             let needs_window = {
                 let mut st = self.st.borrow_mut();
+                st.settings.loaded();
                 st.session.options = crate::load_options();
                 st.candidate_font = sweet_engine::paths::load_candidate_font();
                 st.keymap = sweet_engine::paths::load_keymap();
-                st.settings_stamp = crate::settings_stamp();
-                st.settings_checked_at = Some(std::time::Instant::now());
                 st.app_off = app_mode == AppMode::Off;
                 let imm = st.thread_mgr.as_ref().is_some_and(immersive);
                 crate::debug_log!("activate: immersive={imm}");

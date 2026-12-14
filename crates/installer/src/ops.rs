@@ -887,7 +887,7 @@ pub fn download_model(target: &Path, model: &str, mut line: impl FnMut(String)) 
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("powershell: {e}"))?;
-    let err = child.stderr.take().unwrap();
+    let err = child.stderr.take().expect("piped stderr");
     let err_thread = std::thread::spawn(move || {
         std::io::BufReader::new(err)
             .lines()
@@ -895,7 +895,7 @@ pub fn download_model(target: &Path, model: &str, mut line: impl FnMut(String)) 
             .collect::<Vec<_>>()
             .join("\n")
     });
-    for l in std::io::BufReader::new(child.stdout.take().unwrap())
+    for l in std::io::BufReader::new(child.stdout.take().expect("piped stdout"))
         .lines()
         .map_while(std::result::Result::ok)
     {

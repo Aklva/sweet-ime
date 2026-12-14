@@ -299,6 +299,13 @@ fn take<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> io::Result<&'a [u8]> {
     Ok(s)
 }
 
+fn take_array<const N: usize>(data: &[u8], pos: &mut usize) -> io::Result<[u8; N]> {
+    take(data, pos, N)?
+        .first_chunk()
+        .copied()
+        .ok_or_else(|| invalid("truncated payload"))
+}
+
 /// Reads and decompresses the payload.
 pub fn read() -> io::Result<Vec<Entry>> {
     with_self_bytes(|bytes| {
@@ -309,29 +316,25 @@ pub fn read() -> io::Result<Vec<Entry>> {
         if p.len() < 12 || &p[..8] != PAYLOAD_MAGIC {
             return Err(invalid("bad payload"));
         }
-        let count = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+        let mut pos = 8;
+        let count = u32::from_le_bytes(take_array(p, &mut pos)?) as usize;
         // Each entry needs at least 18 bytes (name length, size, compressed
         // length, and the name/data themselves). Reject a count that cannot fit
         // before reserving memory for it.
         if count > (p.len() - 12) / 18 {
             return Err(invalid("bad payload entry count"));
         }
-        let mut pos = 12;
         let mut out = Vec::new();
         out.try_reserve(count)
             .map_err(|_| invalid("payload entry count too large"))?;
         for _ in 0..count {
-            let nlen = u16::from_le_bytes(take(p, &mut pos, 2)?.try_into().unwrap()) as usize;
+            let nlen = u16::from_le_bytes(take_array(p, &mut pos)?) as usize;
             let name = String::from_utf8(take(p, &mut pos, nlen)?.to_vec())
                 .map_err(|_| invalid("name"))?;
-            let size = usize::try_from(u64::from_le_bytes(
-                take(p, &mut pos, 8)?.try_into().unwrap(),
-            ))
-            .map_err(|_| invalid("payload entry too large"))?;
-            let clen = usize::try_from(u64::from_le_bytes(
-                take(p, &mut pos, 8)?.try_into().unwrap(),
-            ))
-            .map_err(|_| invalid("payload entry too large"))?;
+            let size = usize::try_from(u64::from_le_bytes(take_array(p, &mut pos)?))
+                .map_err(|_| invalid("payload entry too large"))?;
+            let clen = usize::try_from(u64::from_le_bytes(take_array(p, &mut pos)?))
+                .map_err(|_| invalid("payload entry too large"))?;
             let data =
                 miniz_oxide::inflate::decompress_to_vec_with_limit(take(p, &mut pos, clen)?, size)
                     .map_err(|_| invalid("corrupt file data"))?;
