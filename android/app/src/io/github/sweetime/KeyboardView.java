@@ -173,18 +173,23 @@ final class KeyboardView extends View {
     private float flickRowHeightDp = 58;
     private float punctuationWidth = 1;
 
-    // Swiping on the space bar moves the caret.
+    // Swiping on the space bar moves the caret; on the arrows also up and down.
     private float swipeX;
+    private float swipeY;
     private boolean swiped;
 
     private float flickStartX;
     private float flickStartY;
     private int flickDirection;
 
-    /** Backspace and the arrows act on press and repeat while held. */
+    /** Backspace and the arrows repeat while held. */
     private static boolean repeats(KeyDef k) {
-        return k.code == Native.KEY_BACKSPACE || k.code == Native.KEY_LEFT
-                || k.code == Native.KEY_RIGHT;
+        return k.code == Native.KEY_BACKSPACE || isArrow(k);
+    }
+
+    /** The arrows act on release, so a swipe on them moves only where it goes. */
+    private static boolean isArrow(KeyDef k) {
+        return k.code == Native.KEY_LEFT || k.code == Native.KEY_RIGHT;
     }
 
     /** The pressed key already acted (repeat, long press, swipe): releasing types nothing. */
@@ -194,6 +199,7 @@ final class KeyboardView extends View {
         @Override
         public void run() {
             if (pressed != null && repeats(pressed) && listener != null) {
+                used = true;
                 listener.onKey(pressed.code);
                 handler.postDelayed(this, pressed.code == Native.KEY_BACKSPACE ? 50 : 70);
             }
@@ -824,6 +830,7 @@ final class KeyboardView extends View {
         if (pressed.code != SHIFT) lastShiftTap = 0;
         feedback(pressed);
         swipeX = e.getX(index);
+        swipeY = e.getY(index);
         startFlick(e.getX(index), e.getY(index));
         swiped = false;
         hintEntered = false;
@@ -834,8 +841,10 @@ final class KeyboardView extends View {
         used = false;
         if (pressed.hint != null) handler.postDelayed(longPress, 350);
         if (repeats(pressed)) {
-            fire(pressed);
-            used = true;
+            if (!isArrow(pressed)) {
+                fire(pressed);
+                used = true;
+            }
             handler.postDelayed(repeat, 400);
         }
     }
@@ -872,6 +881,35 @@ final class KeyboardView extends View {
             handler.removeCallbacks(longPress);
         }
         return true;
+    }
+
+    /**
+     * Moves the caret by steps while a finger swipes on an arrow key: left
+     * and right by characters, up and down by lines (#368).
+     */
+    private void swipeArrow(float x, float y) {
+        if (!swiped) {
+            float threshold = FLICK_THRESHOLD_DP * density;
+            if (Math.max(Math.abs(x - flickStartX), Math.abs(y - flickStartY)) < threshold) return;
+            // Repeating already moved the caret: keep doing only that.
+            if (used) return;
+            swiped = true;
+            handler.removeCallbacks(repeat);
+            swipeX = flickStartX;
+            swipeY = flickStartY;
+        }
+        float stepX = 14 * density;
+        float stepY = 28 * density;
+        while (Math.abs(x - swipeX) >= stepX) {
+            boolean right = x > swipeX;
+            swipeX += right ? stepX : -stepX;
+            if (listener != null) listener.onKey(right ? Native.KEY_RIGHT : Native.KEY_LEFT);
+        }
+        while (Math.abs(y - swipeY) >= stepY) {
+            boolean down = y > swipeY;
+            swipeY += down ? stepY : -stepY;
+            if (listener != null) listener.onKey(down ? Native.KEY_DOWN : Native.KEY_UP);
+        }
     }
 
     private void endPress() {
@@ -931,6 +969,10 @@ final class KeyboardView extends View {
                     return true;
                 }
                 if (updateHintFlick(x, y)) return true;
+                if (isArrow(pressed)) {
+                    swipeArrow(x, y);
+                    return true;
+                }
                 if (pressed.code == Native.KEY_SPACE) {
                     float step = 14 * density;
                     while (Math.abs(x - swipeX) >= step) {

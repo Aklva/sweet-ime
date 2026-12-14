@@ -1382,6 +1382,12 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             case Native.KEY_RIGHT:
                 moveCaret(ic, code == Native.KEY_RIGHT);
                 break;
+            case Native.KEY_UP:
+            case Native.KEY_DOWN:
+                // The editor knows its line layout: let it move the caret.
+                sendDownUpKeyEvents(code == Native.KEY_UP
+                        ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN);
+                break;
             case Native.KEY_ESCAPE:
                 break;
             default:
