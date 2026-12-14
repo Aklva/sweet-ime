@@ -6,7 +6,96 @@ use sweet_ui::{
     setting_row_custom, toggle,
 };
 
+use sweet_engine::learning::Learned;
+
 use super::App;
+
+const DAY: u64 = 24 * 3600;
+
+/// Totals over the learned conversions, for the statistics card.
+#[derive(Debug, PartialEq)]
+struct LearningStats {
+    words: usize,
+    readings: usize,
+    choices: u64,
+    /// Words used within the last day, week and 30 days.
+    recent: [usize; 3],
+    /// The most chosen words: surface, reading, count.
+    top: Vec<(String, String, u32)>,
+}
+
+impl LearningStats {
+    fn new(learned: &[(String, Learned)], now: u64) -> Self {
+        let within = |secs: u64| {
+            learned
+                .iter()
+                .filter(|(_, e)| now.saturating_sub(e.last) < secs)
+                .count()
+        };
+        let mut readings: Vec<&str> = learned.iter().map(|(r, _)| r.as_str()).collect();
+        readings.sort_unstable();
+        readings.dedup();
+        let mut top: Vec<&(String, Learned)> = learned.iter().collect();
+        // Most chosen first; the more recent one wins a tie.
+        top.sort_by_key(|(_, e)| (std::cmp::Reverse(e.count), std::cmp::Reverse(e.last)));
+        Self {
+            words: learned.len(),
+            readings: readings.len(),
+            choices: learned.iter().map(|(_, e)| u64::from(e.count)).sum(),
+            recent: [within(DAY), within(7 * DAY), within(30 * DAY)],
+            top: top
+                .into_iter()
+                .take(5)
+                .map(|(r, e)| (e.surface.clone(), r.clone(), e.count))
+                .collect(),
+        }
+    }
+}
+
+fn learning_stats_card(ui: &mut egui::Ui, stats: &LearningStats) {
+    section_header(ui, "学習の統計");
+    card_frame(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.columns(4, |cols| {
+            let tiles = [
+                (stats.words.to_string(), "覚えた単語"),
+                (stats.readings.to_string(), "読みの種類"),
+                (stats.choices.to_string(), "選んだ回数の合計"),
+                (stats.recent[1].to_string(), "直近 7 日に使った単語"),
+            ];
+            for (col, (value, caption)) in cols.iter_mut().zip(tiles) {
+                col.vertical(|ui| {
+                    ui.label(RichText::new(value).size(22.0).strong());
+                    ui.label(RichText::new(caption).small().weak());
+                });
+            }
+        });
+        ui.add_space(sweet_ui::metrics::S);
+        ui.label(
+            RichText::new(format!(
+                "使った単語: 直近 24 時間 {} 件 / 7 日 {} 件 / 30 日 {} 件",
+                stats.recent[0], stats.recent[1], stats.recent[2]
+            ))
+            .small()
+            .weak(),
+        );
+        if !stats.top.is_empty() {
+            ui.add_space(sweet_ui::metrics::S);
+            ui.label(RichText::new("よく使う単語").size(15.5));
+            for (rank, (surface, reading, count)) in stats.top.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}.", rank + 1)).weak());
+                    ui.label(RichText::new(surface).size(16.0));
+                    ui.label(RichText::new(reading).weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(sweet_ui::metrics::S);
+                        ui.label(RichText::new(format!("{count} 回")).small().weak());
+                    });
+                });
+            }
+        }
+    });
+}
 
 impl App {
     pub(super) fn learning_page(&mut self, ui: &mut egui::Ui) {
@@ -110,6 +199,13 @@ impl App {
                 Some(Err(e)) => Some((format!("消去できませんでした: {e}"), false)),
                 None => None,
             };
+        }
+
+        if !self.learned.is_empty() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            learning_stats_card(ui, &LearningStats::new(&self.learned, now));
         }
 
         section_header(ui, "学習履歴");
@@ -217,5 +313,53 @@ impl App {
             }
         });
         self.reports.ui(ui, &mut self.status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(reading: &str, surface: &str, count: u32, last: u64) -> (String, Learned) {
+        (
+            reading.into(),
+            Learned {
+                surface: surface.into(),
+                lid: 0,
+                rid: 0,
+                count,
+                last,
+            },
+        )
+    }
+
+    #[test]
+    fn stats_count_words_readings_choices_and_recent_use() {
+        let now = 100 * DAY;
+        let learned = [
+            word("きかい", "機械", 3, now - 60),
+            word("きかい", "機会", 1, now - 2 * DAY),
+            word("めがね", "メガネ", 5, now - 10 * DAY),
+            word("あらし", "荒らし", 1, now - 40 * DAY),
+        ];
+        let stats = LearningStats::new(&learned, now);
+        assert_eq!(stats.words, 4);
+        assert_eq!(stats.readings, 3);
+        assert_eq!(stats.choices, 10);
+        assert_eq!(stats.recent, [1, 2, 3]);
+        assert_eq!(
+            stats.top[..2],
+            [
+                ("メガネ".into(), "めがね".into(), 5),
+                ("機械".into(), "きかい".into(), 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn stats_rank_ties_by_the_most_recent_use() {
+        let learned = [word("あ", "亜", 1, 10), word("い", "胃", 1, 20)];
+        let stats = LearningStats::new(&learned, 30);
+        assert_eq!(stats.top[0].0, "胃");
     }
 }
