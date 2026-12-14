@@ -1206,7 +1206,12 @@ impl TextService_Impl {
             if ind != 0 {
                 crate::mode_indicator::hide_hwnd(HWND(ind as *mut _));
             }
-            self.update(&ctx, cloud_reading)?;
+            // The session already took the key, so it stays eaten even if
+            // the document refused the update: handing it to the application
+            // would insert it next to the composition (#360).
+            if let Err(e) = self.update(&ctx, cloud_reading) {
+                crate::debug_log!("update after key: {e}");
+            }
             self.request_live_refinement();
         }
         Ok(BOOL(consumed as i32))
@@ -1385,12 +1390,13 @@ impl TextService_Impl {
     }
 
     /// Pushes the session state (commit text, preedit, candidates) into the
-    /// document through an edit session.
+    /// document through an edit session. Hosts that refuse the synchronous
+    /// lock (OneNote, #360) get the update as soon as they grant one.
     fn update(&self, ctx: &ITfContext, cloud_reading: Option<String>) -> Result<()> {
         let this: ComObject<TextService> = self.to_object();
         let tid = self.st.try_borrow().map_or(0, |st| st.tid);
         let target = ctx.clone();
-        edit::request(ctx, tid, move |ec| {
+        let push = move |ec: u32| {
             update_document(&this, ec, &target)?;
             if let Some(reading) = &cloud_reading
                 && document::feedback_field(&target, ec)
@@ -1408,6 +1414,10 @@ impl TextService_Impl {
                 }
             }
             Ok(())
+        };
+        edit::request(ctx, tid, push.clone()).or_else(|e| {
+            crate::debug_log!("synchronous update refused: {e}");
+            edit::request_any(ctx, tid, push)
         })
     }
 

@@ -1829,6 +1829,34 @@ fn main() -> Result<()> {
         h.key(0x1B);
         h.key(0x1B);
 
+        // OneNote refuses the synchronous lock for the first key (#360).
+        h.clear();
+        h.store.reject_sync.set(true);
+        let eaten = h.key(0x4B);
+        pump();
+        h.store.reject_sync.set(false);
+        check(
+            "first key eaten without a synchronous lock",
+            eaten.to_string(),
+            "true",
+            &mut fails,
+        );
+        check(
+            "first key composes without a synchronous lock",
+            h.text(),
+            "k",
+            &mut fails,
+        );
+        h.key(0x4F);
+        check(
+            "first key does not stay before the kana",
+            h.text().contains('k').to_string(),
+            "false",
+            &mut fails,
+        );
+        h.key(0x1B);
+        h.key(0x1B);
+
         h.clear();
         h.type_str("kana");
         let composed = h.text();
