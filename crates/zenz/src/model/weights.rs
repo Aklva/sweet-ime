@@ -42,6 +42,15 @@ fn model_size(value: u64) -> io::Result<usize> {
     usize::try_from(value).map_err(|_| invalid("model size out of range"))
 }
 
+/// The little-endian 64-bit size stored at `start`.
+fn size_at(data: &[u8], start: usize) -> io::Result<usize> {
+    let bytes = data
+        .get(start..)
+        .and_then(<[u8]>::first_chunk)
+        .ok_or_else(|| invalid("truncated model section"))?;
+    model_size(u64::from_le_bytes(*bytes))
+}
+
 fn product(a: usize, b: usize) -> io::Result<usize> {
     a.checked_mul(b)
         .ok_or_else(|| invalid("model dimensions overflow"))
@@ -177,7 +186,7 @@ fn load_tensors(path: &Path) -> io::Result<TensorMap> {
     if data.len() < 8 {
         return Err(invalid("safetensors too small"));
     }
-    let n = model_size(u64::from_le_bytes(data[..8].try_into().unwrap()))?;
+    let n = size_at(&data, 0)?;
     let header: serde_json::Value =
         serde_json::from_slice(section(&data, 8, n)?).map_err(|e| invalid(e.to_string()))?;
     let body = &data[8 + n..];
@@ -577,33 +586,32 @@ impl Model {
             .into_iter()
             .map(|(n, r)| (n, serde_json::json!([r.start, r.end])))
             .collect();
-        let mut header = serde_json::json!({
-            "n_embd": c.n_embd, "n_head": c.n_head, "n_layer": c.n_layer,
-            "n_positions": c.n_positions, "vocab_size": c.vocab_size, "eps": c.eps,
-            "tensors": tensors, "vocab": vocab_json, "merges": merges_txt,
-        });
-        header
-            .as_object_mut()
-            .unwrap()
-            .insert("n_ff".to_string(), serde_json::json!(c.n_ff));
+        let mut header: serde_json::Map<String, serde_json::Value> = [
+            ("n_embd", serde_json::json!(c.n_embd)),
+            ("n_head", serde_json::json!(c.n_head)),
+            ("n_layer", serde_json::json!(c.n_layer)),
+            ("n_positions", serde_json::json!(c.n_positions)),
+            ("vocab_size", serde_json::json!(c.vocab_size)),
+            ("eps", serde_json::json!(c.eps)),
+            ("n_ff", serde_json::json!(c.n_ff)),
+            ("tensors", serde_json::Value::Object(tensors)),
+            ("vocab", serde_json::json!(vocab_json)),
+            ("merges", serde_json::json!(merges_txt)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
         if c.arch == Arch::Llama {
-            let obj = header.as_object_mut().unwrap();
-            obj.insert("arch".to_string(), serde_json::json!("llama"));
-            obj.insert("n_kv_head".to_string(), serde_json::json!(c.n_kv_head));
-            obj.insert("rope_theta".to_string(), serde_json::json!(c.rope_theta));
-            obj.insert("rope_dim".to_string(), serde_json::json!(c.rope_dim));
+            header.insert("arch".to_string(), serde_json::json!("llama"));
+            header.insert("n_kv_head".to_string(), serde_json::json!(c.n_kv_head));
+            header.insert("rope_theta".to_string(), serde_json::json!(c.rope_theta));
+            header.insert("rope_dim".to_string(), serde_json::json!(c.rope_dim));
         }
         if let Some(bos) = c.bos_token_id {
-            header
-                .as_object_mut()
-                .unwrap()
-                .insert("bos_token_id".to_string(), serde_json::json!(bos));
+            header.insert("bos_token_id".to_string(), serde_json::json!(bos));
         }
         if let Some(eos) = c.eos_token_id {
-            header
-                .as_object_mut()
-                .unwrap()
-                .insert("eos_token_id".to_string(), serde_json::json!(eos));
+            header.insert("eos_token_id".to_string(), serde_json::json!(eos));
         }
 
         let mut raw_bytes: Vec<u8> = Vec::new();
@@ -696,7 +704,7 @@ impl Model {
                     }
                 }
             }
-            header.as_object_mut().unwrap().insert(
+            header.insert(
                 "quantized_tensors".to_string(),
                 serde_json::Value::Object(qmap),
             );
@@ -748,21 +756,17 @@ impl Model {
                 .checked_mul(64)
                 .ok_or_else(|| invalid("model offset out of range"))
         };
-        let hl = model_size(u64::from_le_bytes(map[8..16].try_into().unwrap()))?;
+        let hl = size_at(&map, 8)?;
         let hdr: serde_json::Value =
             serde_json::from_slice(section(&map, 16, hl)?).map_err(|e| invalid(e.to_string()))?;
         let length_offset = align(16 + hl)?;
-        let n = model_size(u64::from_le_bytes(
-            section(&map, length_offset, 8)?.try_into().unwrap(),
-        ))?;
+        let n = size_at(&map, length_offset)?;
         let off = align(length_offset + 8)?;
         let f32_bytes = product(n, 4)?;
         section(&map, off, f32_bytes)?;
         let (raw_off, raw_len) = if is_v2 {
             let raw_len_off = align(off + f32_bytes)?;
-            let raw_len = model_size(u64::from_le_bytes(
-                section(&map, raw_len_off, 8)?.try_into().unwrap(),
-            ))?;
+            let raw_len = size_at(&map, raw_len_off)?;
             let raw_off = align(raw_len_off + 8)?;
             section(&map, raw_off, raw_len)?;
             (raw_off, raw_len)
