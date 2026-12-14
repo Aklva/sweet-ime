@@ -242,6 +242,14 @@ pub fn options_to_table(o: &Options) -> Table {
     t.insert("learning".into(), Value::Boolean(o.learning));
     t.insert("private_mode".into(), Value::Boolean(o.private_mode));
     t.insert("mode_indicator".into(), Value::Boolean(o.mode_indicator));
+    t.insert(
+        "mode_icon_style".into(),
+        Value::String(o.mode_icon_style.id().into()),
+    );
+    t.insert(
+        "app_icon_style".into(),
+        Value::String(o.app_icon_style.id().into()),
+    );
     for (k, v) in display_to_table(o) {
         t.insert(k, v);
     }
@@ -340,6 +348,16 @@ pub fn options_from_table(t: &Table) -> Options {
             "mode_indicator" => {
                 if let Some(b) = parse_bool(v) {
                     o.mode_indicator = b;
+                }
+            }
+            "mode_icon_style" => {
+                if let Some(s) = v.as_str() {
+                    o.mode_icon_style = crate::ModeIconStyle::from_id(s).unwrap_or_default();
+                }
+            }
+            "app_icon_style" => {
+                if let Some(s) = v.as_str() {
+                    o.app_icon_style = crate::AppIconStyle::from_id(s).unwrap_or_default();
                 }
             }
             "theme" => {
@@ -1156,6 +1174,8 @@ mod tests {
             learning: true,
             private_mode: true,
             mode_indicator: false,
+            mode_icon_style: crate::ModeIconStyle::Circle,
+            app_icon_style: crate::AppIconStyle::Lavender,
             theme: Theme::Sakura,
             window_fade: false,
             animation_speed: AnimationSpeed::Slow,

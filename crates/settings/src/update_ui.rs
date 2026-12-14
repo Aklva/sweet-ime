@@ -278,7 +278,7 @@ pub fn check_at_sign_in() -> eframe::Result<()> {
             } else {
                 "Sweet IME のアップデート"
             })
-            .with_icon(sweet_ui::app_icon())
+            .with_icon(crate::window_icon())
             .with_app_id("sweet-settings")
             .with_inner_size([520.0, 360.0])
             .with_resizable(false)

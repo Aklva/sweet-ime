@@ -276,7 +276,7 @@ pub(crate) fn theme_colors() -> sweet_engine::theme::Colors {
     }
 }
 
-pub(crate) type SettingsStamp = [Option<std::time::SystemTime>; 2];
+pub(crate) type SettingsStamp = [Option<std::time::SystemTime>; 4];
 
 /// Modification times of the settings files; a change means the settings
 /// app saved something and the service should reload.

@@ -146,6 +146,8 @@ curl -s -X POST -d '{"hiragana":"かんじ","num_candidates":5}' http://127.0.0.
 | `user_dict.tsv` | ユーザー辞書（Mozc / MS IME 形式インポート対応） | ユーザー辞書 | ユーザー辞書 |
 | `reports.tsv` | 誤変換レポート | 誤変換レポート | 誤変換レポート |
 | `legacy/` | 旧 `.txt` 設定ファイルの自動退避先 | 同じ | 同じ |
+| `mode-icon-on.png`・`mode-icon-off.png` | タスクバーの入力モードのアイコン「あ」「A」に使う画像（`mode_icon_style = "custom"`） | なし | なし |
+| `app-icon.png` | 設定アプリのアイコンに使う画像（`app_icon_style = "custom"`） | 同じ | なし |
 | `dictionaries\*.dict` | 外部辞書（`%LOCALAPPDATA%\SweetIME\dictionaries\`） | 外部辞書（`$XDG_DATA_HOME/sweet-ime/dictionaries/`） | 外部辞書（`~/Library/Application Support/SweetIME/dictionaries/`） |
 | `zenz.swz` | `%LOCALAPPDATA%\SweetIME\` | `$XDG_DATA_HOME/sweet-ime/` | `~/Library/Application Support/SweetIME/` |
 
@@ -168,6 +170,8 @@ neural = true                   # zenz モデルによる並べ替え
 learning = true                 # 選んだ候補の学習
 private_mode = false            # 学習・ユーザー辞書・外部辞書を使わず、入力内容を保存しない
 mode_indicator = true           # 入力モード切替時にカーソル付近へ「あ」/「A」を表示
+mode_icon_style = "current"     # タスクバーの入力モードのアイコン (Windows): "current" (文字だけ), "badge" (四角), "circle" (丸), "custom" (画像)
+app_icon_style = "default"      # 設定アプリのアイコン (Windows / Linux の X11): "default" (いちご), "mint", "soda", "lavender", "mono", "custom" (画像)
 theme = "default"               # "default", "light", "dark", "sakura", "matcha", "midnight", "lavender", "dracula", "adwaita", "custom"
 window_fade = true              # 候補ウィンドウのフェードと設定画面のアニメーション
 animation_speed = "fast"        # "fast", "normal", "slow"

@@ -781,10 +781,12 @@ impl TextService_Impl {
             st.app_off = crate::app_mode() == sweet_engine::app_modes::AppMode::Off;
             let button = st.mode_button.clone();
             let private = st.session.options.private_mode;
+            let icon_style = st.session.options.mode_icon_style;
             drop(st);
             self.update_preserved_keys();
             if let Some(b) = button {
                 b.set_private(private);
+                b.set_icon_style(icon_style);
             }
         }
     }
@@ -1728,10 +1730,17 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
             // service; Deactivate detaches it.
             {
                 let this: ComObject<TextService> = self.to_object();
-                let private = self.st.borrow().session.options.private_mode;
-                let button = ComObject::new(ModeButton::new(true, private, move |ev| {
-                    this.on_button_event(ev)
-                }));
+                let (private, icon_style) = {
+                    let st = self.st.borrow();
+                    (
+                        st.session.options.private_mode,
+                        st.session.options.mode_icon_style,
+                    )
+                };
+                let button =
+                    ComObject::new(ModeButton::new(true, private, icon_style, move |ev| {
+                        this.on_button_event(ev)
+                    }));
                 let tm = self.st.borrow().thread_mgr.clone();
                 if let Some(mgr) = tm.and_then(|tm| tm.cast::<ITfLangBarItemMgr>().ok()) {
                     let item: ITfLangBarItem = button.to_interface();
