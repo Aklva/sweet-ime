@@ -238,10 +238,13 @@ impl Shim_Impl {
             .st
             .try_borrow_mut()
             .map_err(|_| windows_core::Error::from(E_FAIL))?;
-        if st.inner.is_none() {
-            st.inner = Some(Inner::new(load_core(&wanted_core(), true)?)?);
+        if let Some(inner) = &st.inner {
+            return Ok(inner.unk.clone());
         }
-        Ok(st.inner.as_ref().map(|i| i.unk.clone()).unwrap())
+        let inner = Inner::new(load_core(&wanted_core(), true)?)?;
+        let unk = inner.unk.clone();
+        st.inner = Some(inner);
+        Ok(unk)
     }
 
     /// Switches to the core `core.txt` names, if it is new and nothing is

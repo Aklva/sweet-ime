@@ -890,7 +890,9 @@ impl Session {
     /// moves on (committing after the last segment).
     fn choose(&mut self, conv: &dyn ConverterApi, idx: usize) -> bool {
         let feedback_allowed = self.capture_feedback && !self.is_restricted();
-        let cv = self.conv.as_mut().unwrap();
+        let Some(cv) = self.conv.as_mut() else {
+            return false;
+        };
         let s = &mut cv.segs[cv.focus];
         if idx >= s.cands.len() {
             return false;
@@ -918,8 +920,10 @@ impl Session {
         if self.conv.as_ref().is_none_or(|cv| cv.window) {
             return false;
         }
-        self.expand(conv);
-        self.conv.as_mut().unwrap().window = true;
+        let Some(cv) = self.expand(conv) else {
+            return false;
+        };
+        cv.window = true;
         true
     }
 

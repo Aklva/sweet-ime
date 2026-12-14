@@ -77,15 +77,12 @@ impl Session {
             return false;
         }
         self.cancel_simeji();
-        if !self.options.cloud_candidates()
-            || self.is_restricted()
-            || response.items.is_empty()
-            || self.conv.is_none()
-        {
+        if !self.options.cloud_candidates() || self.is_restricted() || response.items.is_empty() {
             return false;
         }
-        self.expand(conv);
-        let cv = self.conv.as_mut().unwrap();
+        let Some(cv) = self.expand(conv) else {
+            return false;
+        };
         let segment = &mut cv.segs[cv.focus];
         let start = segment.cands.len();
         for item in response.items {
@@ -343,20 +340,24 @@ impl Session {
         });
     }
 
-    pub(super) fn expand(&mut self, conv: &dyn ConverterApi) {
-        let special = {
-            let cv = self.conv.as_ref().unwrap();
-            self.special_candidates(&cv.segs[cv.focus].reading)
-        };
-        let romaji = {
-            let cv = self.conv.as_ref().unwrap();
-            self.romaji_candidates(&cv.segs[cv.focus].reading)
+    /// Fills in the focused segment's full candidate list once, and returns
+    /// the conversion (`None` when not converting).
+    pub(super) fn expand(&mut self, conv: &dyn ConverterApi) -> Option<&mut Converting> {
+        let cv = self.conv.as_ref()?;
+        let reading = &cv.segs[cv.focus].reading;
+        let (special, romaji) = if cv.segs[cv.focus].expanded {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                self.special_candidates(reading),
+                self.romaji_candidates(reading),
+            )
         };
         let page_size = self.page_size.max(1);
-        let cv = self.conv.as_mut().unwrap();
+        let cv = self.conv.as_mut()?;
         let s = &mut cv.segs[cv.focus];
         if s.expanded {
-            return;
+            return Some(cv);
         }
         s.expanded = true;
         let mut at = 1.min(s.cands.len());
@@ -411,6 +412,7 @@ impl Session {
                 _ => {}
             }
         }
+        Some(cv)
     }
 
     /// The typed keys as written, in upper case and capitalized, then the
@@ -468,7 +470,9 @@ impl Session {
     }
 
     fn resize(&mut self, conv: &dyn ConverterApi, delta: isize) {
-        let cv = self.conv.as_ref().unwrap();
+        let Some(cv) = &self.conv else {
+            return;
+        };
         let focus = cv.focus;
         let kana: String = cv.segs.iter().map(|s| s.reading.as_str()).collect();
         let mut bounds = Vec::new();
@@ -515,7 +519,9 @@ impl Session {
         };
         let mut segs = segs_from(result.first(), &kana);
         // Keep the user's choices for the untouched leading segments.
-        let old = self.conv.take().unwrap();
+        let Some(old) = self.conv.take() else {
+            return;
+        };
         for (i, o) in old.segs.into_iter().enumerate().take(focus) {
             if i < segs.len() && segs[i].reading == o.reading {
                 segs[i] = o;
@@ -561,14 +567,18 @@ impl Session {
     }
 
     pub(super) fn handle_converting(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {
-        let window = self.conv.as_ref().unwrap().window;
+        let Some(cv) = self.conv.as_mut() else {
+            return false;
+        };
+        let window = cv.window;
         // Any other key ends a run of transliteration key presses.
-        let step = self.conv.as_mut().unwrap().step.take();
+        let step = cv.step.take();
         match key {
             Key::KanaVariant | Key::KanaForm(_) => false,
             Key::Char(c) if window && ('1'..='9').contains(&c) => {
-                let page = self.candidates().unwrap().page_start();
-                self.choose(conv, page + (c as usize - '1' as usize));
+                if let Some(list) = self.candidates() {
+                    self.choose(conv, list.page_start() + (c as usize - '1' as usize));
+                }
                 true
             }
             Key::Char(c) if !c.is_control() => {
@@ -576,8 +586,9 @@ impl Session {
                 self.handle_composing(conv, key)
             }
             Key::Space | Key::Down | Key::Tab => {
-                self.expand(conv);
-                let cv = self.conv.as_mut().unwrap();
+                let Some(cv) = self.expand(conv) else {
+                    return false;
+                };
                 let s = &mut cv.segs[cv.focus];
                 if cv.window {
                     s.selected = (s.selected + 1) % s.cands.len();
@@ -590,8 +601,9 @@ impl Session {
                 true
             }
             Key::Up => {
-                self.expand(conv);
-                let cv = self.conv.as_mut().unwrap();
+                let Some(cv) = self.expand(conv) else {
+                    return false;
+                };
                 let s = &mut cv.segs[cv.focus];
                 cv.window = true;
                 s.selected = (s.selected + s.cands.len() - 1) % s.cands.len();
@@ -599,7 +611,6 @@ impl Session {
             }
             Key::PageDown | Key::PageUp if window => {
                 let ps = self.page_size.max(1);
-                let cv = self.conv.as_mut().unwrap();
                 let s = &mut cv.segs[cv.focus];
                 let n = s.cands.len();
                 s.selected = if key == Key::PageDown {
@@ -614,24 +625,24 @@ impl Session {
                 true
             }
             Key::Escape if window => {
-                self.conv.as_mut().unwrap().window = false;
+                cv.window = false;
                 true
             }
             Key::Escape | Key::Backspace => {
-                let cv = self.conv.take().unwrap();
-                if cv.corrected {
+                let corrected = cv.corrected;
+                let kana: String = cv.segs.iter().map(|s| s.reading.as_str()).collect();
+                self.conv = None;
+                if corrected {
                     // The composition still has the original keystrokes.
                     self.comp.live_off = true;
                     return true;
                 }
-                let kana: String = cv.segs.iter().map(|s| s.reading.as_str()).collect();
                 self.comp.before = kana;
                 self.comp.after.clear();
                 self.comp.composer.clear();
                 true
             }
             Key::Left | Key::Right => {
-                let cv = self.conv.as_mut().unwrap();
                 cv.window = false;
                 if key == Key::Left {
                     cv.focus = cv.focus.checked_sub(1).unwrap_or(cv.segs.len() - 1);
@@ -641,13 +652,11 @@ impl Session {
                 true
             }
             Key::Home => {
-                let cv = self.conv.as_mut().unwrap();
                 cv.focus = 0;
                 cv.window = false;
                 true
             }
             Key::End => {
-                let cv = self.conv.as_mut().unwrap();
                 cv.focus = cv.segs.len() - 1;
                 cv.window = false;
                 true
@@ -668,7 +677,6 @@ impl Session {
             | Key::KanaCycle => {
                 let raw = self.comp.raw.clone();
                 let stepwise = self.options.stepwise_transliteration;
-                let cv = self.conv.as_mut().unwrap();
                 let single = cv.segs.len() == 1;
                 let kana: String = cv.segs.iter().map(|s| s.reading.as_str()).collect();
                 let start: usize = cv.segs[..cv.focus].iter().map(|s| s.reading.len()).sum();

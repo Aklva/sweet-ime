@@ -190,10 +190,10 @@ impl LiveConversionWorker {
                         .wait_while(state, |s| s.job.is_none())
                         .unwrap_or_else(|e| e.into_inner());
                     let generation = state.generation;
-                    let (debounce, elapsed) = {
-                        let job = state.job.as_ref().unwrap();
-                        (job.debounce, job.submitted_at.elapsed())
+                    let Some(job) = state.job.as_ref() else {
+                        continue;
                     };
+                    let (debounce, elapsed) = (job.debounce, job.submitted_at.elapsed());
                     if !debounce.is_zero()
                         && let Some(wait) = debounce.checked_sub(elapsed)
                     {

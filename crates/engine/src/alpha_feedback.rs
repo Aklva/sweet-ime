@@ -617,10 +617,13 @@ fn system_post(url: &str, body: &str) -> io::Result<()> {
         .spawn()
         .map_err(|e| io::Error::other(format!("curl を実行できません: {e}")))?;
     let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
-    let result = child.stdin.take().unwrap().write_all(
-        format!("header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n")
-            .as_bytes(),
-    );
+    let config =
+        format!("header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n");
+    // Dropping stdin at the end of the match closes it, so curl starts.
+    let result = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(config.as_bytes()),
+        None => Err(io::Error::other("curl の入力を開けません")),
+    };
     let mut code = String::new();
     if let Some(mut out) = child.stdout.take() {
         let _ = out.read_to_string(&mut code);
