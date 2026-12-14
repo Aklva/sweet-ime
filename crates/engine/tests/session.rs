@@ -1350,7 +1350,7 @@ fn tab_deletion_uses_the_displayed_boundary_for_the_same_reading() {
     assert_eq!(joined.segments.len(), 1);
     for (surface, expected) in [
         (joined.surface().as_str(), "kyouha"),
-        ("今日派天気", "kyouhatenki"),
+        ("今日派天気", "kyouha"),
     ] {
         let mut s = Session::new();
         type_str(&mut s, &c, "kyouhatenki");
@@ -1364,20 +1364,34 @@ fn tab_deletion_uses_the_displayed_boundary_for_the_same_reading() {
 }
 
 #[test]
-fn delete_segment_leaves_raw_pending_and_refined_input_alone() {
+fn delete_segment_leaves_raw_and_pending_input_alone() {
     let Some(c) = converter() else { return };
     let mut raw = plain();
     type_str(&mut raw, &c, "kisha");
     let mut pending = Session::new();
     type_str(&mut pending, &c, "kishak");
-    let mut refined = Session::new();
-    type_str(&mut refined, &c, "kisha");
-    assert!(refined.apply_live("きしゃ", "汽車"));
-    for mut s in [raw, pending, refined] {
+    for mut s in [raw, pending] {
         let before = s.preedit();
         assert!(!s.handle(&c, Key::DeleteSegment));
         assert_eq!(s.preedit(), before);
     }
+}
+
+#[test]
+fn delete_segment_keeps_the_lattice_boundary_after_a_reranked_surface() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    s.options.suggestions = false;
+    type_str(&mut s, &c, "kyouhatenki");
+    let reading = "きょうはてんき";
+    let shown = s.preedit().text;
+    let reranked = format!("{shown}!");
+    assert!(s.apply_live(reading, &reranked));
+    assert_eq!(s.preedit().text, reranked);
+    assert!(s.can_delete_segment());
+    assert!(s.handle(&c, Key::DeleteSegment));
+    assert!(s.typed_input().len() < "kyouhatenki".len());
+    assert!("kyouhatenki".starts_with(s.typed_input().as_ref()));
 }
 
 #[test]

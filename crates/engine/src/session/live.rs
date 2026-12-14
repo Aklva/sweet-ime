@@ -25,10 +25,9 @@ impl LiveConversion {
     fn from_lattice(reading: String, lattice: &Conversion, refined: Option<&Self>) -> Self {
         let surface = stable_live(refined, &reading, lattice);
         let last_segment_start_byte = lattice.segments.last().and_then(|last| {
-            if last.reading.is_empty()
-                || last.surface.is_empty()
-                || (refined.is_some() && surface != lattice.surface())
-            {
+            // A reranked surface keeps the lattice's reading boundary, so the
+            // key never falls through to the application behind the preedit.
+            if last.reading.is_empty() || last.surface.is_empty() {
                 return None;
             }
             reading.strip_suffix(&last.reading).map(str::len)
@@ -130,7 +129,7 @@ impl Session {
         let refined = LiveConversion {
             reading: reading.to_string(),
             surface: surface.to_string(),
-            last_segment_start_byte: None,
+            last_segment_start_byte: live.last_segment_start_byte,
         };
         let changed = live.surface != surface;
         if changed {
