@@ -196,13 +196,67 @@ const SHARED_SETTINGS: [&str; 2] = [crate::config_toml::CONFIG_FILE_NAME, "romaj
 #[cfg(windows)]
 const SHARED_ICONS: [IconFile; 2] = [IconFile::ModeOn, IconFile::ModeOff];
 
-/// Modification times of everything the Windows text service reads from
-/// the settings, so a change to any of them reloads the settings.
+/// Modification times of everything an input method reads from the
+/// settings, so a change to any of them reloads the settings.
 #[cfg(windows)]
-pub fn windows_settings_stamp() -> [Option<std::time::SystemTime>; 4] {
+pub type SettingsStamp = [Option<std::time::SystemTime>; 4];
+#[cfg(not(windows))]
+pub type SettingsStamp = [Option<std::time::SystemTime>; 2];
+
+/// The current [`SettingsStamp`].
+#[cfg(windows)]
+pub fn settings_stamp() -> SettingsStamp {
     let [config, romaji] = SHARED_SETTINGS.map(|name| modified(settings_read_path(name)));
     let [on, off] = SHARED_ICONS.map(|icon| modified(settings_read_path(icon.file_name())));
     [config, romaji, on, off]
+}
+
+/// The current [`SettingsStamp`].
+#[cfg(not(windows))]
+pub fn settings_stamp() -> SettingsStamp {
+    // `config.toml` also holds the key bindings (`keymap_file`).
+    [modified(config_file()), modified(romaji_table_file())]
+}
+
+/// Tells an input method when the settings app saved new settings. Key
+/// handlers ask on every key, so the files are checked at most every
+/// [`SettingsWatch::INTERVAL`].
+#[derive(Clone, Debug, Default)]
+pub struct SettingsWatch {
+    stamp: SettingsStamp,
+    checked_at: Option<std::time::Instant>,
+}
+
+impl SettingsWatch {
+    pub const INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// Notes that the settings are being loaded now. Call it before reading
+    /// them, so a save that lands during the load is seen next time.
+    pub fn loaded(&mut self) {
+        self.stamp = settings_stamp();
+        self.checked_at = Some(std::time::Instant::now());
+    }
+
+    /// Whether the settings changed since they were last loaded, in which
+    /// case the caller loads them again (this counts as [`Self::loaded`]).
+    /// Without `force`, a check within the interval returns `false`.
+    pub fn changed(&mut self, force: bool) -> bool {
+        let now = std::time::Instant::now();
+        if !force
+            && self
+                .checked_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Self::INTERVAL)
+        {
+            return false;
+        }
+        self.checked_at = Some(now);
+        let stamp = settings_stamp();
+        if stamp == self.stamp {
+            return false;
+        }
+        self.stamp = stamp;
+        true
+    }
 }
 
 /// A user's own icon image, stored next to `config.toml`.

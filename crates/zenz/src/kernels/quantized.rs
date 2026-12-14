@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 #[cfg(target_arch = "x86_64")]
 use super::has_avx512vnni;
-use super::{GROUP, Q8Matrix, QuantizedRows, SendPtr, parallel_run, pool};
+use super::{GROUP, Product, Q8Matrix, QuantizedRows, SendPtr, parallel_run, pool};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::{has_avx2_fma, has_avxvnni};
 use crate::model::f16_to_f32;
+use std::ops::Range;
 
 /// Number of weights per GGML `IQ4_XS` super-block.
 pub const IQ4_XS_BLOCK_ELEMS: usize = 256;
@@ -362,46 +363,39 @@ pub fn matmul_weight_prequantized(
     m: usize,
     accumulate: bool,
 ) {
+    let p = Product {
+        act,
+        w,
+        bias,
+        rows: m,
+        accumulate,
+    };
     match w {
-        WeightMatrix::Q8(q8) => super::matmul_q8_prequantized(act, q8, bias, y, m, accumulate),
-        WeightMatrix::Iq4Xs(iq4) => {
-            matmul_iq4xs_cols(act, iq4, bias, y, m, 0, iq4.n, accumulate);
-        }
-        WeightMatrix::Q8_0(q80) => {
-            matmul_q8_0_cols(act, q80, bias, y, m, 0, q80.n, accumulate);
-        }
+        WeightMatrix::Q8(q8) => super::matmul_q8_prequantized_blocks(p.with(q8), y, 0..q8.n_blocks),
+        WeightMatrix::Iq4Xs(iq4) => matmul_iq4xs_cols(p.with(iq4), y, 0..iq4.n),
+        WeightMatrix::Q8_0(q80) => matmul_q8_0_cols(p.with(q80), y, 0..q80.n),
     }
 }
 
 /// Like [`matmul_weight_prequantized`], participating inside an active
 /// [`super::run_team`] worker team without spawning a new fork-join barrier.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn matmul_weight_team_blocks(
-    act: &QuantizedRows,
-    w: &WeightMatrix,
-    bias: Option<&[f32]>,
+    p: Product<WeightMatrix>,
     y: *mut f32,
-    m: usize,
-    b_start: usize,
-    b_end: usize,
-    accumulate: bool,
+    blocks: Range<usize>,
     threads: usize,
     next_counter: &std::sync::atomic::AtomicUsize,
 ) {
+    let Product {
+        act, w, rows: m, ..
+    } = p;
+    let Range {
+        start: b_start,
+        end: b_end,
+    } = blocks;
     match w {
         WeightMatrix::Q8(q8) => unsafe {
-            super::matmul_q8_team_blocks(
-                act,
-                q8,
-                bias,
-                y,
-                m,
-                b_start,
-                b_end,
-                accumulate,
-                threads,
-                next_counter,
-            );
+            super::matmul_q8_team_blocks(p.with(q8), y, blocks, threads, next_counter);
         },
         WeightMatrix::Iq4Xs(iq4) => {
             let c_start = (b_start * 16).min(iq4.n);
@@ -415,7 +409,6 @@ pub(crate) unsafe fn matmul_weight_team_blocks(
             } else {
                 ((active_cols / (threads * 3)).clamp(16, 128) + 7) & !7
             };
-            let bp = bias.map_or(std::ptr::null(), |b| b.as_ptr());
             with_scales_t(act, m, |scales_t, m_pad| {
                 loop {
                     let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
@@ -425,9 +418,7 @@ pub(crate) unsafe fn matmul_weight_team_blocks(
                     }
                     let c1 = (c0 + step).min(c_end);
                     unsafe {
-                        matmul_iq4xs_dispatch(
-                            act, scales_t, m_pad, iq4, bp, y, m, c0, c1, accumulate,
-                        );
+                        matmul_iq4xs_dispatch(&p.with(iq4), scales_t, m_pad, y, c0..c1);
                     }
                 }
             });
@@ -444,7 +435,6 @@ pub(crate) unsafe fn matmul_weight_team_blocks(
             } else {
                 ((active_cols / (threads * 3)).clamp(16, 128) + 7) & !7
             };
-            let bp = bias.map_or(std::ptr::null(), |b| b.as_ptr());
             with_scales_t(act, m, |scales_t, m_pad| {
                 loop {
                     let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
@@ -454,9 +444,7 @@ pub(crate) unsafe fn matmul_weight_team_blocks(
                     }
                     let c1 = (c0 + step).min(c_end);
                     unsafe {
-                        matmul_q8_0_dispatch(
-                            act, scales_t, m_pad, q80, bp, y, m, c0, c1, accumulate,
-                        );
+                        matmul_q8_0_dispatch(&p.with(q80), scales_t, m_pad, y, c0..c1);
                     }
                 }
             });
@@ -497,17 +485,20 @@ fn with_scales_t<R>(act: &QuantizedRows, m: usize, f: impl FnOnce(&[f32], usize)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_cols(
-    k: usize,
-    n: usize,
-    m: usize,
-    c_start: usize,
-    c_end: usize,
+/// Runs `run_chunk` over the columns `cols` of `p`'s output (`k` x `n`
+/// weights), split across threads when the product is large enough.
+fn dispatch_cols<W>(
+    p: &Product<W>,
+    (k, n): (usize, usize),
+    cols: Range<usize>,
     y: &mut [f32],
-    bias: Option<&[f32]>,
     run_chunk: &(impl Fn(usize, usize, SendPtr) + Sync),
 ) {
+    let (m, bias) = (p.rows, p.bias);
+    let Range {
+        start: c_start,
+        end: c_end,
+    } = cols;
     let c_end = c_end.min(n);
     if c_start >= c_end || m == 0 {
         return;
@@ -562,17 +553,10 @@ fn dispatch_cols(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_iq4xs_cols(
-    act: &QuantizedRows,
-    w: &Iq4XsMatrix,
-    bias: Option<&[f32]>,
-    y: &mut [f32],
-    m: usize,
-    c_start: usize,
-    c_end: usize,
-    accumulate: bool,
-) {
+pub(crate) fn matmul_iq4xs_cols(p: Product<Iq4XsMatrix>, y: &mut [f32], cols: Range<usize>) {
+    let Product {
+        act, w, rows: m, ..
+    } = p;
     assert_eq!(
         act.k_pad, w.k,
         "activation width does not match IQ4_XS weights"
@@ -583,27 +567,17 @@ pub(crate) fn matmul_iq4xs_cols(
         act.rows
     );
     with_scales_t(act, m, |scales_t, m_pad| {
-        dispatch_cols(w.k, w.n, m, c_start, c_end, y, bias, &|c0, c1, yp| {
-            let bp = bias.map_or(std::ptr::null(), |b| b.as_ptr());
+        dispatch_cols(&p, (w.k, w.n), cols, y, &|c0, c1, yp| {
             // SAFETY: each task writes a disjoint column range [c0, c1) of y.
-            unsafe {
-                matmul_iq4xs_dispatch(act, scales_t, m_pad, w, bp, yp.0, m, c0, c1, accumulate)
-            };
+            unsafe { matmul_iq4xs_dispatch(&p, scales_t, m_pad, yp.0, c0..c1) };
         });
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_q8_0_cols(
-    act: &QuantizedRows,
-    w: &Q8_0Matrix,
-    bias: Option<&[f32]>,
-    y: &mut [f32],
-    m: usize,
-    c_start: usize,
-    c_end: usize,
-    accumulate: bool,
-) {
+pub(crate) fn matmul_q8_0_cols(p: Product<Q8_0Matrix>, y: &mut [f32], cols: Range<usize>) {
+    let Product {
+        act, w, rows: m, ..
+    } = p;
     assert_eq!(
         act.k_pad, w.k,
         "activation width does not match Q8_0 weights"
@@ -614,12 +588,9 @@ pub(crate) fn matmul_q8_0_cols(
         act.rows
     );
     with_scales_t(act, m, |scales_t, m_pad| {
-        dispatch_cols(w.k, w.n, m, c_start, c_end, y, bias, &|c0, c1, yp| {
-            let bp = bias.map_or(std::ptr::null(), |b| b.as_ptr());
+        dispatch_cols(&p, (w.k, w.n), cols, y, &|c0, c1, yp| {
             // SAFETY: each task writes a disjoint column range [c0, c1) of y.
-            unsafe {
-                matmul_q8_0_dispatch(act, scales_t, m_pad, w, bp, yp.0, m, c0, c1, accumulate)
-            };
+            unsafe { matmul_q8_0_dispatch(&p, scales_t, m_pad, yp.0, c0..c1) };
         });
     });
 }
@@ -642,103 +613,83 @@ fn has_avx2_fma_f16c() -> bool {
     has_avx2_fma() && std::arch::is_x86_feature_detected!("f16c")
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe fn matmul_iq4xs_dispatch(
-    a: &QuantizedRows,
+    p: &Product<Iq4XsMatrix>,
     scales_t: &[f32],
     m_pad: usize,
-    w: &Iq4XsMatrix,
-    bp: *const f32,
     y: *mut f32,
-    m: usize,
-    c0: usize,
-    c1: usize,
-    accumulate: bool,
+    cols: Range<usize>,
 ) {
     let _ = (scales_t, m_pad);
     #[cfg(target_arch = "x86_64")]
     if has_avx512vnni_f16c() {
-        unsafe { matmul_iq4xs_avx512vnni(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate) };
+        unsafe { matmul_iq4xs_avx512vnni(p, scales_t, m_pad, y, cols) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avxvnni_f16c() {
-        unsafe { matmul_iq4xs_avxvnni(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate) };
+        unsafe { matmul_iq4xs_avxvnni(p, scales_t, m_pad, y, cols) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma_f16c() {
-        if a.qmax <= 63 {
-            unsafe {
-                matmul_iq4xs_avx2::<true>(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate)
-            };
+        if p.act.qmax <= 63 {
+            unsafe { matmul_iq4xs_avx2::<true>(p, scales_t, m_pad, y, cols) };
         } else {
-            unsafe {
-                matmul_iq4xs_avx2::<false>(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate)
-            };
+            unsafe { matmul_iq4xs_avx2::<false>(p, scales_t, m_pad, y, cols) };
         }
         return;
     }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            unsafe { matmul_iq4xs_dotprod(a, w, bp, y, m, c0, c1, accumulate) };
+            unsafe { matmul_iq4xs_dotprod(p, y, cols) };
             return;
         }
     }
     #[allow(unreachable_code)]
     unsafe {
-        matmul_iq4xs_generic(a, w, bp, y, m, c0, c1, accumulate);
+        matmul_iq4xs_generic(p, y, cols);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe fn matmul_q8_0_dispatch(
-    a: &QuantizedRows,
+    p: &Product<Q8_0Matrix>,
     scales_t: &[f32],
     m_pad: usize,
-    w: &Q8_0Matrix,
-    bp: *const f32,
     y: *mut f32,
-    m: usize,
-    c0: usize,
-    c1: usize,
-    accumulate: bool,
+    cols: Range<usize>,
 ) {
     let _ = (scales_t, m_pad);
     #[cfg(target_arch = "x86_64")]
     if has_avx512vnni_f16c() {
-        unsafe { matmul_q8_0_avx512vnni(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate) };
+        unsafe { matmul_q8_0_avx512vnni(p, scales_t, m_pad, y, cols) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avxvnni_f16c() {
-        unsafe { matmul_q8_0_avxvnni(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate) };
+        unsafe { matmul_q8_0_avxvnni(p, scales_t, m_pad, y, cols) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma_f16c() {
-        if a.qmax <= 63 {
-            unsafe {
-                matmul_q8_0_avx2::<true>(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate)
-            };
+        if p.act.qmax <= 63 {
+            unsafe { matmul_q8_0_avx2::<true>(p, scales_t, m_pad, y, cols) };
         } else {
-            unsafe {
-                matmul_q8_0_avx2::<false>(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate)
-            };
+            unsafe { matmul_q8_0_avx2::<false>(p, scales_t, m_pad, y, cols) };
         }
         return;
     }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            unsafe { matmul_q8_0_dotprod(a, w, bp, y, m, c0, c1, accumulate) };
+            unsafe { matmul_q8_0_dotprod(p, y, cols) };
             return;
         }
     }
     #[allow(unreachable_code)]
     unsafe {
-        matmul_q8_0_generic(a, w, bp, y, m, c0, c1, accumulate);
+        matmul_q8_0_generic(p, y, cols);
     }
 }
 
@@ -755,17 +706,9 @@ unsafe fn write_out(y: *mut f32, idx: usize, val: f32, b: f32, accumulate: bool)
 }
 
 /// Portable scalar IQ4_XS matmul with exact `GROUP = 32` integer dot products.
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_iq4xs_generic(
-    a: &QuantizedRows,
-    w: &Iq4XsMatrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    c0: usize,
-    c1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_iq4xs_generic(p: &Product<Iq4XsMatrix>, y: *mut f32, cols: Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let Range { start: c0, end: c1 } = cols;
     const _: () = assert!(GROUP == 32);
     let raw = w.bytes();
     let row_bytes = w.row_bytes;
@@ -814,17 +757,9 @@ unsafe fn matmul_iq4xs_generic(
 }
 
 /// Portable scalar Q8_0 matmul with exact `GROUP = 32` integer dot products.
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_q8_0_generic(
-    a: &QuantizedRows,
-    w: &Q8_0Matrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    c0: usize,
-    c1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_q8_0_generic(p: &Product<Q8_0Matrix>, y: *mut f32, cols: Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let Range { start: c0, end: c1 } = cols;
     const _: () = assert!(GROUP == 32);
     let raw = w.bytes();
     let row_bytes = w.row_bytes;
@@ -868,8 +803,8 @@ mod x86_simd {
 
     use super::super::hsum256_ps;
     use super::{
-        GROUP, IQ4_XS_BLOCK_BYTES, IQ4_XS_BLOCK_ELEMS, Iq4XsMatrix, KVALUES_IQ4NL,
-        Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS, Q8_0Matrix, QuantizedRows, write_out,
+        GROUP, IQ4_XS_BLOCK_BYTES, IQ4_XS_BLOCK_ELEMS, Iq4XsMatrix, KVALUES_IQ4NL, Product,
+        Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS, Q8_0Matrix, Range, write_out,
     };
 
     #[target_feature(enable = "avx2,f16c")]
@@ -1065,19 +1000,15 @@ mod x86_simd {
     ///   columns at once using the same transpose-reduce + F16C 8-wide scale
     ///   conversion + 8-float vector store.
     #[target_feature(enable = "avx2,fma,f16c")]
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn matmul_iq4xs_avx2<const QMAX63: bool>(
-        a: &QuantizedRows,
+        p: &Product<Iq4XsMatrix>,
         scales_t: &[f32],
         m_pad: usize,
-        w: &Iq4XsMatrix,
-        bp: *const f32,
         y: *mut f32,
-        m: usize,
-        c0: usize,
-        c1: usize,
-        accumulate: bool,
+        cols: Range<usize>,
     ) {
+        let (a, w, bp, m, accumulate) = p.parts();
+        let Range { start: c0, end: c1 } = cols;
         const _: () = assert!(GROUP == 32);
         let raw = w.bytes();
         let row_bytes = w.row_bytes;
@@ -1462,19 +1393,15 @@ mod x86_simd {
     /// when `QMAX63` is true): `vpabsb(-128) = 128u8`, `vpsignb(x, -128) = -x`,
     /// and with `QMAX63`, `2 * 2 * 128 * 63 = 32,256 <= 32,767`.
     #[target_feature(enable = "avx2,fma,f16c")]
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn matmul_q8_0_avx2<const QMAX63: bool>(
-        a: &QuantizedRows,
+        p: &Product<Q8_0Matrix>,
         scales_t: &[f32],
         m_pad: usize,
-        w: &Q8_0Matrix,
-        bp: *const f32,
         y: *mut f32,
-        m: usize,
-        c0: usize,
-        c1: usize,
-        accumulate: bool,
+        cols: Range<usize>,
     ) {
+        let (a, w, bp, m, accumulate) = p.parts();
+        let Range { start: c0, end: c1 } = cols;
         const _: () = assert!(GROUP == 32);
         let raw = w.bytes();
         let row_bytes = w.row_bytes;
@@ -1784,19 +1711,15 @@ mod x86_simd {
     macro_rules! define_vnni_kernels {
         ($iq4_fn:ident, $q8_fn:ident, $features:literal) => {
             #[target_feature(enable = $features)]
-            #[allow(clippy::too_many_arguments)]
             pub(super) unsafe fn $iq4_fn(
-                a: &QuantizedRows,
+                p: &Product<Iq4XsMatrix>,
                 scales_t: &[f32],
                 m_pad: usize,
-                w: &Iq4XsMatrix,
-                bp: *const f32,
                 y: *mut f32,
-                m: usize,
-                c0: usize,
-                c1: usize,
-                accumulate: bool,
+                cols: Range<usize>,
             ) {
+                let (a, w, bp, m, accumulate) = p.parts();
+                let Range { start: c0, end: c1 } = cols;
                 const _: () = assert!(GROUP == 32);
                 let raw = w.bytes();
                 let row_bytes = w.row_bytes;
@@ -2056,19 +1979,15 @@ mod x86_simd {
             }
 
             #[target_feature(enable = $features)]
-            #[allow(clippy::too_many_arguments)]
             pub(super) unsafe fn $q8_fn(
-                a: &QuantizedRows,
+                p: &Product<Q8_0Matrix>,
                 scales_t: &[f32],
                 m_pad: usize,
-                w: &Q8_0Matrix,
-                bp: *const f32,
                 y: *mut f32,
-                m: usize,
-                c0: usize,
-                c1: usize,
-                accumulate: bool,
+                cols: Range<usize>,
             ) {
+                let (a, w, bp, m, accumulate) = p.parts();
+                let Range { start: c0, end: c1 } = cols;
                 const _: () = assert!(GROUP == 32);
                 let raw = w.bytes();
                 let row_bytes = w.row_bytes;
@@ -2275,17 +2194,9 @@ use x86_simd::{matmul_iq4xs_avx512vnni, matmul_q8_0_avx512vnni};
 /// ARM64 NEON + dotprod `IQ4_XS` matmul kernel.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_iq4xs_dotprod(
-    a: &QuantizedRows,
-    w: &Iq4XsMatrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    c0: usize,
-    c1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_iq4xs_dotprod(p: &Product<Iq4XsMatrix>, y: *mut f32, cols: Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let Range { start: c0, end: c1 } = cols;
     use std::arch::aarch64::*;
     const _: () = assert!(GROUP == 32);
     let raw = w.bytes();
@@ -2337,17 +2248,9 @@ unsafe fn matmul_iq4xs_dotprod(
 /// ARM64 NEON + dotprod `Q8_0` matmul kernel.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn matmul_q8_0_dotprod(
-    a: &QuantizedRows,
-    w: &Q8_0Matrix,
-    bp: *const f32,
-    y: *mut f32,
-    m: usize,
-    c0: usize,
-    c1: usize,
-    accumulate: bool,
-) {
+unsafe fn matmul_q8_0_dotprod(p: &Product<Q8_0Matrix>, y: *mut f32, cols: Range<usize>) {
+    let (a, w, bp, m, accumulate) = p.parts();
+    let Range { start: c0, end: c1 } = cols;
     use std::arch::aarch64::*;
     const _: () = assert!(GROUP == 32);
     let raw = w.bytes();
@@ -2435,19 +2338,30 @@ mod tests {
             act.quantize(&x, m, k);
 
             let mut y_simd = vec![0f32; m * n];
-            matmul_iq4xs_cols(&act, &mat, Some(&bias), &mut y_simd, m, 0, n, false);
+            matmul_iq4xs_cols(
+                Product {
+                    act: &act,
+                    w: &mat,
+                    bias: Some(&bias),
+                    rows: m,
+                    accumulate: false,
+                },
+                &mut y_simd,
+                0..n,
+            );
 
             let mut y_generic = vec![0f32; m * n];
             unsafe {
                 matmul_iq4xs_generic(
-                    &act,
-                    &mat,
-                    bias.as_ptr(),
+                    &Product {
+                        act: &act,
+                        w: &mat,
+                        bias: Some(&bias),
+                        rows: m,
+                        accumulate: false,
+                    },
                     y_generic.as_mut_ptr(),
-                    m,
-                    0,
-                    n,
-                    false,
+                    0..n,
                 );
             }
 
@@ -2463,17 +2377,28 @@ mod tests {
             // Also verify non-zero column block offset [16, n).
             let mut y_part_simd = vec![-3.0f32; m * n];
             let mut y_part_gen = vec![-3.0f32; m * n];
-            matmul_iq4xs_cols(&act, &mat, Some(&bias), &mut y_part_simd, m, 16, n, false);
+            matmul_iq4xs_cols(
+                Product {
+                    act: &act,
+                    w: &mat,
+                    bias: Some(&bias),
+                    rows: m,
+                    accumulate: false,
+                },
+                &mut y_part_simd,
+                16..n,
+            );
             unsafe {
                 matmul_iq4xs_generic(
-                    &act,
-                    &mat,
-                    bias.as_ptr(),
+                    &Product {
+                        act: &act,
+                        w: &mat,
+                        bias: Some(&bias),
+                        rows: m,
+                        accumulate: false,
+                    },
                     y_part_gen.as_mut_ptr(),
-                    m,
-                    16,
-                    n,
-                    false,
+                    16..n,
                 );
             }
             for idx in 0..m * n {
@@ -2531,19 +2456,30 @@ mod tests {
             act.quantize(&x, m, k);
 
             let mut y_simd = vec![1.5f32; m * n];
-            matmul_q8_0_cols(&act, &mat, None, &mut y_simd, m, 0, n, true);
+            matmul_q8_0_cols(
+                Product {
+                    act: &act,
+                    w: &mat,
+                    bias: None,
+                    rows: m,
+                    accumulate: true,
+                },
+                &mut y_simd,
+                0..n,
+            );
 
             let mut y_generic = vec![1.5f32; m * n];
             unsafe {
                 matmul_q8_0_generic(
-                    &act,
-                    &mat,
-                    std::ptr::null(),
+                    &Product {
+                        act: &act,
+                        w: &mat,
+                        bias: None,
+                        rows: m,
+                        accumulate: true,
+                    },
                     y_generic.as_mut_ptr(),
-                    m,
-                    0,
-                    n,
-                    true,
+                    0..n,
                 );
             }
 

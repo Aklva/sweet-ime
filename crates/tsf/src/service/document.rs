@@ -466,21 +466,20 @@ fn refresh_candidates_with(
     let low_load =
         st.session.options.auto_low_load && sweet_engine::system_load::state().is_low_load();
     let show = |w: &crate::candidate_window::CandidateWindow, rc| {
-        w.show(
-            list.as_ref(),
-            input,
-            rc,
-            st.session.options.gaming_mode && !low_load,
-            st.session.options.window_fade && !low_load,
-            &st.candidate_font,
-            crate::candidate_window::RowStyle {
-                gap: st.session.options.candidate_row_gap as f32 / 10.0,
-                separator: st.session.options.candidate_separator,
-                accent_bar: st.session.options.candidate_accent_bar,
-                accent_bar_width: st.session.options.candidate_accent_bar_width as f32 / 10.0,
-                font_weight: st.session.options.candidate_font_weight,
+        let options = &st.session.options;
+        let look = crate::candidate_window::ListLook {
+            gaming_mode: options.gaming_mode && !low_load,
+            window_fade: options.window_fade && !low_load,
+            font_family: &st.candidate_font,
+            rows: crate::candidate_window::RowStyle {
+                gap: options.candidate_row_gap as f32 / 10.0,
+                separator: options.candidate_separator,
+                accent_bar: options.candidate_accent_bar,
+                accent_bar_width: options.candidate_accent_bar_width as f32 / 10.0,
+                font_weight: options.candidate_font_weight,
             },
-        );
+        };
+        w.show(list.as_ref(), input, rc, &look);
     };
     let owned_range;
     let owned_pre;

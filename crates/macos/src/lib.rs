@@ -5,10 +5,9 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::json;
-use sweet_core_client::RemoteConverter;
+use sweet_core_client::{CoreChoice, CoreMode};
 use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::simeji;
@@ -21,21 +20,12 @@ static CONVERTER: OnceLock<Box<dyn ConverterApi + Send + Sync>> = OnceLock::new(
 static LIVE: LiveConversionWorker = LiveConversionWorker::new();
 
 struct CachedSettings {
-    stamp: [Option<SystemTime>; 3],
-    checked_at: Instant,
+    watch: paths::SettingsWatch,
     options: Options,
     keymap: Keymap,
 }
 
 static SETTINGS_CACHE: OnceLock<Mutex<Option<CachedSettings>>> = OnceLock::new();
-
-fn settings_stamp() -> [Option<SystemTime>; 3] {
-    [
-        paths::modified(paths::config_file()),
-        paths::modified(paths::keymap_file()),
-        paths::modified(paths::romaji_table_file()),
-    ]
-}
 
 fn load_cached_settings(
     converter: &(dyn ConverterApi + Send + Sync),
@@ -43,33 +33,26 @@ fn load_cached_settings(
 ) -> (Options, Keymap) {
     let cache = SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if let Some(entry) = guard.as_mut() {
-        if !force && now.saturating_duration_since(entry.checked_at) < Duration::from_millis(500) {
-            return (entry.options, entry.keymap.clone());
-        }
-        entry.checked_at = now;
-        let stamp = settings_stamp();
-        if stamp == entry.stamp {
-            return (entry.options, entry.keymap.clone());
-        }
-        let options = paths::load_options();
-        converter.apply_options(&options);
-        let keymap = paths::load_keymap();
-        paths::apply_romaji_table();
-        entry.stamp = stamp;
-        entry.options = options;
-        entry.keymap = keymap.clone();
-        return (options, keymap);
+    if let Some(entry) = guard.as_mut()
+        && !entry.watch.changed(force)
+    {
+        return (entry.options, entry.keymap.clone());
     }
-    let stamp = settings_stamp();
+    let watch = match guard.take() {
+        // `changed` noted the files as they are now.
+        Some(entry) => entry.watch,
+        None => {
+            let mut watch = paths::SettingsWatch::default();
+            watch.loaded();
+            watch
+        }
+    };
     let options = paths::load_options();
     converter.apply_options(&options);
     let keymap = paths::load_keymap();
     paths::apply_romaji_table();
     *guard = Some(CachedSettings {
-        stamp,
-        checked_at: now,
+        watch,
         options,
         keymap: keymap.clone(),
     });
@@ -180,30 +163,18 @@ impl Context {
                 return true;
             }
             Some(Action::Key(key)) => key,
-            None if !chord.ctrl && !chord.alt => match char::from_u32(character) {
-                Some(ch) if ch.is_ascii_graphic() => {
-                    if chord.shift && ch.is_ascii_alphabetic() {
-                        Key::ShiftedLetter(ch)
-                    } else {
-                        Key::Char(ch)
-                    }
+            None if !chord.ctrl && !chord.alt => {
+                match char::from_u32(character).and_then(|ch| Key::typed(ch, chord.shift)) {
+                    Some(key) => key,
+                    None => return false,
                 }
-                _ => return false,
-            },
+            }
             None => return false,
         };
         let cloud_reading = self.session.simeji_conversion_reading(key);
         if !self.enabled
             || key == Key::UndoCommit
-            || !(self.session.is_active()
-                || matches!(
-                    key,
-                    Key::Char(_)
-                        | Key::ShiftedLetter(_)
-                        | Key::Space
-                        | Key::HalfSpace
-                        | Key::ReportCommit
-                ))
+            || !(self.session.is_active() || key.starts_composition() || key == Key::ReportCommit)
         {
             return false;
         }
@@ -389,30 +360,13 @@ pub unsafe extern "C" fn sweet_macos_load(dictionary: *const c_char) -> bool {
             return false;
         };
         let dict_path = std::path::PathBuf::from(path);
-        let mode = std::env::var("SWEET_IME_CORE")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase());
-        let force_inproc = matches!(mode.as_deref(), Some("inproc" | "local"));
-        let use_shared_socket = matches!(mode.as_deref(), Some("serve" | "socket"));
-        let force_remote = matches!(
-            mode.as_deref(),
-            Some("remote" | "sandbox" | "wai" | "stdio" | "serve" | "socket")
-        );
-        if !force_inproc && let Some(server) = remote_core_server_path() {
-            let remote = if use_shared_socket {
-                RemoteConverter::with_server_and_dict(server, Some(dict_path.clone()))
-            } else {
-                RemoteConverter::with_stdio_server(server, Some(dict_path.clone()))
-            };
-            if remote.is_available() {
+        match CoreMode::from_env().connect(remote_core_server_path, Some(dict_path.clone())) {
+            CoreChoice::Server(remote) => {
                 let _ = CONVERTER.set(Box::new(remote));
                 return true;
             }
-            if force_remote {
-                return false;
-            }
-        } else if force_remote {
-            return false;
+            CoreChoice::Unavailable => return false,
+            CoreChoice::InProcess => {}
         }
         let Ok(dictionary) = Dictionary::open(&dict_path) else {
             return false;
@@ -423,10 +377,8 @@ pub unsafe extern "C" fn sweet_macos_load(dictionary: *const c_char) -> bool {
             .into_iter()
             .chain(paths::zenz_file());
         let cache = paths::zenz_cache_dir();
-        let model = models.find_map(|path| match &cache {
-            Some(c) => sweet_zenz::Zenz::load_cached(&path, c).ok(),
-            None => sweet_zenz::Zenz::load(&path).ok(),
-        });
+        let model =
+            models.find_map(|path| sweet_zenz::Zenz::load_with_cache(&path, cache.as_deref()).ok());
         let converter = match model {
             Some(model) => converter.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model))),
             None => converter,

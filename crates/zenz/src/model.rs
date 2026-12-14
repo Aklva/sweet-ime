@@ -4,12 +4,13 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::kernels::Product;
 use crate::kernels::quantized::matmul_weight_team_blocks;
 use crate::kernels::{
-    GROUP, Q8_0Matrix, Q8Matrix, QuantizedRows, SendMutPtr, WeightMatrix,
-    apply_rope_interleaved_f32, argmax_with_max_f32, attention_row_f32, attention_row_gqa_f32,
-    log_normalizer_f32, log_sum_exp_with_max_f32, quantize_gelu_team, quantize_layer_norm_team,
-    quantize_one_row_team, quantize_rms_norm_team, quantize_swiglu_team, run_team, team_threads,
+    Attention, GROUP, Q8_0Matrix, Q8Matrix, QuantizedRows, SendMutPtr, WeightMatrix,
+    apply_rope_interleaved_f32, argmax_with_max_f32, log_normalizer_f32, log_sum_exp_with_max_f32,
+    quantize_gelu_team, quantize_layer_norm_team, quantize_one_row_team, quantize_rms_norm_team,
+    quantize_swiglu_team, run_team, team_threads,
 };
 
 mod gguf;
@@ -211,6 +212,22 @@ struct WeightLayer {
     fc2_w: WeightMatrix,
 }
 
+/// What a loader read for a [`Model`] before its weight matrices are
+/// built: the parameter store and the ranges of the other tensors in it.
+struct ModelParts<E> {
+    cfg: Config,
+    store: Store,
+    /// Token embeddings, `[V, E]`.
+    wte: E,
+    /// Transposed token embeddings, `[E, V]`, for an f32 LM head.
+    wte_t: R,
+    /// Position embeddings, `[P, E]`.
+    wpe: R,
+    layers: Vec<Layer>,
+    lnf_w: R,
+    lnf_b: R,
+}
+
 pub struct Model {
     pub cfg: Config,
     store: Store,
@@ -310,18 +327,18 @@ impl Model {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_q8(
-        cfg: Config,
-        store: Store,
-        wte: R,
-        wte_t: R,
-        wpe: R,
-        layers: Vec<Layer>,
-        lnf_w: R,
-        lnf_b: R,
-        q8: Option<Vec<Q8Matrix>>,
-    ) -> Self {
+    /// A model with INT8 weights: `q8`, or the f32 matrices quantized now.
+    fn build_q8(parts: ModelParts<R>, q8: Option<Vec<Q8Matrix>>) -> Self {
+        let ModelParts {
+            cfg,
+            store,
+            wte,
+            wte_t,
+            wpe,
+            layers,
+            lnf_w,
+            lnf_b,
+        } = parts;
         let q8 = q8.unwrap_or_else(|| {
             let d = store.data();
             Self::matrix_ranges(&wte_t, &layers)
@@ -330,31 +347,31 @@ impl Model {
                 .collect()
         });
         let weights: Vec<WeightMatrix> = q8.into_iter().map(WeightMatrix::Q8).collect();
-        Self::build_weights(
+        let parts = ModelParts {
             cfg,
             store,
-            EmbeddingTable::F32(wte),
+            wte: EmbeddingTable::F32(wte),
             wte_t,
             wpe,
             layers,
             lnf_w,
             lnf_b,
-            weights,
-        )
+        };
+        Self::build_weights(parts, weights)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_weights(
-        cfg: Config,
-        store: Store,
-        wte: EmbeddingTable,
-        wte_t: R,
-        wpe: R,
-        layers: Vec<Layer>,
-        lnf_w: R,
-        lnf_b: R,
-        weights: Vec<WeightMatrix>,
-    ) -> Self {
+    /// A model with `weights`, one matrix per shape in `q8_shapes` order.
+    fn build_weights(parts: ModelParts<EmbeddingTable>, weights: Vec<WeightMatrix>) -> Self {
+        let ModelParts {
+            cfg,
+            store,
+            wte,
+            wte_t,
+            wpe,
+            layers,
+            lnf_w,
+            lnf_b,
+        } = parts;
         let mut weights = weights.into_iter();
         let mut next = || weights.next().expect("one weight matrix per shape");
         let wte_t_w = next();
@@ -817,14 +834,15 @@ impl Model {
                             c_idx += 1;
                             unsafe {
                                 matmul_weight_team_blocks(
-                                    &*act_ref.get(),
-                                    &ql.attn_w,
-                                    attn_bias,
+                                    Product {
+                                        act: &*act_ref.get(),
+                                        w: &ql.attn_w,
+                                        bias: attn_bias,
+                                        rows: t,
+                                        accumulate: false,
+                                    },
                                     qkvp.0,
-                                    t,
-                                    q_blocks,
-                                    total_qkv_blocks,
-                                    false,
+                                    q_blocks..total_qkv_blocks,
                                     threads,
                                     kv_counter,
                                 );
@@ -836,14 +854,15 @@ impl Model {
                             c_idx += 1;
                             unsafe {
                                 matmul_weight_team_blocks(
-                                    &*act_ref.get(),
-                                    &ql.attn_w,
-                                    attn_bias,
+                                    Product {
+                                        act: &*act_ref.get(),
+                                        w: &ql.attn_w,
+                                        bias: attn_bias,
+                                        rows: active,
+                                        accumulate: false,
+                                    },
                                     qkvp.0.add(start * qkv_dim),
-                                    active,
-                                    0,
-                                    q_blocks,
-                                    false,
+                                    0..q_blocks,
                                     threads,
                                     q_counter,
                                 );
@@ -853,14 +872,15 @@ impl Model {
                             c_idx += 1;
                             unsafe {
                                 matmul_weight_team_blocks(
-                                    &*act_ref.get(),
-                                    &ql.attn_w,
-                                    attn_bias,
+                                    Product {
+                                        act: &*act_ref.get(),
+                                        w: &ql.attn_w,
+                                        bias: attn_bias,
+                                        rows: t,
+                                        accumulate: false,
+                                    },
                                     qkvp.0,
-                                    t,
-                                    0,
-                                    total_qkv_blocks,
-                                    false,
+                                    0..total_qkv_blocks,
                                     threads,
                                     qkv_counter,
                                 );
@@ -900,6 +920,17 @@ impl Model {
                         // barrier above retired all readers of the previous rows.
                         let (kc, vc, k_save, v_save) = kv_views[li];
                         let qkv_ro = unsafe { std::slice::from_raw_parts(qkvp.0, t * qkv_dim) };
+                        let attention = Attention {
+                            qkv: qkv_ro,
+                            kc,
+                            vc,
+                            past,
+                            e,
+                            nh,
+                            n_kv_head: nkv,
+                            hd,
+                            scale,
+                        };
                         if save_n > 0 {
                             let (sr0, sr1) = split_rows(save_n);
                             for i in sr0..sr1 {
@@ -936,38 +967,12 @@ impl Model {
                                 for rel in i0..i1 {
                                     let row_i = start + rel;
                                     let (as_, ae) = anc_ranges_ref[row_i];
-                                    if nkv == nh {
-                                        attention_row_f32(
-                                            qkv_ro,
-                                            kc,
-                                            vc,
-                                            &anc_data_ref[as_..ae],
-                                            past,
-                                            e,
-                                            nh,
-                                            hd,
-                                            scale,
-                                            row_i,
-                                            att_row,
-                                            &mut row_scores[..max_ctx],
-                                        );
-                                    } else {
-                                        attention_row_gqa_f32(
-                                            qkv_ro,
-                                            kc,
-                                            vc,
-                                            &anc_data_ref[as_..ae],
-                                            past,
-                                            e,
-                                            nh,
-                                            nkv,
-                                            hd,
-                                            scale,
-                                            row_i,
-                                            att_row,
-                                            &mut row_scores[..max_ctx],
-                                        );
-                                    }
+                                    attention.row(
+                                        row_i,
+                                        &anc_data_ref[as_..ae],
+                                        att_row,
+                                        &mut row_scores[..max_ctx],
+                                    );
                                     unsafe {
                                         quantize_one_row_team(
                                             att_row, e, e_kpad, e_groups, act_qp.0, act_sp.0, rel,
@@ -987,38 +992,12 @@ impl Model {
                                 for rel in i0..i1 {
                                     let row_i = start + rel;
                                     let (as_, ae) = anc_ranges_ref[row_i];
-                                    if nkv == nh {
-                                        attention_row_f32(
-                                            qkv_ro,
-                                            kc,
-                                            vc,
-                                            &anc_data_ref[as_..ae],
-                                            past,
-                                            e,
-                                            nh,
-                                            hd,
-                                            scale,
-                                            row_i,
-                                            att_row,
-                                            &mut row_scores,
-                                        );
-                                    } else {
-                                        attention_row_gqa_f32(
-                                            qkv_ro,
-                                            kc,
-                                            vc,
-                                            &anc_data_ref[as_..ae],
-                                            past,
-                                            e,
-                                            nh,
-                                            nkv,
-                                            hd,
-                                            scale,
-                                            row_i,
-                                            att_row,
-                                            &mut row_scores,
-                                        );
-                                    }
+                                    attention.row(
+                                        row_i,
+                                        &anc_data_ref[as_..ae],
+                                        att_row,
+                                        &mut row_scores,
+                                    );
                                     unsafe {
                                         quantize_one_row_team(
                                             att_row, e, e_kpad, e_groups, act_qp.0, act_sp.0, rel,
@@ -1036,14 +1015,15 @@ impl Model {
                         let x_active_ptr = unsafe { xp.0.add(start * e) };
                         unsafe {
                             matmul_weight_team_blocks(
-                                &*act_ref.get(),
-                                &ql.proj_w,
-                                (!is_llama).then_some(l.proj_b),
+                                Product {
+                                    act: &*act_ref.get(),
+                                    w: &ql.proj_w,
+                                    bias: (!is_llama).then_some(l.proj_b),
+                                    rows: active,
+                                    accumulate: true,
+                                },
                                 x_active_ptr,
-                                active,
-                                0,
-                                total_e_blocks,
-                                true,
+                                0..total_e_blocks,
                                 threads,
                                 proj_counter,
                             );
@@ -1090,14 +1070,15 @@ impl Model {
                         c_idx += 1;
                         unsafe {
                             matmul_weight_team_blocks(
-                                &*act_ref.get(),
-                                &ql.fc_w,
-                                (!is_llama).then_some(l.fc_b),
+                                Product {
+                                    act: &*act_ref.get(),
+                                    w: &ql.fc_w,
+                                    bias: (!is_llama).then_some(l.fc_b),
+                                    rows: active,
+                                    accumulate: false,
+                                },
                                 ffp.0,
-                                active,
-                                0,
-                                total_fc_blocks,
-                                false,
+                                0..total_fc_blocks,
                                 threads,
                                 fc1_counter,
                             );
@@ -1122,14 +1103,15 @@ impl Model {
                         c_idx += 1;
                         unsafe {
                             matmul_weight_team_blocks(
-                                &*ff_act_ref.get(),
-                                &ql.fc2_w,
-                                (!is_llama).then_some(l.fc2_b),
+                                Product {
+                                    act: &*ff_act_ref.get(),
+                                    w: &ql.fc2_w,
+                                    bias: (!is_llama).then_some(l.fc2_b),
+                                    rows: active,
+                                    accumulate: true,
+                                },
                                 x_active_ptr,
-                                active,
-                                0,
-                                total_e_blocks,
-                                true,
+                                0..total_e_blocks,
                                 threads,
                                 fc2_counter,
                             );
@@ -1186,14 +1168,15 @@ impl Model {
                         let lm_counter = &counters_ref[c_idx];
                         unsafe {
                             matmul_weight_team_blocks(
-                                &*act_ref.get(),
-                                &self.wte_t_w,
-                                None,
+                                Product {
+                                    act: &*act_ref.get(),
+                                    w: &self.wte_t_w,
+                                    bias: None,
+                                    rows,
+                                    accumulate: false,
+                                },
                                 logitsp.0,
-                                rows,
-                                0,
-                                total_v_blocks,
-                                false,
+                                0..total_v_blocks,
                                 threads,
                                 lm_counter,
                             );
