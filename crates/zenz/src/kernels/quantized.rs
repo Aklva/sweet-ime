@@ -371,7 +371,7 @@ pub fn matmul_weight_prequantized(
         accumulate,
     };
     match w {
-        WeightMatrix::Q8(q8) => super::matmul_q8_prequantized(act, q8, bias, y, m, accumulate),
+        WeightMatrix::Q8(q8) => super::matmul_q8_prequantized_blocks(p.with(q8), y, 0..q8.n_blocks),
         WeightMatrix::Iq4Xs(iq4) => matmul_iq4xs_cols(p.with(iq4), y, 0..iq4.n),
         WeightMatrix::Q8_0(q80) => matmul_q8_0_cols(p.with(q80), y, 0..q80.n),
     }
