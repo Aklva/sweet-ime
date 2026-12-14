@@ -1085,7 +1085,7 @@ impl TextService_Impl {
 
     fn translate(&self, vk: u32, lparam: isize) -> Option<Input> {
         let st = self.st.borrow();
-        if st.app_off {
+        if st.app_off || st.session.numpad_passes_through(vk as u16) {
             return None;
         }
         let input = keys::translate(

@@ -3877,3 +3877,18 @@ fn live_conversion_uses_left_context_for_collocations_and_newlines() {
         assert_eq!(s.preedit().text, expected, "ctx={ctx:?} input={input:?}");
     }
 }
+
+#[test]
+fn numpad_keys_pass_through_only_when_enabled_and_idle() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    assert!(!s.numpad_passes_through(0x61));
+    s.options.numpad_direct = true;
+    assert!(s.numpad_passes_through(0x61));
+    assert!(s.numpad_passes_through(0x6B));
+    // The digit row is not the keypad.
+    assert!(!s.numpad_passes_through(0x31));
+    // A reading in progress keeps the keypad digit (1じ -> 1時).
+    type_str(&mut s, &c, "ka");
+    assert!(!s.numpad_passes_through(0x61));
+}

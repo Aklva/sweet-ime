@@ -186,4 +186,5 @@ english_words = true            # 文中の英単語変換
 english_katakana = true         # カタカナ語を優先表示 (best -> ベスト)
 shift_one_word = true           # Shift 英字入力を 1 単語で日本語へ戻す
 auto_low_load = true            # システム高負荷時に CPU・メモリ使用量を自動で抑える
+numpad_direct = false           # 読みの入力中でなければテンキーを半角のままアプリへ入力
 ```

@@ -266,6 +266,7 @@ pub fn options_to_table(o: &Options) -> Table {
     );
     t.insert("shift_one_word".into(), Value::Boolean(o.shift_one_word));
     t.insert("auto_low_load".into(), Value::Boolean(o.auto_low_load));
+    t.insert("numpad_direct".into(), Value::Boolean(o.numpad_direct));
     t
 }
 
@@ -501,6 +502,11 @@ pub fn options_from_table(t: &Table) -> Options {
             "auto_low_load" => {
                 if let Some(b) = parse_bool(v) {
                     o.auto_low_load = b;
+                }
+            }
+            "numpad_direct" => {
+                if let Some(b) = parse_bool(v) {
+                    o.numpad_direct = b;
                 }
             }
             _ => {}
@@ -1204,6 +1210,7 @@ mod tests {
             english_katakana: false,
             shift_one_word: false,
             auto_low_load: false,
+            numpad_direct: true,
         };
         let table = options_to_table(&o);
         let serialized = toml::to_string_pretty(&table).unwrap();
