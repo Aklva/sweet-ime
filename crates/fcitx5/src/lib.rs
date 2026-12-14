@@ -315,6 +315,9 @@ impl SweetContext {
             mods & MOD_ALT != 0,
         );
         if let Some(vk) = keysym::to_vk(sym) {
+            if self.session.numpad_passes_through(vk) {
+                return None;
+            }
             let chord = Chord {
                 vk,
                 ctrl,

@@ -835,6 +835,15 @@ impl App {
             setting_divider(ui);
             setting_row(
                 ui,
+                "テンキーは直接入力",
+                "読みを入力していないとき、テンキーの数字と記号を半角のままアプリに入力します。読みの入力中は読みに加わります。",
+                |ui| {
+                    changed |= toggle(ui, &mut self.opts.numpad_direct).changed();
+                },
+            );
+            setting_divider(ui);
+            setting_row(
+                ui,
                 "文字種変換キーで段階的に変換",
                 "F6〜F10 を続けて押すと、MS-IME のように一部ずつ変換します。F6 は先頭から 1 文字ずつカタカナ、F7 / F8 は末尾から 1 文字ずつひらがな、F9 / F10 は小文字 → 大文字 → 先頭だけ大文字です。",
                 |ui| {

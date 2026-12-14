@@ -74,6 +74,22 @@ private func virtualKey(_ event: NSEvent) -> UInt16 {
     case kVK_F10: return 0x79
     case kVK_F11: return 0x7A
     case kVK_F12: return 0x7B
+    // The numeric keypad, as VK_NUMPAD0..VK_DIVIDE.
+    case kVK_ANSI_Keypad0: return 0x60
+    case kVK_ANSI_Keypad1: return 0x61
+    case kVK_ANSI_Keypad2: return 0x62
+    case kVK_ANSI_Keypad3: return 0x63
+    case kVK_ANSI_Keypad4: return 0x64
+    case kVK_ANSI_Keypad5: return 0x65
+    case kVK_ANSI_Keypad6: return 0x66
+    case kVK_ANSI_Keypad7: return 0x67
+    case kVK_ANSI_Keypad8: return 0x68
+    case kVK_ANSI_Keypad9: return 0x69
+    case kVK_ANSI_KeypadMultiply: return 0x6A
+    case kVK_ANSI_KeypadPlus: return 0x6B
+    case kVK_ANSI_KeypadMinus: return 0x6D
+    case kVK_ANSI_KeypadDecimal: return 0x6E
+    case kVK_ANSI_KeypadDivide: return 0x6F
     case kVK_JIS_Eisu: return 0xF0
     case kVK_JIS_Kana: return 0xF2
     default: break

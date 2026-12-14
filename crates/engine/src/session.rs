@@ -654,6 +654,13 @@ impl Session {
         !self.comp.is_empty() || self.conv.is_some()
     }
 
+    /// Whether the numeric keypad key `vk` should reach the application
+    /// unchanged: [`Options::numpad_direct`] with no reading in progress.
+    /// While a reading is active the key still joins it (1じ -> 1時).
+    pub fn numpad_passes_through(&self, vk: u16) -> bool {
+        self.options.numpad_direct && !self.is_active() && crate::keymap::is_numpad_key(vk)
+    }
+
     /// Whether nothing typed may be learned, reported or sent anywhere: a
     /// password/private field, or the user's private mode.
     fn is_restricted(&self) -> bool {
