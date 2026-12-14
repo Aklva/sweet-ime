@@ -23,6 +23,7 @@ SURROUNDING_TEXT = 1 << 6
 CLIENT_SIDE_INPUT_PANEL = 1 << 39
 
 SHIFT = 1 << 0
+CTRL = 1 << 2
 ALT = 1 << 3
 
 KEYSYMS = {
@@ -135,6 +136,31 @@ external = [str(props.get("External", ""))
             if str(name) == "Settings"]
 check("settings button runs the settings app",
       [uri.split("/")[-1] for uri in external if not uri.startswith("fcitx://")], ["sweet-settings"])
+
+type_str("kisha")
+check("live Ctrl+Backspace consumed", key("BackSpace", CTRL), True)
+check("last live segment cleared", state["preedit"], "")
+key("a")
+check("typing after live deletion", (state["commit"], state["preedit"]), ("", "あ"))
+key("Escape")
+key("Escape")
+clear()
+
+type_str("kyouhatenki")
+key("Tab")
+check("Tab selects a prediction", state["cursor"], 0)
+check("prediction Ctrl+Backspace consumed", key("BackSpace", CTRL), True)
+check("prediction keeps earlier segment", state["preedit"], "今日は")
+key("a")
+after_delete = (state["commit"], state["preedit"])
+key("Escape")
+key("Escape")
+clear()
+type_str("kyouhaa")
+check("typing after prediction deletion", after_delete, ("", state["preedit"]))
+key("Escape")
+key("Escape")
+clear()
 
 type_str("kyouhaiitenkidesune")
 check("live preedit", state["preedit"], "今日はいい天気ですね")

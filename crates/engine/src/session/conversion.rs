@@ -10,14 +10,21 @@ use crate::{Conversion, ConverterApi, english, romaji, special, typo, width};
 
 const TYPO_CONVERSION_BUDGET: Duration = Duration::from_millis(12);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SegmentSource {
+    Conversion,
+    Calculation,
+    PredictionOnly,
+    PredictionWithLiveSegment { start: usize },
+}
+
 pub(super) struct SegState {
     pub(super) reading: String,
     pub(super) cands: Vec<String>,
     /// Whether `cands` beyond the first entry have been expanded.
     pub(super) expanded: bool,
     pub(super) selected: usize,
-    /// Candidates are predictions (not conversions of `reading`); don't learn.
-    pub(super) predicted: bool,
+    pub(super) source: SegmentSource,
     pub(super) cloud: std::ops::Range<usize>,
 }
 
@@ -29,6 +36,12 @@ pub(super) struct Converting {
     /// The transliteration key (F6-F10, [`Key::KanaCycle`]) just pressed
     /// and the stage it showed, so pressing it again shows the next one.
     pub(super) step: Option<(Key, usize)>,
+}
+
+impl Converting {
+    fn reading(&self) -> String {
+        self.segs.iter().map(|s| s.reading.as_str()).collect()
+    }
 }
 
 impl Session {
@@ -144,7 +157,7 @@ impl Session {
                 cands: vec![emoji.to_owned(), reading.to_owned()],
                 expanded: false,
                 selected: 0,
-                predicted: false,
+                source: SegmentSource::Conversion,
                 cloud: 0..0,
             });
             left.push_str(emoji);
@@ -167,7 +180,7 @@ impl Session {
                         cands,
                         expanded: true,
                         selected: 0,
-                        predicted: true,
+                        source: SegmentSource::Calculation,
                         cloud: 0..0,
                     }],
                     focus: 0,
@@ -213,7 +226,7 @@ impl Session {
                     cands,
                     expanded: false,
                     selected: 0,
-                    predicted: false,
+                    source: SegmentSource::Conversion,
                     cloud: 0..0,
                 }],
                 focus: 0,
@@ -230,7 +243,7 @@ impl Session {
                     cands: candidates,
                     expanded: false,
                     selected: 0,
-                    predicted: false,
+                    source: SegmentSource::Conversion,
                     cloud: 0..0,
                 }],
                 focus: 0,
@@ -295,7 +308,7 @@ impl Session {
                     cands,
                     expanded: false,
                     selected: 0,
-                    predicted: false,
+                    source: SegmentSource::Conversion,
                     cloud: 0..0,
                 }],
                 focus: 0,
@@ -327,7 +340,7 @@ impl Session {
                 cands: vec![first],
                 expanded: false,
                 selected: 0,
-                predicted: false,
+                source: SegmentSource::Conversion,
                 cloud: 0..0,
             }];
         }
@@ -457,7 +470,7 @@ impl Session {
                     && english::typed_word(&s.reading, surface)
                     && !english::is_spelling(&s.reading, surface);
                 if !s.cloud.contains(&s.selected) {
-                    if s.predicted {
+                    if s.source != SegmentSource::Conversion {
                         self.learn_selected_typo(conv, surface);
                     } else if (s.selected != 0 || new_word) && !self.is_restricted() {
                         conv.learn(&s.reading, surface);
@@ -469,12 +482,42 @@ impl Session {
         self.comp = Composing::default();
     }
 
+    fn delete_last_segment(&mut self) {
+        let Some(mut cv) = self.conv.take() else {
+            return;
+        };
+        let Some(last) = cv.segs.pop() else {
+            return;
+        };
+        match last.source {
+            SegmentSource::PredictionOnly => return,
+            SegmentSource::PredictionWithLiveSegment { start } => {
+                self.comp = self.comp.reading_prefix(&last.reading, start);
+                return;
+            }
+            SegmentSource::Conversion | SegmentSource::Calculation => {}
+        }
+        if cv.segs.is_empty() {
+            self.comp = Composing::default();
+            return;
+        }
+
+        let mut reading = cv.reading();
+        let start = reading.len();
+        reading.push_str(&last.reading);
+        self.comp = self.comp.reading_prefix(&reading, start);
+        cv.focus = cv.focus.min(cv.segs.len() - 1);
+        cv.window = false;
+        cv.corrected = false;
+        self.conv = Some(cv);
+    }
+
     fn resize(&mut self, conv: &dyn ConverterApi, delta: isize) {
         let Some(cv) = &self.conv else {
             return;
         };
         let focus = cv.focus;
-        let kana: String = cv.segs.iter().map(|s| s.reading.as_str()).collect();
+        let kana = cv.reading();
         let mut bounds = Vec::new();
         let mut pos = 0;
         for s in &cv.segs[..focus] {
@@ -630,7 +673,7 @@ impl Session {
             }
             Key::Escape | Key::Backspace => {
                 let corrected = cv.corrected;
-                let kana: String = cv.segs.iter().map(|s| s.reading.as_str()).collect();
+                let kana = cv.reading();
                 self.conv = None;
                 if corrected {
                     // The composition still has the original keystrokes.
@@ -661,6 +704,10 @@ impl Session {
                 cv.window = false;
                 true
             }
+            Key::DeleteSegment => {
+                self.delete_last_segment();
+                true
+            }
             Key::ShrinkSegment => {
                 self.resize(conv, -1);
                 true
@@ -678,7 +725,7 @@ impl Session {
                 let raw = self.comp.raw.clone();
                 let stepwise = self.options.stepwise_transliteration;
                 let single = cv.segs.len() == 1;
-                let kana: String = cv.segs.iter().map(|s| s.reading.as_str()).collect();
+                let kana = cv.reading();
                 let start: usize = cv.segs[..cv.focus].iter().map(|s| s.reading.len()).sum();
                 let s = &mut cv.segs[cv.focus];
                 let mut stages =
@@ -714,6 +761,26 @@ impl Session {
             }
             _ => true,
         }
+    }
+}
+
+impl Composing {
+    pub(super) fn reading_prefix(&self, reading: &str, start: usize) -> Self {
+        if start == 0 {
+            return Self::default();
+        }
+
+        let mut kept = Composing {
+            private: self.private,
+            raw: raw_for_span(&self.raw, reading, 0, start).to_owned(),
+            ..Default::default()
+        };
+        kept.composer.push_str(&kept.raw);
+        if kept.composer.kana() != &reading[..start] || !kept.composer.pending().is_empty() {
+            kept.composer.clear();
+            kept.before = reading[..start].to_owned();
+        }
+        kept
     }
 }
 
@@ -825,7 +892,7 @@ fn segs_from(conv: Option<&Conversion>, kana: &str) -> Vec<SegState> {
                 cands: vec![s.surface.clone()],
                 expanded: false,
                 selected: 0,
-                predicted: false,
+                source: SegmentSource::Conversion,
                 cloud: 0..0,
             })
             .collect(),
@@ -834,7 +901,7 @@ fn segs_from(conv: Option<&Conversion>, kana: &str) -> Vec<SegState> {
             cands: vec![kana.into()],
             expanded: false,
             selected: 0,
-            predicted: false,
+            source: SegmentSource::Conversion,
             cloud: 0..0,
         }],
     }
