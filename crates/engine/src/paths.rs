@@ -201,7 +201,7 @@ const SHARED_ICONS: [IconFile; 2] = [IconFile::ModeOn, IconFile::ModeOff];
 #[cfg(windows)]
 pub type SettingsStamp = [Option<std::time::SystemTime>; 4];
 #[cfg(not(windows))]
-pub type SettingsStamp = [Option<std::time::SystemTime>; 3];
+pub type SettingsStamp = [Option<std::time::SystemTime>; 2];
 
 /// The current [`SettingsStamp`].
 #[cfg(windows)]
@@ -214,11 +214,8 @@ pub fn settings_stamp() -> SettingsStamp {
 /// The current [`SettingsStamp`].
 #[cfg(not(windows))]
 pub fn settings_stamp() -> SettingsStamp {
-    [
-        modified(config_file()),
-        modified(keymap_file()),
-        modified(romaji_table_file()),
-    ]
+    // `config.toml` also holds the key bindings (`keymap_file`).
+    [modified(config_file()), modified(romaji_table_file())]
 }
 
 /// Tells an input method when the settings app saved new settings. Key

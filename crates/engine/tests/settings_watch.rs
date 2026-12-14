@@ -4,7 +4,7 @@
 use sweet_engine::paths::{self, SettingsWatch};
 
 #[test]
-fn settings_watch_notices_a_saved_file_once() {
+fn settings_watch_notices_saved_files_once() {
     let dir = std::env::temp_dir().join(format!("sweet-settings-watch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -20,6 +20,11 @@ fn settings_watch_notices_a_saved_file_once() {
         !watch.changed(true),
         "the reload it asked for counts as loading"
     );
+
+    // Without `force`, the next check runs once the interval has passed.
+    std::fs::write(dir.join("romaji.tsv"), "a\tあ\n").unwrap();
+    std::thread::sleep(SettingsWatch::INTERVAL + std::time::Duration::from_millis(50));
+    assert!(watch.changed(false), "the romaji table is noticed");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

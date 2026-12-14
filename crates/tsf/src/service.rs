@@ -1049,6 +1049,12 @@ impl TextService_Impl {
                 .inspect_err(|e| crate::debug_log!("private mode: save failed: {e}"))
                 .is_ok()
         };
+        // Every setting is read again below, as the periodic reload would.
+        // Mark them loaded first (after our own save) so a save that lands
+        // meanwhile is seen next time.
+        if let Ok(mut st) = self.st.try_borrow_mut() {
+            st.settings.loaded();
+        }
         // Force the flipped state in-process even if save_options failed (e.g.
         // inside an AppContainer where config.txt is read-only).
         let mut loaded = crate::load_options();
@@ -1060,9 +1066,6 @@ impl TextService_Impl {
             let Ok(mut st) = self.st.try_borrow_mut() else {
                 return;
             };
-            // This marks every setting as loaded, so refresh the others as
-            // the periodic reload would.
-            st.settings.loaded();
             st.session.options = loaded;
             st.candidate_font = sweet_engine::paths::load_candidate_font();
             st.keymap = sweet_engine::paths::load_keymap();
@@ -1681,10 +1684,10 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
             let this: ComObject<TextService> = self.to_object();
             let needs_window = {
                 let mut st = self.st.borrow_mut();
+                st.settings.loaded();
                 st.session.options = crate::load_options();
                 st.candidate_font = sweet_engine::paths::load_candidate_font();
                 st.keymap = sweet_engine::paths::load_keymap();
-                st.settings.loaded();
                 st.app_off = app_mode == AppMode::Off;
                 let imm = st.thread_mgr.as_ref().is_some_and(immersive);
                 crate::debug_log!("activate: immersive={imm}");
