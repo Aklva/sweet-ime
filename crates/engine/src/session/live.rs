@@ -5,7 +5,9 @@ use std::time::Duration;
 use crate::romaji::Composer;
 use crate::{Conversion, ConverterApi, english, special, typo};
 
-use super::{KANA_TYPO_MARGIN, MIN_KANA_TYPO_KEYS, Session, explicit_spelling_overrides};
+use super::{
+    Composing, KANA_TYPO_MARGIN, MIN_KANA_TYPO_KEYS, Session, explicit_spelling_overrides,
+};
 
 const SUGGESTION_LIMIT: usize = 5;
 const SYMBOL_SUGGESTIONS: usize = 2;
@@ -16,6 +18,27 @@ const TYPO_REPLACEMENT_MARGIN: i32 = 1000;
 pub(super) struct LiveConversion {
     pub(super) reading: String,
     pub(super) surface: String,
+    last_segment_start_byte: Option<usize>,
+}
+
+impl LiveConversion {
+    fn from_lattice(reading: String, lattice: &Conversion, refined: Option<&Self>) -> Self {
+        let surface = stable_live(refined, &reading, lattice);
+        let last_segment_start_byte = lattice.segments.last().and_then(|last| {
+            if last.reading.is_empty()
+                || last.surface.is_empty()
+                || (refined.is_some() && surface != lattice.surface())
+            {
+                return None;
+            }
+            reading.strip_suffix(&last.reading).map(str::len)
+        });
+        Self {
+            reading,
+            surface,
+            last_segment_start_byte,
+        }
+    }
 }
 
 /// A repair shown in live conversion. The original keys remain editable.
@@ -39,7 +62,31 @@ impl LiveTypo {
     }
 }
 
+impl Composing {
+    pub(super) fn live_segment_prefix(&self) -> Option<(&str, usize)> {
+        if self.live_typo.is_some() || !self.composer.pending().is_empty() || !self.after.is_empty()
+        {
+            return None;
+        }
+        let live = self.live.as_ref()?;
+        Some((&live.reading, live.last_segment_start_byte?))
+    }
+}
+
 impl Session {
+    /// Live conversion has no selection. Only a settled segment at the caret is editable.
+    pub fn can_delete_segment(&self) -> bool {
+        self.conv.is_some() || self.comp.live_segment_prefix().is_some()
+    }
+
+    pub(super) fn delete_live_segment(&mut self) -> bool {
+        let Some((reading, start)) = self.comp.live_segment_prefix() else {
+            return false;
+        };
+        self.comp = self.comp.reading_prefix(reading, start);
+        true
+    }
+
     /// The reading and left context of the live conversion shown now, for
     /// refining it in the background (e.g. with a neural reranker).
     pub fn live_request(&self) -> Option<(String, String)> {
@@ -80,15 +127,17 @@ impl Session {
         if live.reading != reading || self.comp.live_english {
             return false;
         }
-        self.comp.refined = Some(LiveConversion {
+        let refined = LiveConversion {
             reading: reading.to_string(),
             surface: surface.to_string(),
-        });
-        if live.surface == surface {
-            return false;
+            last_segment_start_byte: None,
+        };
+        let changed = live.surface != surface;
+        if changed {
+            live.clone_from(&refined);
         }
-        live.surface = surface.to_string();
-        true
+        self.comp.refined = Some(refined);
+        changed
     }
 
     /// Like [`apply_live`], but also requires the current left context to match
@@ -255,6 +304,7 @@ impl Session {
             c.live = Some(LiveConversion {
                 reading: settled.clone(),
                 surface: text,
+                last_segment_start_byte: None,
             });
             c.live_english = true;
             if let Some(fix) = correction.filter(|_| suggest) {
@@ -329,10 +379,10 @@ impl Session {
                 } else {
                     live_settled.to_owned()
                 };
-                c.live = live_best.as_ref().map(|r| LiveConversion {
+                c.live = live_best.as_ref().map(|r| {
                     // A refinement made before private mode may hold learned words.
-                    surface: stable_live(c.refined.as_ref().filter(|_| !restricted), &reading, r),
-                    reading,
+                    let refined = c.refined.as_ref().filter(|_| !restricted);
+                    LiveConversion::from_lattice(reading, r, refined)
                 });
             }
         }
@@ -543,6 +593,7 @@ mod tests {
         let r = LiveConversion {
             reading: "きかい".into(),
             surface: "機械".into(),
+            last_segment_start_byte: None,
         };
         // The lattice agrees with the refined text: use it.
         assert_eq!(

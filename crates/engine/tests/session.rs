@@ -992,6 +992,54 @@ fn extending_a_later_segment_to_the_end_joins_the_rest() {
 }
 
 #[test]
+fn delete_last_segment_preserves_surviving_focus_and_choices() {
+    for focus in [Key::Home, Key::Right, Key::End] {
+        let Some(c) = converter() else { return };
+        let mut s = plain();
+        type_str(&mut s, &c, "kyouhatenkigayoidesune");
+        for key in [Key::Space, Key::ToKatakana, focus, Key::Space] {
+            assert!(s.handle(&c, key));
+        }
+        assert!(s.preedit().spans.len() >= 3, "{focus:?} {:?}", s.preedit());
+        for _ in 0..2 {
+            let before = s.preedit();
+            let selected = before
+                .spans
+                .iter()
+                .position(|s| s.2 == SpanAttr::Focused)
+                .unwrap();
+            let last = before.spans.len() - 1;
+            assert!(s.handle(&c, Key::DeleteSegment));
+            let after = s.preedit();
+            assert_eq!(after.text, &before.text[..before.spans[last].0]);
+            assert_eq!(after.spans.len(), last);
+            assert_eq!(after.spans[selected.min(last - 1)].2, SpanAttr::Focused);
+            assert!(s.candidates().is_none());
+            assert_eq!(s.take_commit(), "");
+        }
+        let remaining = s.preedit().text;
+        type_str(&mut s, &c, "a");
+        assert_eq!(s.take_commit(), remaining);
+        assert_eq!(s.preedit().text, "あ");
+    }
+}
+
+#[test]
+fn undo_after_deleting_the_last_segment_restores_only_the_survivor() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "kyouhatenki");
+    for key in [Key::Space, Key::End, Key::DeleteSegment, Key::ToHalfAscii] {
+        assert!(s.handle(&c, key));
+    }
+    assert_eq!(s.preedit().text, "kyouha");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "kyouha");
+    assert!(s.handle(&c, Key::UndoCommit));
+    assert_eq!(s.preedit().text, "きょうは");
+}
+
+#[test]
 fn ascii_keys_spell_the_focused_segment_of_several() {
     let Some(c) = converter() else { return };
     let mut s = plain();
@@ -1236,6 +1284,103 @@ fn private_field_learns_nothing() {
 }
 
 #[test]
+fn deleting_a_live_segment_then_typing_matches_fresh_input() {
+    let Some(c) = converter() else { return };
+    for (input, prefix, shown) in [("kisha", "", ""), ("kyouhatenki", "kyouha", "今日は")] {
+        let mut s = Session::new();
+        type_str(&mut s, &c, input);
+        assert!(s.handle(&c, Key::DeleteSegment));
+        assert_eq!(s.preedit().text, shown);
+        assert_eq!(s.is_active(), !prefix.is_empty());
+        type_str(&mut s, &c, "a");
+        let mut fresh = Session::new();
+        type_str(&mut fresh, &c, &format!("{prefix}a"));
+        assert_eq!(s.preedit(), fresh.preedit());
+        assert_eq!(s.take_commit(), "");
+    }
+}
+
+#[test]
+fn unchanged_live_kana_can_be_deleted_and_retyped() {
+    let Some(c) = converter() else { return };
+    for (prefix, shown) in [("", ""), ("kyouha", "今日は")] {
+        let mut s = Session::new();
+        type_str(&mut s, &c, prefix);
+        for _ in 0..2 {
+            type_str(&mut s, &c, "kore");
+            assert_eq!(s.preedit().text, format!("{shown}これ"));
+            assert!(s.handle(&c, Key::DeleteSegment));
+            assert_eq!(s.preedit().text, shown);
+            assert_eq!(s.take_commit(), "");
+        }
+    }
+}
+
+#[test]
+fn rejected_segment_deletion_preserves_undo_and_unfinished_shortcodes() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "kyou");
+    assert!(s.handle(&c, Key::Enter));
+    s.take_commit();
+    assert!(s.can_undo());
+    assert!(!s.handle(&c, Key::DeleteSegment));
+    assert!(s.can_undo());
+
+    type_str(&mut s, &c, "tyuui:tyuui");
+    assert!(!s.handle(&c, Key::DeleteSegment));
+    assert_eq!(s.preedit().text, "ちゅうい:tyuui");
+}
+
+#[test]
+fn segment_deletion_uses_the_live_boundary_before_shortcode_reopening() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    type_str(&mut s, &c, "kyouhatenki:k");
+    assert!(s.can_delete_segment());
+    assert!(s.handle(&c, Key::DeleteSegment));
+    assert_eq!(s.preedit().text, "今日は");
+}
+
+#[test]
+fn tab_deletion_uses_the_displayed_boundary_for_the_same_reading() {
+    let Some(c) = converter() else { return };
+    let reading = "きょうはてんき";
+    let joined = &c.convert(reading, &[reading.len()], 1)[0];
+    assert_eq!(joined.segments.len(), 1);
+    for (surface, expected) in [
+        (joined.surface().as_str(), "kyouha"),
+        ("今日派天気", "kyouhatenki"),
+    ] {
+        let mut s = Session::new();
+        type_str(&mut s, &c, "kyouhatenki");
+        assert_eq!(s.preedit().text, joined.surface());
+        s.apply_live(reading, surface);
+        assert!(s.handle(&c, Key::Tab));
+        assert!(s.is_converting());
+        assert!(s.handle(&c, Key::DeleteSegment));
+        assert_eq!(s.typed_input(), expected);
+    }
+}
+
+#[test]
+fn delete_segment_leaves_raw_pending_and_refined_input_alone() {
+    let Some(c) = converter() else { return };
+    let mut raw = plain();
+    type_str(&mut raw, &c, "kisha");
+    let mut pending = Session::new();
+    type_str(&mut pending, &c, "kishak");
+    let mut refined = Session::new();
+    type_str(&mut refined, &c, "kisha");
+    assert!(refined.apply_live("きしゃ", "汽車"));
+    for mut s in [raw, pending, refined] {
+        let before = s.preedit();
+        assert!(!s.handle(&c, Key::DeleteSegment));
+        assert_eq!(s.preedit(), before);
+    }
+}
+
+#[test]
 fn live_conversion() {
     let Some(c) = converter() else { return };
     let mut s = Session::new();
@@ -1255,6 +1400,68 @@ fn live_conversion() {
     type_str(&mut s, &c, "kyouhaiitenkidesune");
     s.handle(&c, Key::Enter);
     assert_eq!(s.take_commit(), "今日はいい天気ですね");
+}
+
+#[test]
+fn repeated_live_deletion_refreshes_the_last_boundary_after_each_press() {
+    let Some(c) = converter() else { return };
+    for tab in [false, true] {
+        let mut s = Session::new();
+        type_str(&mut s, &c, "kyouhatenki");
+        if tab {
+            assert!(s.handle(&c, Key::Tab));
+            assert!(s.is_converting());
+        }
+        for remaining in ["今日は", ""] {
+            assert!(s.handle(&c, Key::DeleteSegment));
+            assert_eq!(s.preedit().text, remaining);
+        }
+        type_str(&mut s, &c, "a");
+        assert_eq!(s.preedit().text, "あ");
+        assert_eq!(s.take_commit(), "");
+    }
+}
+
+#[test]
+fn tab_delete_segment_uses_the_last_live_boundary_then_resumes_typing() {
+    let Some(c) = converter() else { return };
+    for (input, remaining) in [("kyouhatenki", "kyouha"), ("kisha", "")] {
+        let mut s = Session::new();
+        type_str(&mut s, &c, input);
+        assert!(s.handle(&c, Key::Tab));
+        assert!(s.is_converting());
+        assert!(s.handle(&c, Key::DeleteSegment));
+        assert!(!s.is_converting());
+        let mut fresh = Session::new();
+        type_str(&mut fresh, &c, remaining);
+        assert_eq!(s.preedit(), fresh.preedit());
+        type_str(&mut s, &c, "a");
+        type_str(&mut fresh, &c, "a");
+        assert_eq!(s.preedit(), fresh.preedit());
+        assert_eq!(s.take_commit(), "");
+    }
+}
+
+#[test]
+fn tab_delete_segment_cancels_ambiguous_predictions_without_losing_input() {
+    let Some(c) = converter() else { return };
+    for (input, live) in [("kyouhatenki", false), ("kyouhatenkik", true)] {
+        let mut s = Session::new();
+        s.options.live_conversion = live;
+        type_str(&mut s, &c, input);
+        let before = s.preedit();
+        assert!(s.handle(&c, Key::Tab));
+        assert!(s.is_converting());
+        assert!(s.handle(&c, Key::DeleteSegment));
+        assert!(!s.is_converting());
+        assert_eq!(s.preedit(), before);
+        type_str(&mut s, &c, "a");
+        let mut fresh = Session::new();
+        fresh.options.live_conversion = live;
+        type_str(&mut fresh, &c, &format!("{input}a"));
+        assert_eq!(s.preedit(), fresh.preedit());
+        assert_eq!(s.take_commit(), "");
+    }
 }
 
 #[test]
