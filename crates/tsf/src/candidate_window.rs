@@ -494,9 +494,7 @@ struct State {
     visible: bool,
     /// Called with the absolute candidate index when a row is clicked.
     on_click: Option<std::rc::Rc<dyn Fn(usize)>>,
-    /// Called with (reading, surface) when a background live conversion
-    /// result arrives.
-    on_live: Option<std::rc::Rc<dyn Fn(BackgroundResult)>>,
+    on_background_result: Option<std::rc::Rc<dyn Fn(BackgroundResult)>>,
     /// Called when a [`relayout_after`] timer fires.
     on_relayout: Option<std::rc::Rc<dyn Fn()>>,
     /// Where the list was last shown (screen rectangle of the text).
@@ -526,7 +524,7 @@ pub(crate) fn hide_hwnd(hwnd: isize) {
 
 /// Results from the live-conversion worker, keyed by window handle.
 pub enum BackgroundResult {
-    Live(String, String, String),
+    Live(String, String, sweet_engine::Conversion),
     Simeji(sweet_engine::simeji::Response),
 }
 
@@ -541,8 +539,16 @@ static LIVE_STATE: std::sync::Mutex<LiveState> = std::sync::Mutex::new(LiveState
 });
 
 /// Delivers a live conversion result to the window `hwnd` (any thread).
-pub fn post_live(hwnd: isize, reading: String, left_context: String, surface: String) {
-    post_result(hwnd, BackgroundResult::Live(reading, left_context, surface));
+pub fn post_live(
+    hwnd: isize,
+    reading: String,
+    left_context: String,
+    refinement: sweet_engine::Conversion,
+) {
+    post_result(
+        hwnd,
+        BackgroundResult::Live(reading, left_context, refinement),
+    );
 }
 
 pub fn post_result(hwnd: isize, result: BackgroundResult) {
@@ -1128,7 +1134,7 @@ impl CandidateWindow {
                 fading_out: None,
                 visible: false,
                 on_click: None,
-                on_live: None,
+                on_background_result: None,
                 on_relayout: None,
                 last_anchor: None,
             };
@@ -1498,7 +1504,9 @@ impl CandidateWindow {
 
     /// Sets the handler for background live conversion results.
     pub fn set_on_live(&self, f: impl Fn(BackgroundResult) + 'static) {
-        with_state(self.hwnd, |st| st.on_live = Some(std::rc::Rc::new(f)));
+        with_state(self.hwnd, |st| {
+            st.on_background_result = Some(std::rc::Rc::new(f))
+        });
     }
 
     /// Sets the handler for [`relayout_after`].
@@ -2191,7 +2199,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         .position(|(h, _)| *h == hwnd.0 as isize)
                         .map(|i| live.mailbox.remove(i))
                 };
-                let handler = with_state(hwnd, |st| st.on_live.clone()).flatten();
+                let handler = with_state(hwnd, |st| st.on_background_result.clone()).flatten();
                 if let (Some((_, result)), Some(f)) = (item, handler) {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result)));
                 }

@@ -12,8 +12,8 @@ use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::simeji;
 use sweet_engine::{
-    CandidateList, Converter, ConverterApi, Dictionary, Key, ListKind, Options, Session, SpanAttr,
-    paths,
+    CandidateList, Conversion, Converter, ConverterApi, Dictionary, Key, ListKind, Options,
+    Session, SpanAttr, paths,
 };
 
 static CONVERTER: OnceLock<Box<dyn ConverterApi + Send + Sync>> = OnceLock::new();
@@ -102,7 +102,7 @@ pub struct Context {
     keymap: Keymap,
     modifier_tap: ModifierTap,
     enabled: bool,
-    live: Option<Receiver<(String, String)>>,
+    live: Option<Receiver<(String, String, Conversion)>>,
     cloud: Option<Receiver<simeji::Response>>,
     notify: Arc<Mutex<Option<Notify>>>,
     snapshot: CString,
@@ -228,10 +228,10 @@ impl Context {
                 self.window_id,
                 self.converter,
                 reading,
-                left_context,
+                left_context.clone(),
                 debounce,
-                move |reading, surface| {
-                    if send.send((reading, surface)).is_ok() {
+                move |reading, refinement| {
+                    if send.send((reading, left_context, refinement)).is_ok() {
                         fire_notify(&notify);
                     }
                 },
@@ -630,9 +630,11 @@ pub unsafe extern "C" fn sweet_macos_apply_live(context: *mut Context) -> bool {
                 }
             }
             match context.live.as_ref().map(Receiver::try_recv) {
-                Some(Ok((reading, surface))) => {
+                Some(Ok((reading, left_context, refinement))) => {
                     context.live = None;
-                    context.session.apply_live(&reading, &surface)
+                    context
+                        .session
+                        .apply_live_for(&reading, &left_context, &refinement)
                 }
                 Some(Err(TryRecvError::Disconnected)) => {
                     context.live = None;

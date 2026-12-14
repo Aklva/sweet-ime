@@ -492,7 +492,10 @@ impl Session {
         match last.source {
             SegmentSource::PredictionOnly => return,
             SegmentSource::PredictionWithLiveSegment { start } => {
-                self.comp = self.comp.reading_prefix(&last.reading, start);
+                let prefix = self
+                    .comp
+                    .kept_live_prefix(&last.reading, start, cv.corrected);
+                self.comp.keep_prefix_or_backspace(prefix);
                 return;
             }
             SegmentSource::Conversion | SegmentSource::Calculation => {}
@@ -672,17 +675,16 @@ impl Session {
                 true
             }
             Key::Escape | Key::Backspace => {
-                let corrected = cv.corrected;
-                let kana = cv.reading();
-                self.conv = None;
-                if corrected {
-                    // The composition still has the original keystrokes.
+                if cv.corrected {
                     self.comp.live_off = true;
-                    return true;
+                } else if !self.comp.after.is_empty() || self.comp.composer.pending().is_empty() {
+                    // Return to the end after a midword edit. At the end, keep
+                    // pending keys editable instead of flushing n to ん.
+                    self.comp.before = cv.reading();
+                    self.comp.after.clear();
+                    self.comp.composer.clear();
                 }
-                self.comp.before = kana;
-                self.comp.after.clear();
-                self.comp.composer.clear();
+                self.conv = None;
                 true
             }
             Key::Left | Key::Right => {

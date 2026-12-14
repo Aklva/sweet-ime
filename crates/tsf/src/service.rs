@@ -1269,13 +1269,8 @@ impl TextService_Impl {
             reading,
             left_context,
             debounce,
-            move |reading, surface| {
-                crate::candidate_window::post_live(
-                    hwnd,
-                    reading,
-                    left_context_for_post.clone(),
-                    surface,
-                )
+            move |reading, refinement| {
+                crate::candidate_window::post_live(hwnd, reading, left_context_for_post, refinement)
             },
         );
     }
@@ -1287,9 +1282,9 @@ impl TextService_Impl {
                 return Ok(());
             };
             let changed = match result {
-                BackgroundResult::Live(reading, left_context, surface) => {
-                    st.session.apply_live_for(&reading, &left_context, &surface)
-                }
+                BackgroundResult::Live(reading, left_context, refinement) => st
+                    .session
+                    .apply_live_for(&reading, &left_context, &refinement),
                 BackgroundResult::Simeji(response) => {
                     st.thread_focused
                         && crate::converter()
