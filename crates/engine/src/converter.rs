@@ -187,6 +187,7 @@ pub trait ConverterApi: Send + Sync {
 pub struct Converter {
     stats: Option<Box<context_stats::ContextStats>>,
     dict: Dictionary,
+    kana_index: crate::dict::KanaIndex,
     reranker: Option<Box<dyn Reranker>>,
     history: Mutex<UserHistory>,
     user_dict: Mutex<UserDictionary>,
@@ -434,6 +435,7 @@ impl Converter {
         Self {
             dict,
             stats: None,
+            kana_index: Default::default(),
             reranker: None,
             history: Mutex::new(UserHistory::new()),
             user_dict: Mutex::new(UserDictionary::new()),

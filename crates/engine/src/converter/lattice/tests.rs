@@ -336,3 +336,26 @@ fn skips_zero_length_extras_and_handles_extreme_costs_without_overflow() {
     assert!(lat.nodes.iter().all(|n| n.surface() != "bad"));
     assert!(conv.nbest_paths(&lat, 4).count() >= 1);
 }
+
+#[test]
+fn compact_search_matches_full_lattice_for_every_hiragana() {
+    let Some(conv) = converter() else { return };
+    let mut saved = 0;
+    for kana in 'ぁ'..='ゖ' {
+        for text in [kana.to_string(), format!("あ{kana}です")] {
+            let mut full = conv.build_lattice(&text, &[], &[]);
+            let mut fast = conv.build_for_search(&text, &[], &[], "", true);
+            saved += full.nodes.len() - fast.nodes.len();
+            let solve = |lat: &mut Lattice<'_>| {
+                conv.viterbi(lat);
+                let ids = conv.best_path(lat).unwrap();
+                (
+                    lat.nodes[EOS as usize].best,
+                    conv.to_words(lat, &text, &ids),
+                )
+            };
+            assert_eq!(solve(&mut fast), solve(&mut full), "{text}");
+        }
+    }
+    assert!(saved > 0);
+}

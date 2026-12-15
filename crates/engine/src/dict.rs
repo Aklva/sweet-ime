@@ -828,6 +828,60 @@ impl Dictionary {
     }
 }
 
+// Bounded to single hiragana, keyed only by the immutable system dictionary.
+// No composition or user dictionary data is retained.
+type PackedEntry = [u8; ENTRY_LEN];
+type KanaGroup = std::sync::OnceLock<Box<[PackedEntry]>>;
+
+pub(crate) struct KanaIndex(Box<[KanaGroup]>);
+
+impl Default for KanaIndex {
+    fn default() -> Self {
+        Self(
+            (0..=('ゖ' as usize - 'ぁ' as usize))
+                .map(|_| KanaGroup::new())
+                .collect(),
+        )
+    }
+}
+
+impl KanaIndex {
+    fn group(&self, c: char) -> Option<&KanaGroup> {
+        self.0.get((c as usize).wrapping_sub('ぁ' as usize))
+    }
+}
+
+// Same reading and left/right POS imply identical connection costs. Preserve
+// dictionary order among winners, including the last spelling on a tie.
+// Keep longer surfaces intact because they can produce counter variants.
+fn compact_group(entries: &[PackedEntry], strings: &[u8]) -> Box<[PackedEntry]> {
+    // Nonpositive costs can tie through saturation at i32::MIN.
+    let preserve = |e: &PackedEntry| rd_u16(e, 6) >= 6 || rd_u16(e, 4) as i16 <= 0;
+    let mut winners = std::collections::HashMap::with_capacity(entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        let len = rd_u16(e, 6) as usize;
+        if preserve(e) {
+            continue;
+        }
+        if (rd_u32(e, 8) as usize)
+            .checked_add(len)
+            .is_none_or(|end| end > strings.len())
+        {
+            return entries.into();
+        }
+        let key = rd_u32(e, 0);
+        let best = winners.entry(key).or_insert(i);
+        if rd_u16(e, 4) as i16 <= rd_u16(&entries[*best], 4) as i16 {
+            *best = i;
+        }
+    }
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (preserve(e) || winners.get(&rd_u32(e, 0)) == Some(&i)).then_some(*e))
+        .collect()
+}
+
 /// A dictionary entry whose surface is UTF-8 validated on demand.
 #[derive(Clone, Copy)]
 pub(crate) struct LazyEntry<'a> {
@@ -861,6 +915,15 @@ impl Dictionary {
     pub(crate) fn common_prefix_lazy<'s>(
         &'s self,
         text: &str,
+        f: impl FnMut(usize, LazyEntry<'s>),
+    ) {
+        self.common_prefix_indexed(text, None, f)
+    }
+
+    pub(crate) fn common_prefix_indexed<'s>(
+        &'s self,
+        text: &str,
+        index: Option<&KanaIndex>,
         mut f: impl FnMut(usize, LazyEntry<'s>),
     ) {
         let fst = self.fst.as_fst();
@@ -889,6 +952,17 @@ impl Dictionary {
                     let start = self.ent_off + range.start * ENTRY_LEN;
                     let entries_end = self.ent_off + range.end * ENTRY_LEN;
                     let (entries, _) = b[start..entries_end].as_chunks::<ENTRY_LEN>();
+                    let entries = if len == 3
+                        && (4..=512).contains(&entries.len())
+                        && let Some(group) =
+                            index.and_then(|idx| idx.group(text.chars().next().unwrap()))
+                    {
+                        group
+                            .get_or_init(|| compact_group(entries, str_bytes))
+                            .as_ref()
+                    } else {
+                        entries
+                    };
                     for entry in entries {
                         let lid = rd_u16(entry, 0);
                         let rid = rd_u16(entry, 2);
@@ -1141,6 +1215,29 @@ fn write_dictionary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_group_keeps_tie_order_and_special_surfaces() {
+        let entry = |lid: u16, rid: u16, cost: i16, len: u16, off: u32| {
+            let mut e = [0; ENTRY_LEN];
+            e[..2].copy_from_slice(&lid.to_le_bytes());
+            e[2..4].copy_from_slice(&rid.to_le_bytes());
+            e[4..6].copy_from_slice(&cost.to_le_bytes());
+            e[6..8].copy_from_slice(&len.to_le_bytes());
+            e[8..].copy_from_slice(&off.to_le_bytes());
+            e
+        };
+        let all = [
+            entry(1, 2, 30, 3, 0),
+            entry(1, 2, 10, 3, 1),
+            entry(1, 3, 10, 3, 2),
+            entry(1, 2, 10, 3, 3),
+            entry(1, 2, 50, 6, 4),
+            entry(3, 2, 10, 3, 5),
+        ];
+        assert_eq!(&*compact_group(&all, &[0; 10]), &all[2..]);
+        assert_eq!(&*compact_group(&all, &[0; 3]), &all);
+    }
 
     #[test]
     fn index_verification_matches_fst_for_large_and_damaged_maps() {

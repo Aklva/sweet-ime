@@ -602,6 +602,17 @@ impl Converter {
         extras: &'a [Extra],
         left_context: &str,
     ) -> Lattice<'a> {
+        self.build_for_search(text, boundaries, extras, left_context, false)
+    }
+
+    fn build_for_search<'a>(
+        &'a self,
+        text: &'a str,
+        boundaries: &[usize],
+        extras: &'a [Extra],
+        left_context: &str,
+        single: bool,
+    ) -> Lattice<'a> {
         let (bos_rid, penalize_bos_particle, penalize_bos_aux) =
             self.context_bos_state(left_context);
         let len = text.len();
@@ -695,6 +706,19 @@ impl Converter {
             }
         };
 
+        // Context rescoring needs all spellings. Determine eligibility
+        // before generating any nodes, including short live compositions.
+        let stats = self.stats.as_deref().filter(|_| {
+            if !boundaries.is_empty() || len > 1024 {
+                return false;
+            }
+            let min_chars = if active_context_line(left_context).trim().is_empty() {
+                16
+            } else {
+                8
+            };
+            text.chars().nth(min_chars - 1).is_some()
+        });
         let mut seen_counters: Vec<(usize, &'static str)> = Vec::new();
         let trailing_vowel_start = text
             .chars()
@@ -838,7 +862,19 @@ impl Converter {
                 }
                 _ => false,
             };
-            self.dict.common_prefix_lazy(rest, |l, e| {
+            // Only collapse spellings when every surface with the same POS
+            // receives the same adjustment. Context rescoring needs all paths.
+            let compact = single
+                && stats.is_none()
+                && !has_context_rule
+                && !is_shi_input
+                && !repeated_vowel
+                && ka_suffix_penalty == 0
+                && !(pos == 0
+                    && penalize_bos_particle
+                    && bos_particle_penalty(&rest[..cl], text, &rest[..cl], PosClass::Functional)
+                        != 0);
+            let emit = |l: usize, e: crate::dict::LazyEntry<'a>| {
                 if !boundaries.is_empty() && crosses(pos, pos + l) {
                     return;
                 }
@@ -930,7 +966,9 @@ impl Converter {
                         );
                     }
                 }
-            });
+            };
+            self.dict
+                .common_prefix_indexed(rest, compact.then_some(&self.kana_index), emit);
             // Always allow a single-character fallback to keep the lattice connected.
             push(
                 &mut lat,
@@ -982,19 +1020,8 @@ impl Converter {
             }
         }
         lat.begin_head[len] = Starts::run(EOS, EOS + 1);
-        if let Some(stats) = &self.stats
-            && boundaries.is_empty()
-            && text.len() <= 1024
-        {
-            // Require enough evidence on either side of a replacement.
-            let min_chars = if active_context_line(left_context).trim().is_empty() {
-                16
-            } else {
-                8
-            };
-            if text.chars().nth(min_chars - 1).is_some() {
-                self.weigh_context(&mut lat, stats, left_context);
-            }
+        if let Some(stats) = stats {
+            self.weigh_context(&mut lat, stats, left_context);
         }
         lat
     }

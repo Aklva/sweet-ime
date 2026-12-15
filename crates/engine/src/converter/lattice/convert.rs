@@ -159,7 +159,7 @@ impl Converter {
             return Vec::new();
         }
         let extras = self.extras_in_context(text, left_context);
-        let mut lat = self.build_lattice_in_context(text, boundaries, &extras, left_context);
+        let mut lat = self.build_for_search(text, boundaries, &extras, left_context, n == 1);
         self.viterbi(&mut lat);
         if n == 1 {
             let Some(path) = self.best_path(&lat) else {
