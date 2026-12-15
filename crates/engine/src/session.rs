@@ -1080,7 +1080,9 @@ impl Session {
     }
 
     fn should_bypass_session(&self, key: Key) -> bool {
-        key == Key::DeleteSegment && !self.can_delete_segment()
+        // While composing, the key stays with the reading even when no
+        // segment can go; the application would delete text inside it.
+        key == Key::DeleteSegment && !self.is_active()
     }
 
     /// Handles a key. Returns whether the key was consumed.

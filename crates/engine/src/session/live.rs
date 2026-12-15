@@ -62,9 +62,11 @@ impl LiveTypo {
 }
 
 impl Composing {
+    /// The shown reading and where its last segment starts. A shown typo
+    /// repair counts as the reading: deleting a segment accepts the repair
+    /// for the text that stays.
     pub(super) fn live_segment_prefix(&self) -> Option<(&str, usize)> {
-        if self.live_typo.is_some() || !self.composer.pending().is_empty() || !self.after.is_empty()
-        {
+        if !self.composer.pending().is_empty() || !self.after.is_empty() {
             return None;
         }
         let live = self.live.as_ref()?;
@@ -80,7 +82,9 @@ impl Session {
 
     pub(super) fn delete_live_segment(&mut self) -> bool {
         let Some((reading, start)) = self.comp.live_segment_prefix() else {
-            return false;
+            // Pending romaji or a caret inside the reading: nothing to delete,
+            // but the key still belongs to the composition.
+            return self.is_active();
         };
         self.comp = self.comp.reading_prefix(reading, start);
         true
@@ -493,10 +497,12 @@ fn continue_typo(
     let previous = previous.and_then(|mut fix| {
         fix.rebuild(raw);
         // A new suffix can make the original kana reading plausible again.
+        // Keep the repair only while it stays clearly better, so a typed
+        // reading that reads well again (きょうはあめ after きょうはあ) wins.
         original
             .is_none_or(|reading| {
                 let costs = conv.typo_costs(&[fix.kana(), reading.to_string()]);
-                costs.len() == 2 && costs[0] < costs[1]
+                costs.len() == 2 && costs[0] + TYPO_REPLACEMENT_MARGIN < costs[1]
             })
             .then_some(fix)
     });
