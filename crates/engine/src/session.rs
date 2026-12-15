@@ -146,8 +146,29 @@ pub struct CandidateList {
 
 impl CandidateList {
     pub fn page_start(&self) -> usize {
-        let page_size = self.page_size.max(1);
-        self.selected / page_size * page_size
+        let size = self.page_size.max(1);
+        self.selected / size * size
+    }
+}
+
+/// Candidate strings borrowed from the current session.
+pub struct CandidateListRef<'a> {
+    pub items: &'a [String],
+    pub selected: usize,
+    pub page_size: usize,
+    pub kind: ListKind,
+}
+
+impl CandidateListRef<'_> {
+    pub fn page_start(&self) -> usize {
+        let size = self.page_size.max(1);
+        self.selected / size * size
+    }
+
+    pub fn page(&self) -> &[String] {
+        let start = self.page_start();
+        let end = (start + self.page_size).min(self.items.len());
+        &self.items[start..end]
     }
 }
 
@@ -825,8 +846,9 @@ impl Session {
                 spans,
             };
         }
-        let text = format!("{}{}{}", c.before, c.composer.preedit(), c.after);
-        let caret = c.before.len() + c.composer.preedit().len();
+        let preedit = c.composer.preedit();
+        let text = format!("{}{}{}", c.before, preedit, c.after);
+        let caret = c.before.len() + preedit.len();
         let spans = if text.is_empty() {
             vec![]
         } else {
@@ -837,21 +859,27 @@ impl Session {
 
     /// Kind of candidate list currently open, without cloning the candidates.
     pub fn candidate_list_kind(&self) -> Option<ListKind> {
-        match self.conv.as_ref() {
-            None if self.comp.suggestions.is_empty() => None,
-            None => Some(ListKind::Suggestion),
-            Some(cv) if !cv.window => None,
-            Some(_) => Some(ListKind::Conversion),
-        }
+        self.candidate_list().map(|list| list.kind)
     }
 
     pub fn candidates(&self) -> Option<CandidateList> {
+        let list = self.candidate_list()?;
+        Some(CandidateList {
+            items: list.items.to_vec(),
+            selected: list.selected,
+            page_size: list.page_size,
+            kind: list.kind,
+        })
+    }
+
+    /// Borrows the open list without copying off-page candidates.
+    pub fn candidate_list(&self) -> Option<CandidateListRef<'_>> {
         let Some(cv) = self.conv.as_ref() else {
             if self.comp.suggestions.is_empty() {
                 return None;
             }
-            return Some(CandidateList {
-                items: self.comp.suggestions.clone(),
+            return Some(CandidateListRef {
+                items: &self.comp.suggestions,
                 selected: 0,
                 page_size: self.page_size,
                 kind: ListKind::Suggestion,
@@ -861,8 +889,8 @@ impl Session {
             return None;
         }
         let s = &cv.segs[cv.focus];
-        Some(CandidateList {
-            items: s.cands.clone(),
+        Some(CandidateListRef {
+            items: &s.cands,
             selected: s.selected,
             page_size: self.page_size,
             kind: ListKind::Conversion,
@@ -1687,6 +1715,19 @@ fn append_left_context(buf: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_candidates_return_a_partial_last_page() {
+        let items = ["亜".into(), "阿".into(), "あ".into()];
+        let list = CandidateListRef {
+            items: &items,
+            selected: 2,
+            page_size: 2,
+            kind: ListKind::Conversion,
+        };
+        assert_eq!(list.page_start(), 2);
+        assert_eq!(list.page(), ["あ"]);
+    }
 
     #[test]
     fn typed_keys_are_printable_ascii() {

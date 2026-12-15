@@ -1320,7 +1320,7 @@ impl TextService_Impl {
             if !st.thread_focused
                 || st.composition.is_none()
                 || ((!st.session.options.show_typed_input || !st.typed_input_allowed)
-                    && st.session.candidates().is_none())
+                    && st.session.candidate_list_kind().is_none())
             {
                 return Ok(());
             }
