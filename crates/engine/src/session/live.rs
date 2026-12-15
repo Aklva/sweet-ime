@@ -22,16 +22,13 @@ pub(super) struct LiveConversion {
 }
 
 impl LiveConversion {
-    fn from_lattice(reading: String, lattice: &Conversion, refined: Option<&Self>) -> Self {
+    fn from_conversion(reading: String, lattice: &Conversion, refined: Option<&Self>) -> Self {
         let surface = stable_live(refined, &reading, lattice);
-        let last_segment_start_byte = lattice.segments.last().and_then(|last| {
-            // A reranked surface keeps the lattice's reading boundary, so the
-            // key never falls through to the application behind the preedit.
-            if last.reading.is_empty() || last.surface.is_empty() {
-                return None;
-            }
-            reading.strip_suffix(&last.reading).map(str::len)
-        });
+        let exact_refinement = refined.filter(|r| r.reading == reading && r.surface == surface);
+        let last_segment_start_byte = match exact_refinement {
+            Some(r) => r.last_segment_start_byte,
+            None => lattice.last_segment_start_byte(&reading),
+        };
         Self {
             reading,
             surface,
@@ -66,27 +63,74 @@ impl Composing {
     /// repair counts as the reading: deleting a segment accepts the repair
     /// for the text that stays.
     pub(super) fn live_segment_prefix(&self) -> Option<(&str, usize)> {
-        if !self.composer.pending().is_empty() || !self.after.is_empty() {
+        if !self.after.is_empty() {
             return None;
         }
         let live = self.live.as_ref()?;
         Some((&live.reading, live.last_segment_start_byte?))
     }
+
+    pub(super) fn kept_live_prefix(
+        &self,
+        reading: &str,
+        start: usize,
+        corrected: bool,
+    ) -> Option<Self> {
+        if start == 0 || (!corrected && self.composer.pending().is_empty()) {
+            return Some(self.reading_prefix(reading, start));
+        }
+        // A correction inside the retained segment may have no raw spelling.
+        // Accept the displayed kana in that case.
+        self.replay_raw_prefix(&reading[..start])
+            .or_else(|| corrected.then(|| self.reading_prefix(reading, start)))
+    }
+
+    fn replay_raw_prefix(&self, prefix: &str) -> Option<Self> {
+        let mut composer = Composer::new();
+        for (i, ch) in self.raw.char_indices() {
+            composer.push(ch);
+            if composer.pending().is_empty() && composer.kana() == prefix {
+                return Some(Self {
+                    private: self.private,
+                    raw: self.raw[..i + ch.len_utf8()].to_owned(),
+                    composer,
+                    ..Self::default()
+                });
+            }
+        }
+        None
+    }
+
+    fn pending_only(&self) -> bool {
+        self.before.is_empty()
+            && self.after.is_empty()
+            && self.composer.kana().is_empty()
+            && !self.composer.pending().is_empty()
+    }
 }
 
 impl Session {
-    /// Live conversion has no selection. Only a settled segment at the caret is editable.
+    /// A displayed segment or an unfinished live spelling at the caret.
     pub fn can_delete_segment(&self) -> bool {
-        self.conv.is_some() || self.comp.live_segment_prefix().is_some()
+        self.conv.is_some()
+            || self.comp.live_segment_prefix().is_some()
+            || (self.options.live_conversion && self.comp.pending_only())
     }
 
     pub(super) fn delete_live_segment(&mut self) -> bool {
-        let Some((reading, start)) = self.comp.live_segment_prefix() else {
-            // Pending romaji or a caret inside the reading: nothing to delete,
-            // but the key still belongs to the composition.
+        if let Some((reading, start)) = self.comp.live_segment_prefix() {
+            if let Some(prefix) =
+                self.comp
+                    .kept_live_prefix(reading, start, self.comp.live_typo.is_some())
+            {
+                self.comp = prefix;
+            }
+        } else if self.options.live_conversion && self.comp.pending_only() {
+            self.comp.backspace();
+        } else {
+            // The host must not edit an active composition, even without a cut.
             return self.is_active();
-        };
-        self.comp = self.comp.reading_prefix(reading, start);
+        }
         true
     }
 
@@ -120,6 +164,24 @@ impl Session {
         Some((reading, self.left_context.clone()))
     }
 
+    /// Apply the winning conversion only while its reading is current.
+    /// A segmentation-only update needs no repaint.
+    pub fn apply_live_conversion(&mut self, reading: &str, winner: &Conversion) -> bool {
+        self.replace_live(reading, || {
+            LiveConversion::from_conversion(reading.to_owned(), winner, None)
+        })
+    }
+
+    /// Reject delayed results from another left context, even for the same reading.
+    pub fn apply_live_for(
+        &mut self,
+        reading: &str,
+        left_context: &str,
+        winner: &Conversion,
+    ) -> bool {
+        self.left_context == left_context && self.apply_live_conversion(reading, winner)
+    }
+
     /// Replaces the live conversion with `surface` if `reading` is still what
     /// is being typed. Returns whether the display changed.
     pub fn apply_live(&mut self, reading: &str, surface: &str) -> bool {
@@ -133,7 +195,7 @@ impl Session {
         let refined = LiveConversion {
             reading: reading.to_string(),
             surface: surface.to_string(),
-            last_segment_start_byte: live.last_segment_start_byte,
+            last_segment_start_byte: None,
         };
         let changed = live.surface != surface;
         if changed {
@@ -143,15 +205,22 @@ impl Session {
         changed
     }
 
-    /// Like [`apply_live`], but also requires the current left context to match
-    /// `left_context` so a delayed background result from an earlier
-    /// composition with the same reading cannot overwrite a new context.
-    pub fn apply_live_for(&mut self, reading: &str, left_context: &str, surface: &str) -> bool {
+    fn replace_live(&mut self, reading: &str, preview: impl FnOnce() -> LiveConversion) -> bool {
         let _punctuation = self.punctuation_scope();
-        if self.left_context != left_context {
+        let Some(live) = &mut self.comp.live else {
+            return false;
+        };
+        if live.reading != reading || self.comp.live_english {
             return false;
         }
-        self.apply_live(reading, surface)
+        let refined = preview();
+        let changed = live.surface != refined.surface;
+        live.last_segment_start_byte = refined.last_segment_start_byte;
+        if changed {
+            live.surface.clone_from(&refined.surface);
+        }
+        self.comp.refined = Some(refined);
+        changed
     }
 
     /// Recomputes live conversion and suggestions after a composing edit.
@@ -385,7 +454,7 @@ impl Session {
                 c.live = live_best.as_ref().map(|r| {
                     // A refinement made before private mode may hold learned words.
                     let refined = c.refined.as_ref().filter(|_| !restricted);
-                    LiveConversion::from_lattice(reading, r, refined)
+                    LiveConversion::from_conversion(reading, r, refined)
                 });
             }
         }
@@ -591,6 +660,17 @@ mod tests {
                 .collect(),
             cost: 0,
         }
+    }
+
+    #[test]
+    fn segment_offsets_are_reading_bytes_even_for_identical_surfaces() {
+        let reading = "きょうは";
+        let split = conv(&[("きょう", "今日"), ("は", "は")]);
+        let joined = conv(&[(reading, "今日は")]);
+        assert_eq!(split.surface(), joined.surface());
+        assert_eq!(split.last_segment_start_byte(reading), Some("きょう".len()));
+        assert_eq!(joined.last_segment_start_byte(reading), Some(0));
+        assert_eq!(split.last_segment_start_byte("きょうも"), None);
     }
 
     #[test]

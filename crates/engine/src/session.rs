@@ -1487,17 +1487,16 @@ impl Session {
                 true
             }
             Key::Tab if !self.comp.suggestions.is_empty() => {
-                let (kana, source) = match self.comp.live_segment_prefix() {
-                    Some((reading, start)) => (
-                        reading.to_owned(),
-                        SegmentSource::PredictionWithLiveSegment { start },
-                    ),
-                    None => (self.comp.live_kana(), SegmentSource::PredictionOnly),
+                // Flushing pending keys appends to the live reading, so its
+                // segment boundary still applies to the full prediction.
+                let source = match self.comp.live_segment_prefix() {
+                    Some((_, start)) => SegmentSource::PredictionWithLiveSegment { start },
+                    None => SegmentSource::PredictionOnly,
                 };
                 let cands = std::mem::take(&mut self.comp.suggestions);
                 self.conv = Some(Converting {
                     segs: vec![SegState {
-                        reading: kana,
+                        reading: self.comp.live_kana(),
                         cands,
                         expanded: true,
                         selected: 0,

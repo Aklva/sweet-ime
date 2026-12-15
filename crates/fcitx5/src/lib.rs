@@ -23,7 +23,8 @@ use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap, is_modifier_key};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::simeji;
 use sweet_engine::{
-    Converter, ConverterApi, Dictionary, Key, ListKind, Session, SpanAttr, alpha_feedback, paths,
+    Conversion, Converter, ConverterApi, Dictionary, Key, ListKind, Session, SpanAttr,
+    alpha_feedback, paths,
 };
 
 mod ffi;
@@ -219,7 +220,7 @@ struct Notify {
 #[derive(Default)]
 struct LiveShared {
     /// Reading, left context, and refined surface of the latest result.
-    result: Mutex<Option<(String, String, String)>>,
+    result: Mutex<Option<(String, String, Conversion)>>,
     cloud: Mutex<Option<simeji::Response>>,
     notify: Mutex<Option<Notify>>,
 }
@@ -457,12 +458,12 @@ impl SweetContext {
             reading,
             left_context,
             debounce,
-            move |reading, surface| {
+            move |reading, refinement| {
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
                 *shared.result.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((reading, requested_context, surface));
+                    Some((reading, requested_context, refinement));
                 shared.notify_ready();
             },
         );
@@ -490,10 +491,10 @@ impl SweetContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some((reading, left_context, surface)) = r
+        if let Some((reading, left_context, refinement)) = r
             && self
                 .session
-                .apply_live_for(&reading, &left_context, &surface)
+                .apply_live_for(&reading, &left_context, &refinement)
         {
             changed = true;
         }
@@ -815,6 +816,35 @@ mod tests {
             c.translate(0xffc4, 0, 0),
             Some(Input::Key(Key::ToKatakana))
         ));
+    }
+
+    #[test]
+    fn ctrl_backspace_uses_refined_segments_without_a_repaint() {
+        if use_test_dirs().is_none() {
+            return;
+        }
+        let mut c = SweetContext::new();
+        c.session.options.live_conversion = true;
+        c.session.options.neural = false;
+        for ch in "kyouhatenki".chars() {
+            c.process_key(ch as u32, ch as u32, 0, false);
+        }
+        let (reading, left) = c.session.live_request().unwrap();
+        let result = converter()
+            .unwrap()
+            .convert(&reading, &[reading.len()], 1)
+            .pop()
+            .unwrap();
+        assert_eq!(result.segments.len(), 1);
+        assert_eq!(result.surface(), c.session.preedit().text);
+        *c.live.result.lock().unwrap() = Some((reading, left, result));
+        assert!(!unsafe { sweet_apply_live(&mut c, false) });
+        assert_eq!(
+            unsafe { sweet_process_key(&mut c, 0xff08, 8, MOD_CTRL, false) },
+            RESULT_CONSUMED
+        );
+        assert_eq!(c.snap.preedit.to_str().unwrap(), "");
+        assert_eq!(c.snap.commit.to_str().unwrap(), "");
     }
 
     #[test]

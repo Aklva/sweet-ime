@@ -5,12 +5,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{Converter, ConverterApi};
+use crate::{Conversion, Converter, ConverterApi};
+
+impl Conversion {
+    /// UTF-8 offset in the requested reading, independent of the displayed text.
+    pub fn last_segment_start_byte(&self, reading: &str) -> Option<usize> {
+        let last = self.segments.last()?;
+        if last.reading.is_empty() || last.surface.is_empty() {
+            return None;
+        }
+        reading.strip_suffix(&last.reading).map(str::len)
+    }
+}
 
 /// Default settle window before running neural live refinement (0 = off).
 const DEFAULT_LIVE_DEBOUNCE: Duration = Duration::ZERO;
 
-type Completion = Box<dyn FnOnce(String, String) + Send>;
+type Completion = Box<dyn FnOnce(String, Conversion) + Send>;
 
 struct Job {
     window: Option<isize>,
@@ -69,13 +80,13 @@ impl LiveConversionWorker {
     }
 
     /// Replaces any pending request using the default debounce window. The
-    /// callback receives the reading and refined surface on the worker thread.
+    /// callback receives the reading and refined result on the worker thread.
     pub fn submit(
         &'static self,
         converter: &'static (dyn ConverterApi + Send + Sync),
         reading: String,
         left_context: String,
-        done: impl FnOnce(String, String) + Send + 'static,
+        done: impl FnOnce(String, Conversion) + Send + 'static,
     ) {
         self.submit_with_debounce(
             converter,
@@ -94,7 +105,7 @@ impl LiveConversionWorker {
         reading: String,
         left_context: String,
         debounce: Duration,
-        done: impl FnOnce(String, String) + Send + 'static,
+        done: impl FnOnce(String, Conversion) + Send + 'static,
     ) {
         self.enqueue(Job {
             window: None,
@@ -117,7 +128,7 @@ impl LiveConversionWorker {
         reading: String,
         left_context: String,
         debounce: Duration,
-        done: impl FnOnce(String, String) + Send + 'static,
+        done: impl FnOnce(String, Conversion) + Send + 'static,
     ) {
         self.enqueue(Job {
             window: Some(window),
@@ -231,18 +242,18 @@ impl LiveConversionWorker {
                 crate::cancel::with_flag(&job.cancel, || {
                     job.converter
                         .convert_best_while(&job.reading, &[], &job.left_context, &still_needed)
-                        .first()
-                        .map(|conversion| conversion.surface())
+                        .into_iter()
+                        .next()
                 })
             }));
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .running = None;
-            if let Ok(Some(surface)) = result
+            if let Ok(Some(refinement)) = result
                 && still_needed()
             {
-                (job.done)(job.reading, surface);
+                (job.done)(job.reading, refinement);
             }
         }
     }
@@ -428,18 +439,18 @@ mod tests {
             converter,
             "あした".into(),
             String::new(),
-            move |reading, surface| {
-                let _ = superseded.send((reading, surface));
+            move |reading, refinement| {
+                let _ = superseded.send((reading, refinement));
             },
         );
         let reading = "にほんご";
-        let expected = converter.refine_live(reading, "").unwrap();
+        let expected = converter.convert_best(reading, &[], "").remove(0);
         WORKER.submit(
             converter,
             reading.into(),
             String::new(),
-            move |reading, surface| {
-                let _ = result_tx.send((reading, surface));
+            move |reading, refinement| {
+                let _ = result_tx.send((reading, refinement));
             },
         );
         release_tx.send(()).unwrap();
