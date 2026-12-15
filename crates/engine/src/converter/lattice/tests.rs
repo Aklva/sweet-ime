@@ -8,6 +8,39 @@ fn converter() -> Option<Converter> {
 }
 
 #[test]
+fn outgoing_runs_match_reverse_insertion_order_at_every_byte() {
+    let Some(conv) = converter() else { return };
+    let extra = |start, end| Extra {
+        start,
+        end,
+        lid: conv.dict.unknown_id(),
+        rid: conv.dict.unknown_id(),
+        cost: 100,
+        surface: "追加".into(),
+        origin: Origin::User,
+    };
+    // Byte 1 is inside a literal run and has only extras. Byte 3 has
+    // interleaved extras as well as dictionary and fallback nodes.
+    let extras = [extra(3, 6), extra(1, 3), extra(3, 9), extra(0, 1)];
+    for boundaries in [&[][..], &[1, 6]] {
+        let text = "abcいちにち";
+        let lat = conv.build_lattice(text, boundaries, &extras);
+        for (pos, starts) in lat.begin_head.iter().enumerate() {
+            let expected = lat
+                .nodes
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(id, node)| *id != BOS as usize && node.start == pos)
+                .map(|(id, _)| id as u32)
+                .collect::<Vec<_>>();
+            assert_eq!(starts.is_empty(), expected.is_empty());
+            assert_eq!(starts.ids(&lat.extra_links).collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[test]
 fn suffix_repair_matches_recomputing_every_node() {
     let Some(conv) = converter() else { return };
     let mut lat = conv.build_lattice("みんなでえいがをみた", &[], &[]);
@@ -138,6 +171,11 @@ fn left_context_disambiguates_collocations_and_bos_continuations() {
         ("薬が", "きく", "効く"),
         ("日本語の", "かんじ", "漢字"),
         ("いい", "かんじ", "感じ"),
+        ("", "かんじへんかんのせいど", "漢字変換の精度"),
+        ("", "おんせいにんしきのせいど", "音声認識の精度"),
+        ("入力の", "せいど", "精度"),
+        ("漢字変換の", "せいど", "精度"),
+        ("奨学金の", "せいど", "制度"),
         ("1000", "えん", "円"),
         ("現在の", "いち", "位置"),
         ("", "いちをかくにん", "位置を確認"),

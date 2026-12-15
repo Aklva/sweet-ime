@@ -459,11 +459,8 @@ impl Converter {
                     }
                     continue;
                 }
-                let mut id = lat.begin_head[pos];
-                while id != NONE {
-                    let node_id = id;
-                    let node = &lat.nodes[id as usize];
-                    id = lat.begin_next[id as usize];
+                for node_id in lat.begin_head[pos].ids(&lat.extra_links) {
+                    let node = &lat.nodes[node_id as usize];
                     let node_surface = node.surface();
                     if node.end <= node.start || node_surface.is_empty() {
                         continue;
