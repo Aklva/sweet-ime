@@ -34,7 +34,11 @@ fn main() -> ExitCode {
     match sweet_zenz::Zenz::load(out) {
         Ok(z) => {
             let p = sweet_zenz::Zenz::prompt("きょうはいいてんきですね", "");
-            println!("packed {out} in {:.2?}; test: {}", t.elapsed(), z.generate(&p, 30));
+            println!(
+                "packed {out} in {:.2?}; test: {}",
+                t.elapsed(),
+                z.generate(&p, 30)
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {

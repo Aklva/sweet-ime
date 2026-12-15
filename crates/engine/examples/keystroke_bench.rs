@@ -19,8 +19,15 @@ fn main() {
     }
     for (live, sugg) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut s = Session::new();
-        s.options = Options { live_conversion: live, suggestions: sugg, ..Options::default() };
-        for text in ["kyouhaiitenkidesunearigatougozaimasu", "kyouhadiscorddegithubnoissuewohanasu"] {
+        s.options = Options {
+            live_conversion: live,
+            suggestions: sugg,
+            ..Options::default()
+        };
+        for text in [
+            "kyouhaiitenkidesunearigatougozaimasu",
+            "kyouhadiscorddegithubnoissuewohanasu",
+        ] {
             s.handle(&c, Key::Escape);
             s.handle(&c, Key::Escape);
             let t = Instant::now();
@@ -31,13 +38,30 @@ fn main() {
                 worst = worst.max(k.elapsed().as_secs_f64() * 1e3);
             }
             let n = text.len() as f64;
-            println!("live={live:5} sugg={sugg:5} {}: mean {:.3}ms worst {:.3}ms", &text[..8], t.elapsed().as_secs_f64() * 1e3 / n, worst);
+            println!(
+                "live={live:5} sugg={sugg:5} {}: mean {:.3}ms worst {:.3}ms",
+                &text[..8],
+                t.elapsed().as_secs_f64() * 1e3 / n,
+                worst
+            );
         }
     }
-    for p in ["あ", "あり", "ありが", "きょうは", "どうもありが", "わたしはでんしゃで", "きのうのかいぎのしりょ"] {
+    for p in [
+        "あ",
+        "あり",
+        "ありが",
+        "きょうは",
+        "どうもありが",
+        "わたしはでんしゃで",
+        "きのうのかいぎのしりょ",
+    ] {
         let t = Instant::now();
         let r = c.predict_sentence(p, 5);
-        println!("predict {p}: {:.3}ms {:?}", t.elapsed().as_secs_f64() * 1e3, r);
+        println!(
+            "predict {p}: {:.3}ms {:?}",
+            t.elapsed().as_secs_f64() * 1e3,
+            r
+        );
     }
     bench_shift_words(&c);
 }

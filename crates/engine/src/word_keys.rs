@@ -60,7 +60,9 @@ pub fn doubled_final_consonant(reading: &str) -> Option<String> {
 
 /// Readings of bundled spellings (3+ keys, or 2-key consonant abbreviations
 /// like PC/PR/DB that leave both letters unresolved) that are not romaji.
-pub fn bundled_readings<'a>(spellings: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> Vec<(String, &'a str)> {
+pub fn bundled_readings<'a>(
+    spellings: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+) -> Vec<(String, &'a str)> {
     let mut out: Vec<(String, &'a str)> = Vec::new();
     for (spelling, _) in spellings {
         for r in readings_of(spelling, 2) {
@@ -92,13 +94,21 @@ pub const ENTRY_BYTES: usize = 12;
 pub fn build_index(word_list: &str, bundled: &HashSet<&str>) -> (String, Vec<Entry>) {
     let mut readings = String::new();
     let mut entries: Vec<Entry> = Vec::new();
-    for word in word_list.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+    for word in word_list
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
         let at = word.as_ptr() as usize - word_list.as_ptr() as usize;
         for r in readings_of(word, 4) {
             if bundled.contains(r.as_str()) || r.len() > u16::MAX as usize {
                 continue;
             }
-            entries.push((readings.len() as u32, r.len() as u16, at as u32, word.len() as u16));
+            entries.push((
+                readings.len() as u32,
+                r.len() as u16,
+                at as u32,
+                word.len() as u16,
+            ));
             readings.push_str(&r);
         }
     }

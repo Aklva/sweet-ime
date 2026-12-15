@@ -1,7 +1,7 @@
 //! Sweet IME's registered TSF entry point (`sweet_tsf.dll`).
 //!
 //! Applications load this small DLL. It loads the core named in `core.txt`
-//! next to it (`sweet_tsf_core-<version>.dll`; `sweet_tsf_core.dll` during
+//! next to it (`sweet_tsf_core-<version>-<hash>.dll`; `sweet_tsf_core.dll` during
 //! development) and forwards the text input processor to it. After an
 //! update writes a new core and `core.txt`, running applications switch to
 //! it the next time they get focus, without being restarted. See `shim.rs`.

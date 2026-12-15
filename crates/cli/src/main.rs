@@ -40,16 +40,25 @@ fn main() -> Result<()> {
     if let Ok(dir) = std::env::var("SWEET_EXTERNAL_DICTS") {
         let dir = std::path::PathBuf::from(dir);
         let settings = dir.join("dictionaries.txt");
-        conv = conv.with_external_dictionaries(sweet_engine::external_dict::ExternalDictionaries::new(dir, settings));
+        conv = conv.with_external_dictionaries(
+            sweet_engine::external_dict::ExternalDictionaries::new(dir, settings),
+        );
     }
     // audit compares the lattice alone with the model.
-    let rerank = if args[2] == "audit" { None } else { std::env::var("SWEET_ZENZ").ok() };
+    let rerank = if args[2] == "audit" {
+        None
+    } else {
+        std::env::var("SWEET_ZENZ").ok()
+    };
     if let Some(path) = rerank {
         let t = Instant::now();
         let cache = std::env::var_os("SWEET_ZENZ_CACHE").map(std::path::PathBuf::from);
         let zenz = sweet_zenz::Zenz::load_with_cache(&path, cache.as_deref())?;
         let mut r = sweet_zenz::ZenzReranker::new(zenz);
-        if let Some(n) = std::env::var("SWEET_RERANK_N").ok().and_then(|v| v.parse().ok()) {
+        if let Some(n) = std::env::var("SWEET_RERANK_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
             r.n = n;
             r.n_without_context = n;
         }
@@ -114,7 +123,10 @@ fn main() -> Result<()> {
     );
     match args[2].as_str() {
         "repl" => repl(&conv),
-        "eval" => eval(&conv, args.get(3).map(String::as_str).unwrap_or("evaluation.tsv")),
+        "eval" => eval(
+            &conv,
+            args.get(3).map(String::as_str).unwrap_or("evaluation.tsv"),
+        ),
         "eval-ajimee" => {
             let Some(path) = args.get(3) else {
                 bail!("usage: sweet-cli <dict> eval-ajimee <evaluation_items.json>");
@@ -147,7 +159,11 @@ fn main() -> Result<()> {
 }
 
 fn input_to_kana(line: &str) -> String {
-    if line.is_ascii() { romaji::to_hiragana(line) } else { line.to_string() }
+    if line.is_ascii() {
+        romaji::to_hiragana(line)
+    } else {
+        line.to_string()
+    }
 }
 
 fn repl(conv: &Converter) -> Result<()> {
@@ -163,7 +179,12 @@ fn repl(conv: &Converter) -> Result<()> {
         println!("{kana}  ({el:.2?})");
         for (i, c) in res.iter().enumerate() {
             let segs: Vec<String> = c.segments.iter().map(|s| s.surface.clone()).collect();
-            println!("  {i}: {}   [{}] cost={}", c.surface(), segs.join("|"), c.cost);
+            println!(
+                "  {i}: {}   [{}] cost={}",
+                c.surface(),
+                segs.join("|"),
+                c.cost
+            );
         }
         if let Some(best) = res.first() {
             for s in &best.segments {
@@ -226,7 +247,9 @@ fn eval(conv: &Converter, path: &str) -> Result<()> {
             }
         }
         let el = t.elapsed();
-        if std::env::var_os("SWEET_PROF").is_some() { eprintln!("case {:.2?}", el); }
+        if std::env::var_os("SWEET_PROF").is_some() {
+            eprintln!("case {:.2?}", el);
+        }
         sum += el;
         worst = worst.max(el);
         cases += 1;
@@ -275,13 +298,28 @@ fn eval(conv: &Converter, path: &str) -> Result<()> {
         }
     }
     let pct = |a: i32| 100.0 * a as f64 / cases as f64;
-    println!("sweet pass: {ok}/{cases} ({:.1}%)   mozc-oss pass: {mozc_ok}/{cases} ({:.1}%)   top1 == mozc: {:.1}%",
-        pct(ok), pct(mozc_ok), pct(agree));
+    println!(
+        "sweet pass: {ok}/{cases} ({:.1}%)   mozc-oss pass: {mozc_ok}/{cases} ({:.1}%)   top1 == mozc: {:.1}%",
+        pct(ok),
+        pct(mozc_ok),
+        pct(agree)
+    );
     for (name, b) in [("top-1 tests", split[0]), ("top-N tests", split[1])] {
-        println!("  {name}: sweet {}/{} ({:.1}%)  mozc {}/{} ({:.1}%)", b[1], b[0],
-            100.0 * b[1] as f64 / b[0] as f64, b[2], b[0], 100.0 * b[2] as f64 / b[0] as f64);
+        println!(
+            "  {name}: sweet {}/{} ({:.1}%)  mozc {}/{} ({:.1}%)",
+            b[1],
+            b[0],
+            100.0 * b[1] as f64 / b[0] as f64,
+            b[2],
+            b[0],
+            100.0 * b[2] as f64 / b[0] as f64
+        );
     }
-    println!("latency: mean {:.2?}, max {:.2?}", sum / cases as u32, worst);
+    println!(
+        "latency: mean {:.2?}, max {:.2?}",
+        sum / cases as u32,
+        worst
+    );
     Ok(())
 }
 
@@ -300,7 +338,11 @@ fn bench(conv: &Converter) -> Result<()> {
             r = conv.convert(s, &[], 10);
         }
         let el = t.elapsed() / iters;
-        println!("{el:>10.2?}  {} -> {}", s, r.first().map(|c| c.surface()).unwrap_or_default());
+        println!(
+            "{el:>10.2?}  {} -> {}",
+            s,
+            r.first().map(|c| c.surface()).unwrap_or_default()
+        );
     }
     Ok(())
 }

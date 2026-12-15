@@ -1,7 +1,7 @@
 //! sweet-ime Text Services Framework (TSF) text input processor: the core.
 //!
 //! Applications load the registered entry point `sweet_tsf.dll`
-//! (`crates/tsf-shim`), which loads this DLL (`sweet_tsf_core-<version>.dll`
+//! (`crates/tsf-shim`), which loads this DLL (`sweet_tsf_core-<version>-<hash>.dll`
 //! when installed) and switches to a newer one after an update.
 
 #![cfg(windows)]

@@ -367,7 +367,9 @@ impl UserTheme {
             accent: Some(Rgb(self.accent[0], self.accent[1], self.accent[2])),
             border: Rgb(self.border[0], self.border[1], self.border[2]),
             badge_border: Rgb(self.border[0], self.border[1], self.border[2]),
-            panel_padding: self.panel_padding.clamp(MIN_PANEL_PADDING, MAX_PANEL_PADDING),
+            panel_padding: self
+                .panel_padding
+                .clamp(MIN_PANEL_PADDING, MAX_PANEL_PADDING),
             dark: is_dark_rgb(self.bg),
         }
     }
@@ -379,27 +381,55 @@ impl UserTheme {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             let k = k.trim();
             // Strip trailing `# comment` without removing a leading `#rrggbb`.
             let v = v.trim();
-            let v = v
-                .find(|c: char| c.is_whitespace())
-                .map_or(v, |i| &v[..i]);
+            let v = v.find(|c: char| c.is_whitespace()).map_or(v, |i| &v[..i]);
             match k {
-                "bg" => if let Some(c) = parse_hex(v) { t.bg = c; },
-                "text" => if let Some(c) = parse_hex(v) { t.text = c; },
-                "sub" => if let Some(c) = parse_hex(v) { t.sub = c; },
-                "hover" => if let Some(c) = parse_hex(v) { t.hover = c; },
-                "accent" => if let Some(c) = parse_hex(v) { t.accent = c; },
-                "border" => if let Some(c) = parse_hex(v) { t.border = c; },
+                "bg" => {
+                    if let Some(c) = parse_hex(v) {
+                        t.bg = c;
+                    }
+                }
+                "text" => {
+                    if let Some(c) = parse_hex(v) {
+                        t.text = c;
+                    }
+                }
+                "sub" => {
+                    if let Some(c) = parse_hex(v) {
+                        t.sub = c;
+                    }
+                }
+                "hover" => {
+                    if let Some(c) = parse_hex(v) {
+                        t.hover = c;
+                    }
+                }
+                "accent" => {
+                    if let Some(c) = parse_hex(v) {
+                        t.accent = c;
+                    }
+                }
+                "border" => {
+                    if let Some(c) = parse_hex(v) {
+                        t.border = c;
+                    }
+                }
                 "bg_alpha" => {
-                    if let Ok(a) = v.parse::<f32>() && a.is_finite() {
+                    if let Ok(a) = v.parse::<f32>()
+                        && a.is_finite()
+                    {
                         t.bg_alpha = a.clamp(MIN_BG_ALPHA, 1.0);
                     }
                 }
                 "hover_alpha" => {
-                    if let Ok(a) = v.parse::<f32>() && a.is_finite() {
+                    if let Ok(a) = v.parse::<f32>()
+                        && a.is_finite()
+                    {
                         t.hover_alpha = a.clamp(0.0, 1.0);
                     }
                 }
@@ -442,7 +472,8 @@ impl UserTheme {
             fmt_hex(self.accent),
             fmt_hex(self.border),
             self.bg_alpha.clamp(MIN_BG_ALPHA, 1.0),
-            self.panel_padding.clamp(MIN_PANEL_PADDING, MAX_PANEL_PADDING),
+            self.panel_padding
+                .clamp(MIN_PANEL_PADDING, MAX_PANEL_PADDING),
             self.dark,
             self.acrylic,
             self.acrylic_blur.id(),

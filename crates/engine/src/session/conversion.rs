@@ -495,7 +495,9 @@ impl Session {
                 let prefix = self
                     .comp
                     .kept_live_prefix(&last.reading, start, cv.corrected);
-                self.comp.keep_prefix_or_backspace(prefix);
+                if let Some(prefix) = prefix {
+                    self.comp = prefix;
+                }
                 return;
             }
             SegmentSource::Conversion | SegmentSource::Calculation => {}

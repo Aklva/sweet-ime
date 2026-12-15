@@ -59,6 +59,9 @@ impl LiveTypo {
 }
 
 impl Composing {
+    /// The shown reading and where its last segment starts. A shown typo
+    /// repair counts as the reading: deleting a segment accepts the repair
+    /// for the text that stays.
     pub(super) fn live_segment_prefix(&self) -> Option<(&str, usize)> {
         if !self.after.is_empty() {
             return None;
@@ -76,7 +79,10 @@ impl Composing {
         if start == 0 || (!corrected && self.composer.pending().is_empty()) {
             return Some(self.reading_prefix(reading, start));
         }
+        // A correction inside the retained segment may have no raw spelling.
+        // Accept the displayed kana in that case.
         self.replay_raw_prefix(&reading[..start])
+            .or_else(|| corrected.then(|| self.reading_prefix(reading, start)))
     }
 
     fn replay_raw_prefix(&self, prefix: &str) -> Option<Self> {
@@ -95,12 +101,11 @@ impl Composing {
         None
     }
 
-    pub(super) fn keep_prefix_or_backspace(&mut self, prefix: Option<Self>) {
-        if let Some(kept) = prefix {
-            *self = kept;
-        } else {
-            self.backspace();
-        }
+    fn pending_only(&self) -> bool {
+        self.before.is_empty()
+            && self.after.is_empty()
+            && self.composer.kana().is_empty()
+            && !self.composer.pending().is_empty()
     }
 }
 
@@ -109,20 +114,23 @@ impl Session {
     pub fn can_delete_segment(&self) -> bool {
         self.conv.is_some()
             || self.comp.live_segment_prefix().is_some()
-            || (self.options.live_conversion
-                && self.comp.after.is_empty()
-                && !self.comp.composer.pending().is_empty())
+            || (self.options.live_conversion && self.comp.pending_only())
     }
 
     pub(super) fn delete_live_segment(&mut self) -> bool {
-        let prefix = self
-            .comp
-            .live_segment_prefix()
-            .and_then(|(reading, start)| {
+        if let Some((reading, start)) = self.comp.live_segment_prefix() {
+            if let Some(prefix) =
                 self.comp
                     .kept_live_prefix(reading, start, self.comp.live_typo.is_some())
-            });
-        self.comp.keep_prefix_or_backspace(prefix);
+            {
+                self.comp = prefix;
+            }
+        } else if self.options.live_conversion && self.comp.pending_only() {
+            self.comp.backspace();
+        } else {
+            // The host must not edit an active composition, even without a cut.
+            return self.is_active();
+        }
         true
     }
 
@@ -558,10 +566,12 @@ fn continue_typo(
     let previous = previous.and_then(|mut fix| {
         fix.rebuild(raw);
         // A new suffix can make the original kana reading plausible again.
+        // Keep the repair only while it stays clearly better, so a typed
+        // reading that reads well again (きょうはあめ after きょうはあ) wins.
         original
             .is_none_or(|reading| {
                 let costs = conv.typo_costs(&[fix.kana(), reading.to_string()]);
-                costs.len() == 2 && costs[0] < costs[1]
+                costs.len() == 2 && costs[0] + TYPO_REPLACEMENT_MARGIN < costs[1]
             })
             .then_some(fix)
     });

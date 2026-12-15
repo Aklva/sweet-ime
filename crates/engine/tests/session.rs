@@ -1357,8 +1357,9 @@ fn rejected_segment_deletion_preserves_undo_and_unfinished_shortcodes() {
     assert!(!s.handle(&c, Key::DeleteSegment));
     assert!(s.can_undo());
 
+    // The composition keeps the key even when nothing can be deleted.
     type_str(&mut s, &c, "tyuui:tyuui");
-    assert!(!s.handle(&c, Key::DeleteSegment));
+    assert!(s.handle(&c, Key::DeleteSegment));
     assert_eq!(s.preedit().text, "ちゅうい:tyuui");
 }
 
@@ -1559,15 +1560,14 @@ fn delete_segment_replays_only_a_verified_prefix_before_a_typo() {
 }
 
 #[test]
-fn delete_segment_inside_a_repaired_prefix_falls_back_to_backspace() {
+fn delete_segment_accepts_a_repaired_prefix() {
     let Some(c) = converter() else { return };
     let mut s = typed(&c, "saisiylono,");
     let old = preview(&[("さいしょ", "最初"), ("の、", "の、")]);
     s.apply_live_conversion("さいしょの、", &old);
     assert!(s.can_delete_segment());
     assert!(s.handle(&c, Key::DeleteSegment));
-    assert_eq!(s.typed_input(), "saisiylono");
-    assert_eq!(s.preedit().text, "最初の");
+    assert_eq!(s.preedit().text, "最初");
     assert_eq!(s.take_commit(), "");
 }
 
@@ -1590,10 +1590,46 @@ fn delete_segment_leaves_raw_and_unsegmented_input_alone() {
     type_str(&mut raw, &c, "kisha");
     let mut refined = typed(&c, "kisha");
     assert!(refined.apply_live("きしゃ", "汽車"));
-    for mut s in [raw, refined] {
+    let mut mid = typed(&c, "kaki");
+    assert!(mid.handle(&c, Key::Left));
+    let mut pending = plain();
+    type_str(&mut pending, &c, "ky");
+    for mut s in [raw, refined, mid, pending] {
         let before = s.preedit();
-        assert!(!s.handle(&c, Key::DeleteSegment));
+        assert!(s.handle(&c, Key::DeleteSegment));
         assert_eq!(s.preedit(), before);
+        assert_eq!(s.take_commit(), "");
+        type_str(&mut s, &c, "a");
+        assert_ne!(s.preedit(), before);
+        assert_eq!(s.take_commit(), "");
+    }
+}
+
+#[test]
+fn delete_segment_keeps_corrected_kana_when_raw_cannot_spell_it() {
+    let Some(c) = converter() else { return };
+    for tab in [false, true] {
+        let mut s = typed(&c, "saisiylonohito");
+        assert_eq!(s.preedit().text, "最初の人");
+        delete_displayed(&mut s, &c, tab);
+        assert_eq!(s.preedit().text, "最初の");
+        type_str(&mut s, &c, "a");
+        assert!(s.handle(&c, Key::ToHiragana));
+        assert_eq!(s.preedit().text, "さいしょのあ");
+        assert_eq!(s.take_commit(), "");
+    }
+}
+
+#[test]
+fn delete_segment_edits_only_pending_keys_without_a_reading() {
+    let Some(c) = converter() else { return };
+    for (input, remaining, continued) in [("ky", "k", "か"), ("n", "", "あ")] {
+        let mut s = typed(&c, input);
+        assert!(s.handle(&c, Key::DeleteSegment));
+        assert_eq!(s.typed_input(), remaining);
+        type_str(&mut s, &c, "a");
+        assert_eq!(s.preedit().text, continued);
+        assert_eq!(s.take_commit(), "");
     }
 }
 
@@ -4145,4 +4181,38 @@ fn numpad_keys_pass_through_only_when_enabled_and_idle() {
     // A reading in progress keeps the keypad digit (1じ -> 1時).
     type_str(&mut s, &c, "ka");
     assert!(!s.numpad_passes_through(0x61));
+}
+
+#[test]
+fn a_typo_repair_gives_way_when_the_typed_reading_reads_well_again() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    // "haa" first reads as a doubled key, but "ame" makes あめ a word.
+    type_str(&mut s, &c, "watasihakyouhaame");
+    assert_eq!(s.preedit().text, "私は今日は雨");
+}
+
+#[test]
+fn delete_segment_stays_in_the_composition() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    type_str(&mut s, &c, "kyouhar");
+    // A verified zero boundary removes the entire segment and pending key.
+    assert!(s.handle(&c, Key::DeleteSegment));
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "");
+    type_str(&mut s, &c, "a");
+    assert_eq!(s.typed_input(), "a");
+
+    // A shown typo repair (when found in time) still has segments to delete.
+    let mut s = Session::new();
+    type_str(&mut s, &c, "watasihakyouhaa");
+    let shown = s.preedit().text;
+    assert!(s.can_delete_segment());
+    assert!(s.handle(&c, Key::DeleteSegment));
+    let kept = s.preedit().text;
+    assert!(!kept.is_empty() && kept.len() < shown.len() && shown.starts_with(&kept));
+
+    let mut s = Session::new();
+    assert!(!s.handle(&c, Key::DeleteSegment));
 }

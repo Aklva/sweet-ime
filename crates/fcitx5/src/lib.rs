@@ -685,11 +685,9 @@ impl SweetContext {
         s.page_start = 0;
         s.total = 0;
         s.kind = 0;
-        if let Some(list) = self.session.candidates() {
+        if let Some(list) = self.session.candidate_list() {
             let start = list.page_start();
-            let end = (start + list.page_size).min(list.items.len());
-            s.candidates
-                .extend(list.items[start..end].iter().map(|t| cs(t)));
+            s.candidates.extend(list.page().iter().map(|t| cs(t)));
             s.page_start = start as u32;
             s.total = list.items.len() as u32;
             match list.kind {

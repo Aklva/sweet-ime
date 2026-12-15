@@ -3,7 +3,7 @@
   Builds Sweet IME and stages a distributable tree in dist\.
 
   dist\{x64,x86}\sweet_tsf.dll (the registered entry DLL),
-  dist\{x64,x86}\sweet_tsf_core-<version>.dll and core.txt naming it (the
+  dist\{x64,x86}\sweet_tsf_core-<version>-<hash>.dll and core.txt naming it (the
   core the entry DLL loads; running apps switch to a new one on focus),
   dist\system.dict,
   dist\sweet-settings.exe, dist\sweet-server.exe, dist\tools\sweet-zenz-pack.exe,
@@ -72,11 +72,15 @@ try {
     $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages |
         Where-Object name -EQ 'sweet-tsf').version
     if (!$version) { throw 'could not read the sweet-tsf version' }
-    # A new core file name per version lets running applications load it
-    # beside the old one; core.txt tells the entry DLL which to use.
-    $core = "sweet_tsf_core-$version.dll"
+    # A new core file name per build lets running applications load it
+    # beside the old one; core.txt tells the entry DLL which to use. The
+    # name carries a hash of the DLL, so a rebuild with the same version
+    # still gets a new name (a loaded core cannot be replaced in place),
+    # while an identical DLL keeps its name and causes no switch.
     foreach ($pair in @(@('x64', 'target\release'), @('x86', 'target\i686-pc-windows-msvc\release'))) {
         $arch, $out = $pair
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "$out\sweet_tsf_core.dll").Hash.Substring(0, 12).ToLowerInvariant()
+        $core = "sweet_tsf_core-$version-$hash.dll"
         Copy-Item "$out\sweet_tsf.dll" "$dist\$arch\"
         Copy-Item "$out\sweet_tsf_core.dll" "$dist\$arch\$core"
         [IO.File]::WriteAllText("$dist\$arch\core.txt", $core)

@@ -301,8 +301,9 @@ lists at all.
 - Bump the workspace version in `Cargo.toml`, the Sweet IME entries in
   `Cargo.lock`, and `nix/package.nix` to `2.0.0-wai-prototype.1`.
 - Rebuild both installers. `scripts/build.ps1` names the TSF core
-  `sweet_tsf_core-2.0.0-wai-prototype.1.dll` and writes that name to
-  `core.txt`; confirm both the x64 and x86 values.
+  `sweet_tsf_core-2.0.0-wai-prototype.1-<hash>.dll`, where `<hash>` is the
+  first 12 hex digits of the DLL's SHA-256 (different for x64 and x86), and
+  writes that name to `core.txt`; confirm both the x64 and x86 values.
 - Update `docs/V2-PROTOTYPE.md` and this memo with the final status.
 - Run the validation checklist below on a clean VM.
 - Tag `v2.0.0-wai-prototype.1` and publish it as a pre-release. The build is

@@ -4,7 +4,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let t = std::time::Instant::now();
     let mut z = Zenz::load(&args[1]).expect("load");
-    println!("loaded in {:.2?}  bos={} eos={}", t.elapsed(), z.tokenizer.bos, z.tokenizer.eos);
+    println!(
+        "loaded in {:.2?}  bos={} eos={}",
+        t.elapsed(),
+        z.tokenizer.bos,
+        z.tokenizer.eos
+    );
     z.add_bos = args.get(2).map(|s| s != "nobos").unwrap_or(true);
     for (r, ctx) in [
         ("きょうはいいてんきですね", ""),
