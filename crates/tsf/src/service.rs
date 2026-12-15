@@ -1208,8 +1208,7 @@ impl TextService_Impl {
         if key == sweet_engine::Key::DeleteSegment {
             // Composing text keeps the key even when no segment can go, so
             // the application never deletes a word inside the composition.
-            let st = self.st.borrow();
-            return st.session.is_active() || st.session.can_delete_segment();
+            return self.st.borrow().session.is_active();
         }
         if self.st.borrow().session.is_active() {
             return true;
