@@ -37,9 +37,9 @@ pub use dict::Dictionary;
 pub use keymap::{Keymap, KeymapPreset};
 pub use learning::UserHistory;
 pub use session::{
-    AnimationSpeed, AppIconStyle, CandidateFontWeight, CandidateList, CandidateNumberLabelStyle,
-    KanaForm, Key, ListKind, ModeIconStyle, Options, Preedit, PunctuationStyle, ReadingColor,
-    Session, SpanAttr,
+    AnimationSpeed, AppIconStyle, CandidateFontWeight, CandidateList, CandidateListRef,
+    CandidateNumberLabelStyle, KanaForm, Key, ListKind, ModeIconStyle, Options, Preedit,
+    PunctuationStyle, ReadingColor, Session, SpanAttr,
 };
 pub use theme::{Theme, UserTheme};
 pub use user_dict::UserDictionary;
