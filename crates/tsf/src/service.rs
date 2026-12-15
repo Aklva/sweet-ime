@@ -1085,7 +1085,7 @@ impl TextService_Impl {
 
     fn translate(&self, vk: u32, lparam: isize) -> Option<Input> {
         let st = self.st.borrow();
-        if st.app_off {
+        if st.app_off || st.session.numpad_passes_through(vk as u16) {
             return None;
         }
         let input = keys::translate(
@@ -1204,6 +1204,9 @@ impl TextService_Impl {
     fn allows_key(&self, key: sweet_engine::Key) -> bool {
         if crate::converter().is_none() || !self.is_open() {
             return false;
+        }
+        if key == sweet_engine::Key::DeleteSegment {
+            return self.st.borrow().session.can_delete_segment();
         }
         if self.st.borrow().session.is_active() {
             return true;

@@ -29,7 +29,7 @@ pub enum Action {
 }
 
 /// Format version written to files (see [`Keymap::parse`]).
-pub const KEYMAP_VERSION: u32 = 5;
+pub const KEYMAP_VERSION: u32 = 6;
 
 /// When a binding applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -142,6 +142,7 @@ pub const KEYS: &[(&str, &str, u16)] = &[
 ];
 
 /// (file name, display name, action) of every action.
+#[rustfmt::skip]
 pub const ACTIONS: &[(&str, &str, Action)] = &[
     ("ime_toggle", "IME オン/オフ切り替え", Action::ImeToggle),
     ("ime_on", "IME オン", Action::ImeOn),
@@ -160,6 +161,7 @@ pub const ACTIONS: &[(&str, &str, Action)] = &[
     ("end", "末尾へ", Action::Key(Key::End)),
     ("page_up", "前の候補ページ", Action::Key(Key::PageUp)),
     ("page_down", "次の候補ページ", Action::Key(Key::PageDown)),
+    ("delete_segment", "最後の文節を削除", Action::Key(Key::DeleteSegment)),
     ("shrink", "文節を縮める", Action::Key(Key::ShrinkSegment)),
     ("extend", "文節を伸ばす", Action::Key(Key::ExtendSegment)),
     ("hiragana", "ひらがなに変換", Action::Key(Key::ToHiragana)),
@@ -203,6 +205,12 @@ pub fn is_ime_key(vk: u16) -> bool {
 /// back to the unshifted binding.
 pub fn is_character_key(vk: u16) -> bool {
     matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+/// Numeric keypad digits and operators (VK_NUMPAD0..VK_DIVIDE). Frontends
+/// map their keypad codes to these.
+pub const fn is_numpad_key(vk: u16) -> bool {
+    matches!(vk, 0x60..=0x6F)
 }
 
 pub const fn is_modifier_key(vk: u16) -> bool {
@@ -399,6 +407,11 @@ impl Default for Keymap {
                 // F10 without reaching for the function row. Applications
                 // keep the chord while nothing is being typed.
                 b(Chord { vk: 0x41, ctrl: true, shift: true, alt: false }, Key(super::Key::ToHalfAscii)),
+                Binding {
+                    chord: Chord::ctrl(0x08),
+                    action: Key(super::Key::DeleteSegment),
+                    when: When::Composing,
+                },
                 // Right after committing: back to the reading.
                 Binding {
                     chord: Chord { vk: 0x08, ctrl: true, shift: false, alt: false },
@@ -509,6 +522,22 @@ impl Keymap {
                 }
             }
         }
+        let chord = Chord::ctrl(0x08);
+        if version < 6 && self.lookup_in(chord, true, true).is_none() {
+            let pos = self
+                .bindings
+                .iter()
+                .position(|b| b.chord == chord)
+                .unwrap_or(self.bindings.len());
+            self.bindings.insert(
+                pos,
+                Binding {
+                    chord,
+                    action: Action::Key(Key::DeleteSegment),
+                    when: When::Composing,
+                },
+            );
+        }
         let added = [
             (2, Chord { vk: 0xC0, ctrl: false, shift: false, alt: true }, Action::ImeToggle),
             (3, Chord::shift(0x20), Action::Key(Key::HalfSpace)),
@@ -557,6 +586,56 @@ mod tests {
         });
         m.bindings.push(Binding { chord: Chord::key(0x1C), action: Action::Key(Key::Space), when: When::Composing });
         assert_eq!(Keymap::parse(&m.to_text()), m);
+    }
+
+    #[test]
+    fn custom_delete_segment_binding_round_trips_without_migration() {
+        let map = Keymap {
+            bindings: vec![Binding {
+                chord: Chord::ctrl(0x2E),
+                action: Action::Key(Key::DeleteSegment),
+                when: When::Converting,
+            }],
+        };
+        let table = crate::config_toml::keymap_to_table(&map);
+        assert_eq!(
+            table["bindings"][0]["action"].as_str(),
+            Some("delete_segment")
+        );
+        assert_eq!(crate::config_toml::keymap_from_table(&table), map);
+
+        let text = map.to_text();
+        assert!(text.split_whitespace().any(|word| word == "delete_segment"));
+        assert_eq!(Keymap::parse(&text), map);
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_only_during_conversion() {
+        let chord = Chord::ctrl(0x08);
+        for &preset in KeymapPreset::ALL {
+            let map = preset.keymap();
+            assert_eq!(map.lookup(chord, false), Some(Action::Key(Key::UndoCommit)));
+            assert_eq!(
+                map.lookup(chord, true),
+                Some(Action::Key(Key::DeleteSegment))
+            );
+            assert_eq!(
+                map.lookup_in(chord, true, true),
+                Some(Action::Key(Key::DeleteSegment))
+            );
+            let mut old = map.clone();
+            old.bindings
+                .retain(|b| b.action != Action::Key(Key::DeleteSegment));
+            old.upgrade(5);
+            assert_eq!(old, map);
+        }
+        for when in ["always", "composing", "converting"] {
+            let map = Keymap::parse(&format!("#! version 5\nCtrl+Backspace delete {when}\n"));
+            assert_eq!(
+                map.lookup_in(chord, true, true),
+                Some(Action::Key(Key::Delete))
+            );
+        }
     }
 
     #[test]

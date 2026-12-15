@@ -139,6 +139,9 @@ impl Context {
     }
 
     fn handle(&mut self, vk: u16, character: u32, modifiers: u8) -> bool {
+        if self.enabled && self.session.numpad_passes_through(vk) {
+            return false;
+        }
         let chord = Chord {
             vk,
             shift: modifiers & 1 != 0,

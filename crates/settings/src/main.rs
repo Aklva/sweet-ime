@@ -268,6 +268,8 @@ struct App {
     status: Option<(String, bool)>,
     history: Option<UserHistory>,
     learned: Vec<(String, Learned)>,
+    /// Computed with `learned`, not every frame.
+    learning_stats: Option<learning_page::LearningStats>,
     filter: String,
     /// Whether the settings window had keyboard focus on the last frame.
     focused: bool,
@@ -380,6 +382,7 @@ impl App {
             status: None,
             history,
             learned: Vec::new(),
+            learning_stats: None,
             filter: String::new(),
             focused: false,
             confirm_clear: false,
@@ -407,6 +410,11 @@ impl App {
     fn reload_history(&mut self) {
         if let Some(h) = &mut self.history {
             self.learned = h.all();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            self.learning_stats = (!self.learned.is_empty())
+                .then(|| learning_page::LearningStats::new(&self.learned, now));
         }
     }
 
@@ -822,6 +830,15 @@ impl App {
                 "（）、！、？、＠ などの記号を半角で入力します。変換すると全角候補も選べます。",
                 |ui| {
                     changed |= toggle(ui, &mut self.opts.halfwidth_symbols).changed();
+                },
+            );
+            setting_divider(ui);
+            setting_row(
+                ui,
+                "テンキーは直接入力",
+                "読みを入力していないとき、テンキーの数字と記号を半角のままアプリに入力します。読みの入力中は読みに加わります。",
+                |ui| {
+                    changed |= toggle(ui, &mut self.opts.numpad_direct).changed();
                 },
             );
             setting_divider(ui);

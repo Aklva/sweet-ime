@@ -351,6 +351,9 @@ pub struct Options {
     /// Automatically reduce CPU/memory usage (neural live refinement, threads,
     /// typo budget, and animations) when the system is under heavy load.
     pub auto_low_load: bool,
+    /// Numeric keypad keys pressed with no reading go to the application
+    /// unchanged (half-width digits and operators).
+    pub numpad_direct: bool,
 }
 
 impl Default for Options {
@@ -402,6 +405,7 @@ impl Default for Options {
             english_katakana: true,
             shift_one_word: true,
             auto_low_load: true,
+            numpad_direct: false,
         }
     }
 }
@@ -527,6 +531,7 @@ impl Options {
                 "english_katakana" => o.english_katakana = on,
                 "shift_one_word" => o.shift_one_word = on,
                 "auto_low_load" => o.auto_low_load = on,
+                "numpad_direct" => o.numpad_direct = on,
                 _ => {}
             }
         }
@@ -591,6 +596,7 @@ impl Options {
              english_katakana = {}
              shift_one_word = {}
              auto_low_load = {}
+             numpad_direct = {}
 ",
             b(self.live_conversion),
             self.live_debounce_ms.min(MAX_LIVE_DEBOUNCE_MS),
@@ -637,6 +643,7 @@ impl Options {
             b(self.english_katakana),
             b(self.shift_one_word),
             b(self.auto_low_load),
+            b(self.numpad_direct),
         )
     }
 }
@@ -704,6 +711,7 @@ mod tests {
             english_katakana: false,
             shift_one_word: false,
             auto_low_load: false,
+            numpad_direct: true,
         };
         assert_eq!(Options::parse(&o.to_text()), o);
         assert_eq!(Options::parse("live_debounce_ms = 0").live_debounce_ms, 0);

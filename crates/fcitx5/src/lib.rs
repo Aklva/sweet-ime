@@ -315,6 +315,9 @@ impl SweetContext {
             mods & MOD_ALT != 0,
         );
         if let Some(vk) = keysym::to_vk(sym) {
+            if self.session.numpad_passes_through(vk) {
+                return None;
+            }
             let chord = Chord {
                 vk,
                 ctrl,
@@ -812,6 +815,29 @@ mod tests {
             c.translate(0xffc4, 0, 0),
             Some(Input::Key(Key::ToKatakana))
         ));
+    }
+
+    #[test]
+    fn ctrl_backspace_removes_the_last_segment_before_typing() {
+        if use_test_dirs().is_none() {
+            return;
+        }
+        for (input, remaining) in [("kisha", ""), ("kyouhatenki", "今日は")] {
+            let mut c = SweetContext::new();
+            c.session.options.live_conversion = false;
+            c.session.options.suggestions = false;
+            for ch in input.chars() {
+                c.process_key(ch as u32, ch as u32, 0, false);
+            }
+            assert_eq!(c.process_key(0x20, 0x20, 0, false), RESULT_CONSUMED);
+            assert!(c.session.is_converting());
+            assert_eq!(c.process_key(0xff08, 8, MOD_CTRL, false), RESULT_CONSUMED);
+            assert_eq!(c.snap.preedit.to_str().unwrap(), remaining);
+            assert_eq!(c.snap.commit.to_str().unwrap(), "");
+            assert_eq!(c.process_key(0x61, 0x61, 0, false), RESULT_CONSUMED);
+            assert_eq!(c.snap.commit.to_str().unwrap(), remaining);
+            assert_eq!(c.snap.preedit.to_str().unwrap(), "あ");
+        }
     }
 
     #[test]
