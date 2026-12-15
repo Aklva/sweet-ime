@@ -888,7 +888,8 @@ impl Dictionary {
                     // lookup. Slice once for all homophones of this reading.
                     let start = self.ent_off + range.start * ENTRY_LEN;
                     let entries_end = self.ent_off + range.end * ENTRY_LEN;
-                    for entry in b[start..entries_end].chunks_exact(ENTRY_LEN) {
+                    let (entries, _) = b[start..entries_end].as_chunks::<ENTRY_LEN>();
+                    for entry in entries {
                         let lid = rd_u16(entry, 0);
                         let rid = rd_u16(entry, 2);
                         if usize::from(lid) >= self.dim || usize::from(rid) >= self.dim {

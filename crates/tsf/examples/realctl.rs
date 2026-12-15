@@ -8,7 +8,9 @@
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IClassFactory};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IClassFactory,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::TextServices::*;
@@ -16,7 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{GUID, HRESULT, HSTRING, Interface, PCWSTR, Result, s, w};
 
 const CLSID_SWEET_IME: GUID = GUID::from_u128(0x7e1d3c2a_5b8f_4c1e_9a3d_2f6b8c4e1a01);
-type GetClassObject = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+type GetClassObject =
+    unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
 
 fn pump_for(ms: u64) {
     let t = std::time::Instant::now();
@@ -56,7 +59,11 @@ fn badge() -> Option<(bool, RECT)> {
 fn main() -> Result<()> {
     let kind = std::env::args().nth(1).unwrap_or_else(|| "edit".into());
     let dll = std::env::args().nth(2).unwrap_or_else(|| {
-        concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\..\\target\\release\\sweet_tsf.dll").to_string()
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "\\..\\..\\target\\release\\sweet_tsf.dll"
+        )
+        .to_string()
     });
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -64,8 +71,18 @@ fn main() -> Result<()> {
         let tid = tm.Activate()?;
 
         let top = CreateWindowExW(
-            Default::default(), w!("STATIC"), w!("sweet realctl"), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            100, 100, 420, 160, None, None, None, None,
+            Default::default(),
+            w!("STATIC"),
+            w!("sweet realctl"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            100,
+            100,
+            420,
+            160,
+            None,
+            None,
+            None,
+            None,
         )?;
         let class: PCWSTR = if kind == "richedit" {
             let _ = LoadLibraryW(w!("msftedit.dll"));
@@ -74,8 +91,18 @@ fn main() -> Result<()> {
             w!("EDIT")
         };
         let ctl = CreateWindowExW(
-            Default::default(), class, w!("abc"), WS_CHILD | WS_VISIBLE | WS_BORDER,
-            10, 10, 380, 60, Some(top), None, None, None,
+            Default::default(),
+            class,
+            w!("abc"),
+            WS_CHILD | WS_VISIBLE | WS_BORDER,
+            10,
+            10,
+            380,
+            60,
+            Some(top),
+            None,
+            None,
+            None,
         )?;
         if kind == "richedit" {
             // EM_SETEDITSTYLE(SES_USECTF): use TSF.
@@ -83,7 +110,12 @@ fn main() -> Result<()> {
         }
         let _ = SetForegroundWindow(top);
         let _ = SetFocus(Some(ctl));
-        SendMessageW(ctl, 0x00B1 /* EM_SETSEL */, Some(WPARAM(3)), Some(LPARAM(3)));
+        SendMessageW(
+            ctl,
+            0x00B1, /* EM_SETSEL */
+            Some(WPARAM(3)),
+            Some(LPARAM(3)),
+        );
         pump_for(300);
 
         let module = LoadLibraryW(&HSTRING::from(dll.as_str()))?;
@@ -93,13 +125,20 @@ fn main() -> Result<()> {
         get(&CLSID_SWEET_IME, &IClassFactory::IID, &mut factory).ok()?;
         let factory = IClassFactory::from_raw(factory);
         let tip: ITfTextInputProcessor = factory.CreateInstance(None)?;
-        let client = tm.cast::<ITfClientId>()?.GetClientId(&CLSID_SWEET_IME).unwrap_or(tid);
+        let client = tm
+            .cast::<ITfClientId>()?
+            .GetClientId(&CLSID_SWEET_IME)
+            .unwrap_or(tid);
         tip.Activate(&tm, client)?;
         pump_for(200);
 
         let focus = tm.GetFocus().ok();
         let ctx = focus.as_ref().and_then(|d| d.GetTop().ok());
-        println!("{kind}: focus document={} context={}", focus.is_some(), ctx.is_some());
+        println!(
+            "{kind}: focus document={} context={}",
+            focus.is_some(),
+            ctx.is_some()
+        );
         let mut caret = windows::Win32::Foundation::POINT::default();
         let _ = GetCaretPos(&mut caret);
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(ctl, &mut caret);
@@ -111,7 +150,8 @@ fn main() -> Result<()> {
             let lp = LPARAM(1);
             for vk in [0xF3usize, 0xF4] {
                 let wp = WPARAM(vk);
-                let eaten = sink.OnTestKeyDown(ctx, wp, lp)?.as_bool() && sink.OnKeyDown(ctx, wp, lp)?.as_bool();
+                let eaten = sink.OnTestKeyDown(ctx, wp, lp)?.as_bool()
+                    && sink.OnKeyDown(ctx, wp, lp)?.as_bool();
                 pump_for(100);
                 println!("toggle 0x{vk:02X} eaten={eaten} badge={:?}", badge());
             }

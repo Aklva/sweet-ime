@@ -46,12 +46,16 @@ fn neighbours(c: char) -> Vec<char> {
 fn kana_table() -> HashMap<String, String> {
     let mut sylls: Vec<String> = Vec::new();
     let vowels = ["a", "i", "u", "e", "o"];
-    for c in ["", "k", "s", "t", "n", "h", "m", "y", "r", "w", "g", "z", "d", "b", "p", "f", "v", "j"] {
+    for c in [
+        "", "k", "s", "t", "n", "h", "m", "y", "r", "w", "g", "z", "d", "b", "p", "f", "v", "j",
+    ] {
         for v in vowels {
             sylls.push(format!("{c}{v}"));
         }
     }
-    for c in ["ky", "sh", "ch", "ny", "hy", "my", "ry", "gy", "by", "py", "ts", "th", "dh", "x", "j"] {
+    for c in [
+        "ky", "sh", "ch", "ny", "hy", "my", "ry", "gy", "by", "py", "ts", "th", "dh", "x", "j",
+    ] {
         for v in vowels {
             sylls.push(format!("{c}{v}"));
         }
@@ -61,7 +65,8 @@ fn kana_table() -> HashMap<String, String> {
     }
     // Preferred spellings first: shi, chi, tsu, fu, ji over si, ti, tu, hu, zi.
     sylls.sort_by_key(|s| match s.as_str() {
-        "shi" | "chi" | "tsu" | "fu" | "ji" | "sha" | "shu" | "sho" | "cha" | "chu" | "cho" | "ja" | "ju" | "jo" => 0,
+        "shi" | "chi" | "tsu" | "fu" | "ji" | "sha" | "shu" | "sho" | "cha" | "chu" | "cho"
+        | "ja" | "ju" | "jo" => 0,
         _ => 1,
     });
     let mut map = HashMap::new();
@@ -105,7 +110,10 @@ fn to_romaji(kana: &str, table: &HashMap<String, String>) -> Option<String> {
 struct Rng(u64);
 impl Rng {
     fn next(&mut self, n: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 33) as usize) % n
     }
 }
@@ -174,7 +182,9 @@ fn main() {
             }
             let cols: Vec<&str> = line.split('\t').collect();
             let Some(reading) = cols.get(1) else { continue };
-            let Some(raw) = to_romaji(reading, &table) else { continue };
+            let Some(raw) = to_romaji(reading, &table) else {
+                continue;
+            };
             if !(5..=64).contains(&raw.len()) {
                 continue;
             }
@@ -203,13 +213,20 @@ fn main() {
                     Some(c) => {
                         row[1] += 1;
                         if verbose {
-                            println!("wrong{}  {typed} -> {} (want {reading})", u8::from(letters), c.reading);
+                            println!(
+                                "wrong{}  {typed} -> {} (want {reading})",
+                                u8::from(letters),
+                                c.reading
+                            );
                         }
                     }
                     None => {
                         row[2] += 1;
                         if verbose {
-                            println!("missed{} {typed} {kana} (want {reading})", u8::from(letters));
+                            println!(
+                                "missed{} {typed} {kana} (want {reading})",
+                                u8::from(letters)
+                            );
                         }
                     }
                 }
@@ -217,11 +234,27 @@ fn main() {
         }
     }
     let pct = |a: usize, b: usize| 100.0 * a as f64 / b.max(1) as f64;
-    for (name, [f, w, m]) in ["stray letters (fixed on conversion)", "kana only (suggested)"].iter().zip(counts) {
+    for (name, [f, w, m]) in [
+        "stray letters (fixed on conversion)",
+        "kana only (suggested)",
+    ]
+    .iter()
+    .zip(counts)
+    {
         let n = f + w + m;
-        println!("{name}: {n} typos, right {f} ({:.1}%), wrong {w} ({:.1}%), none {m}", pct(f, n), pct(w, n));
+        println!(
+            "{name}: {n} typos, right {f} ({:.1}%), wrong {w} ({:.1}%), none {m}",
+            pct(f, n),
+            pct(w, n)
+        );
     }
-    println!("clean {clean}: suggested a change for {broken} ({:.1}%)", pct(broken, clean));
+    println!(
+        "clean {clean}: suggested a change for {broken} ({:.1}%)",
+        pct(broken, clean)
+    );
     let total: usize = counts.iter().flatten().sum();
-    println!("time: mean {:.1?}, worst {worst:.1?}", time / total.max(1) as u32);
+    println!(
+        "time: mean {:.1?}, worst {worst:.1?}",
+        time / total.max(1) as u32
+    );
 }

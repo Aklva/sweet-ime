@@ -5,8 +5,12 @@ use sweet_zenz::Tokenizer;
 
 #[test]
 fn matches_reference() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/zenz/v3.1-xsmall");
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../third_party/zenz/v3.1-xsmall"
+    );
     let Ok(t) = Tokenizer::load(dir) else { return };
+    #[rustfmt::skip]
     let cases: &[(&str, &[u32])] = &[
         (
             "\u{EE00}キョウハイイテンキデスネ\u{EE01}今日はいい天気ですね",
@@ -24,13 +28,31 @@ fn matches_reference() {
 
 #[test]
 fn trie_scoring_matches_independent() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/zenz/v3.1-xsmall");
-    let Ok(z) = sweet_zenz::Zenz::load(dir) else { return };
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../third_party/zenz/v3.1-xsmall"
+    );
+    let Ok(z) = sweet_zenz::Zenz::load(dir) else {
+        return;
+    };
     let p = sweet_zenz::Zenz::prompt("きしゃのきしゃ", "");
-    let cands: Vec<String> = ["記者の汽車", "記者の記者", "汽車の記者", "きしゃの汽車", "記者"].iter().map(|s| s.to_string()).collect();
+    let cands: Vec<String> = [
+        "記者の汽車",
+        "記者の記者",
+        "汽車の記者",
+        "きしゃの汽車",
+        "記者",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     let together = z.score(&p, &cands);
     for (i, c) in cands.iter().enumerate() {
         let alone = z.score(&p, std::slice::from_ref(c))[0];
-        assert!((alone - together[i]).abs() < 1e-3, "{c}: {alone} vs {}", together[i]);
+        assert!(
+            (alone - together[i]).abs() < 1e-3,
+            "{c}: {alone} vs {}",
+            together[i]
+        );
     }
 }

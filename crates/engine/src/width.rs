@@ -1,5 +1,6 @@
 //! Full-width / half-width conversions.
 
+#[rustfmt::skip]
 const HALF_KANA: &[(char, &str)] = &[
     ('ア', "ｱ"), ('イ', "ｲ"), ('ウ', "ｳ"), ('エ', "ｴ"), ('オ', "ｵ"),
     ('カ', "ｶ"), ('キ', "ｷ"), ('ク', "ｸ"), ('ケ', "ｹ"), ('コ', "ｺ"),
