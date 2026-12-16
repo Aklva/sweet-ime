@@ -1708,8 +1708,13 @@ mod x86_simd {
 
     /// Generates AVX-VNNI and AVX-512 VNNI kernels (using `vpdpbusd` to fuse
     /// `vpmaddubsw + vpmaddwd` into one instruction at full `qmax = 127`).
+    /// `$dpbusd` must be `_mm256_dpbusd_avx_epi32` (VEX) for AVX-VNNI and
+    /// `_mm256_dpbusd_epi32` (EVEX) for AVX-512 VNNI; using the EVEX intrinsic
+    /// in an AVX-VNNI-only function emits an AVX-512 instruction that faults
+    /// with `STATUS_ILLEGAL_INSTRUCTION` on CPUs without AVX-512 (e.g. Intel
+    /// 12th–14th gen).
     macro_rules! define_vnni_kernels {
-        ($iq4_fn:ident, $q8_fn:ident, $features:literal) => {
+        ($iq4_fn:ident, $q8_fn:ident, $dpbusd:ident, $features:literal) => {
             #[target_feature(enable = $features)]
             pub(super) unsafe fn $iq4_fn(
                 p: &Product<Iq4XsMatrix>,
@@ -1771,7 +1776,7 @@ mod x86_simd {
 
                                     macro_rules! dp {
                                         ($xq:expr) => {
-                                            _mm256_dpbusd_epi32(
+                                            $dpbusd(
                                                 zero,
                                                 w_abs,
                                                 _mm256_sign_epi8(
@@ -1820,7 +1825,7 @@ mod x86_simd {
                                     let off = g * 32;
                                     macro_rules! dp {
                                         ($xq:expr) => {
-                                            _mm256_dpbusd_epi32(
+                                            $dpbusd(
                                                 zero,
                                                 w_abs,
                                                 _mm256_sign_epi8(
@@ -1901,7 +1906,7 @@ mod x86_simd {
                                             (unsafe { *$blk.add(sl_off) } >> sl_sh) & 0x0f,
                                         ) | (i32::from(($sh >> sh_sh) & 3) << 4);
                                         (
-                                            _mm256_dpbusd_epi32(
+                                            $dpbusd(
                                                 zero,
                                                 _mm256_abs_epi8(wv),
                                                 _mm256_sign_epi8(xv, wv),
@@ -1960,11 +1965,8 @@ mod x86_simd {
                                 let xv = unsafe {
                                     _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i)
                                 };
-                                let p = _mm256_dpbusd_epi32(
-                                    zero,
-                                    _mm256_abs_epi8(wv),
-                                    _mm256_sign_epi8(xv, wv),
-                                );
+                                let p =
+                                    $dpbusd(zero, _mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv));
                                 acc = _mm256_fmadd_ps(
                                     _mm256_cvtepi32_ps(p),
                                     _mm256_set1_ps(d * (ls - 32) as f32 * xs[g]),
@@ -2025,7 +2027,7 @@ mod x86_simd {
                                 let off = g * 32;
                                 macro_rules! dp {
                                     ($xq:expr) => {
-                                        _mm256_dpbusd_epi32(
+                                        $dpbusd(
                                             zero,
                                             w_abs,
                                             _mm256_sign_epi8(
@@ -2063,7 +2065,7 @@ mod x86_simd {
                                 let off = g * 32;
                                 macro_rules! dp {
                                     ($xq:expr) => {
-                                        _mm256_dpbusd_epi32(
+                                        $dpbusd(
                                             zero,
                                             w_abs,
                                             _mm256_sign_epi8(
@@ -2118,11 +2120,7 @@ mod x86_simd {
                                     let wv = unsafe {
                                         _mm256_loadu_si256($blk.add(2) as *const __m256i)
                                     };
-                                    _mm256_dpbusd_epi32(
-                                        zero,
-                                        _mm256_abs_epi8(wv),
-                                        _mm256_sign_epi8(xv, wv),
-                                    )
+                                    $dpbusd(zero, _mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv))
                                 }};
                             }
                             let s03 =
@@ -2153,11 +2151,7 @@ mod x86_simd {
                             let wv = unsafe { _mm256_loadu_si256(blk.add(2) as *const __m256i) };
                             let xv =
                                 unsafe { _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i) };
-                            let p = _mm256_dpbusd_epi32(
-                                zero,
-                                _mm256_abs_epi8(wv),
-                                _mm256_sign_epi8(xv, wv),
-                            );
+                            let p = $dpbusd(zero, _mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv));
                             acc = _mm256_fmadd_ps(
                                 _mm256_cvtepi32_ps(p),
                                 _mm256_set1_ps(d * xs[g]),
@@ -2175,6 +2169,7 @@ mod x86_simd {
     define_vnni_kernels!(
         matmul_iq4xs_avxvnni,
         matmul_q8_0_avxvnni,
+        _mm256_dpbusd_avx_epi32,
         "avx2,fma,f16c,avxvnni"
     );
 
@@ -2182,6 +2177,7 @@ mod x86_simd {
     define_vnni_kernels!(
         matmul_iq4xs_avx512vnni,
         matmul_q8_0_avx512vnni,
+        _mm256_dpbusd_epi32,
         "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni"
     );
 }
@@ -2511,6 +2507,102 @@ mod tests {
         qm.dequantize_row(0, &mut col0);
         for kk in 0..k {
             assert!((col0[kk] - wf[kk * n]).abs() < 0.01);
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avxvnni_quantized_kernels_match_scalar_when_supported() {
+        if !has_avxvnni_f16c() {
+            return;
+        }
+        let k = 256;
+        let n = 19;
+        let blocks_q8 = k / Q8_0_BLOCK_ELEMS;
+        let mut raw_q8 = vec![0u8; n * blocks_q8 * Q8_0_BLOCK_BYTES];
+        for j in 0..n {
+            for b in 0..blocks_q8 {
+                let off = (j * blocks_q8 + b) * Q8_0_BLOCK_BYTES;
+                raw_q8[off..off + 2].copy_from_slice(&f32_to_f16(0.025).to_le_bytes());
+                for t in 0..32 {
+                    let q = (((j * 7 + b * 13 + t * 5) % 255) as i32 - 127) as i8;
+                    raw_q8[off + 2 + t] = q as u8;
+                }
+            }
+        }
+        let mat_q8 = Q8_0Matrix::from_owned(k, n, Arc::from(raw_q8)).unwrap();
+
+        let mut raw_iq4 = vec![0u8; n * IQ4_XS_BLOCK_BYTES];
+        for j in 0..n {
+            let off = j * IQ4_XS_BLOCK_BYTES;
+            raw_iq4[off..off + 2].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+            for ib in 0..8 {
+                let ls = ((j * 7 + ib * 5) % 63) as u8;
+                raw_iq4[off + 4 + ib / 2] |= (ls & 0x0f) << (4 * (ib % 2));
+                let sh = u16::from_le_bytes([raw_iq4[off + 2], raw_iq4[off + 3]])
+                    | (u16::from((ls >> 4) & 3) << (2 * ib));
+                raw_iq4[off + 2..off + 4].copy_from_slice(&sh.to_le_bytes());
+                for t in 0..16 {
+                    let lo = ((j + ib + t) * 3) & 0x0f;
+                    let hi = ((j * 5 + ib + t * 7) + 1) & 0x0f;
+                    raw_iq4[off + 8 + ib * 16 + t] = (lo | (hi << 4)) as u8;
+                }
+            }
+        }
+        let mat_iq4 = Iq4XsMatrix::from_owned(k, n, Arc::from(raw_iq4)).unwrap();
+
+        for m in [1usize, 4, 8, 9] {
+            let x: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 17 % 31) as f32) - 15.0) * 0.15)
+                .collect();
+            let mut act = QuantizedRows::default();
+            act.quantize(&x, m, k);
+
+            with_scales_t(&act, m, |scales_t, m_pad| {
+                let mut y_vnni = vec![0f32; m * n];
+                let mut y_gen = vec![0f32; m * n];
+                let p_q8 = Product {
+                    act: &act,
+                    w: &mat_q8,
+                    bias: None,
+                    rows: m,
+                    accumulate: false,
+                };
+                unsafe {
+                    matmul_q8_0_avxvnni(&p_q8, scales_t, m_pad, y_vnni.as_mut_ptr(), 0..n);
+                    matmul_q8_0_generic(&p_q8, y_gen.as_mut_ptr(), 0..n);
+                }
+                for idx in 0..m * n {
+                    assert!(
+                        (y_vnni[idx] - y_gen[idx]).abs() < 1e-3,
+                        "q8_0 avxvnni vs generic (m={m}) at {idx}: {} vs {}",
+                        y_vnni[idx],
+                        y_gen[idx]
+                    );
+                }
+
+                let mut y_vnni = vec![0f32; m * n];
+                let mut y_gen = vec![0f32; m * n];
+                let p_iq4 = Product {
+                    act: &act,
+                    w: &mat_iq4,
+                    bias: None,
+                    rows: m,
+                    accumulate: false,
+                };
+                unsafe {
+                    matmul_iq4xs_avxvnni(&p_iq4, scales_t, m_pad, y_vnni.as_mut_ptr(), 0..n);
+                    matmul_iq4xs_generic(&p_iq4, y_gen.as_mut_ptr(), 0..n);
+                }
+                for idx in 0..m * n {
+                    assert!(
+                        (y_vnni[idx] - y_gen[idx]).abs() < 1e-3,
+                        "iq4xs avxvnni vs generic (m={m}) at {idx}: {} vs {}",
+                        y_vnni[idx],
+                        y_gen[idx]
+                    );
+                }
+            });
         }
     }
 }
