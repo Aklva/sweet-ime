@@ -11,6 +11,8 @@ use super::{Converter, Word};
 
 mod context;
 mod convert;
+mod cube;
+mod incremental;
 mod phrases;
 #[cfg(test)]
 mod tests;
@@ -380,6 +382,7 @@ struct ViterbiScratch {
     cost_predecessors: Vec<(u16, i32)>,
     successors: Vec<u16>,
     cost_lattice: CostLattice,
+    live_cache: incremental::LivePrefixCache,
     lat_nodes: Vec<Node<'static>>,
     lat_end_head: Vec<u32>,
     lat_end_next: Vec<u32>,
@@ -401,6 +404,7 @@ impl ViterbiScratch {
             cost_predecessors: Vec::new(),
             successors: Vec::new(),
             cost_lattice: CostLattice::default(),
+            live_cache: incremental::LivePrefixCache::default(),
             lat_nodes: Vec::new(),
             lat_end_head: Vec::new(),
             lat_end_next: Vec::new(),
@@ -457,6 +461,7 @@ impl ViterbiScratch {
             self.cost_lattice.begin_head.clear();
             self.cost_lattice.begin_head.shrink_to(256);
         }
+        self.live_cache.trim();
     }
 
     fn prepare(&mut self, pos_count: usize, span: usize) -> u32 {
@@ -605,6 +610,50 @@ impl Converter {
         self.build_for_search(text, boundaries, extras, left_context, false)
     }
 
+    pub(super) fn should_penalize_final_ka_suffix(&self, text: &str) -> bool {
+        let len = text.len();
+        len >= 9 && text.ends_with('か') && {
+            let stem = &text[..len - 'か'.len_utf8()];
+            let has_lexical_ka = self
+                .dict
+                .lookup_entries(text)
+                .any(|e| e.surface.ends_with('化'));
+            if has_lexical_ka {
+                false
+            } else {
+                let mut min_keiyodoshi = i16::MAX;
+                let mut min_other = i16::MAX;
+                for e in self.dict.lookup_entries(stem) {
+                    if (self.dict.pos_meta_bits(e.rid) & META_KEIYODOSHI_GOKAN) != 0 {
+                        min_keiyodoshi = min_keiyodoshi.min(e.cost);
+                    } else {
+                        min_other = min_other.min(e.cost);
+                    }
+                }
+                min_keiyodoshi < i16::MAX && min_other > min_keiyodoshi.saturating_add(400)
+            }
+        }
+    }
+
+    pub(super) fn active_context_stats(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+    ) -> Option<&super::context_stats::ContextStats> {
+        self.stats.as_deref().filter(|_| {
+            if !boundaries.is_empty() || text.len() > 1024 {
+                return false;
+            }
+            let min_chars = if active_context_line(left_context).trim().is_empty() {
+                16
+            } else {
+                8
+            };
+            text.chars().nth(min_chars - 1).is_some()
+        })
+    }
+
     fn build_for_search<'a>(
         &'a self,
         text: &'a str,
@@ -684,41 +733,11 @@ impl Converter {
         let crosses = |s: usize, e: usize| boundaries.iter().any(|&b| s < b && b < e);
         let unk = self.dict.unknown_id();
         let is_shi_input = text == "し";
-        let penalize_final_ka_suffix = len >= 9 && text.ends_with('か') && {
-            let stem = &text[..len - 'か'.len_utf8()];
-            let has_lexical_ka = self
-                .dict
-                .lookup_entries(text)
-                .any(|e| e.surface.ends_with('化'));
-            if has_lexical_ka {
-                false
-            } else {
-                let mut min_keiyodoshi = i16::MAX;
-                let mut min_other = i16::MAX;
-                for e in self.dict.lookup_entries(stem) {
-                    if (self.dict.pos_meta_bits(e.rid) & META_KEIYODOSHI_GOKAN) != 0 {
-                        min_keiyodoshi = min_keiyodoshi.min(e.cost);
-                    } else {
-                        min_other = min_other.min(e.cost);
-                    }
-                }
-                min_keiyodoshi < i16::MAX && min_other > min_keiyodoshi.saturating_add(400)
-            }
-        };
+        let penalize_final_ka_suffix = self.should_penalize_final_ka_suffix(text);
 
         // Context rescoring needs all spellings. Determine eligibility
         // before generating any nodes, including short live compositions.
-        let stats = self.stats.as_deref().filter(|_| {
-            if !boundaries.is_empty() || len > 1024 {
-                return false;
-            }
-            let min_chars = if active_context_line(left_context).trim().is_empty() {
-                16
-            } else {
-                8
-            };
-            text.chars().nth(min_chars - 1).is_some()
-        });
+        let stats = self.active_context_stats(text, boundaries, left_context);
         let mut seen_counters: Vec<(usize, &'static str)> = Vec::new();
         let trailing_vowel_start = text
             .chars()
@@ -1052,6 +1071,9 @@ impl Converter {
         }
         let mut line = Vec::new();
         let mut offsets = Vec::new();
+        let orig_wcosts: Vec<i32> = lat.nodes.iter().map(|n| n.wcost).collect();
+        let orig_best: Vec<i32> = lat.nodes.iter().map(|n| n.best).collect();
+        let orig_eos_best = lat.nodes[EOS as usize].best;
         let context = active_context_line(left);
         let from = context.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
         append(&mut line, &context[from..]);
@@ -1153,6 +1175,18 @@ impl Converter {
             let node = &mut lat.nodes[id as usize];
             node.wcost = node.wcost.saturating_sub(gain);
             lat.dirty_from = lat.dirty_from.min(node.start);
+        }
+        self.viterbi(lat);
+        if let Some(weigh_path) = self.best_path(lat) {
+            self.cube_refine_context(
+                lat,
+                &orig_wcosts,
+                &orig_best,
+                orig_eos_best,
+                stats,
+                left,
+                &weigh_path,
+            );
         }
     }
 

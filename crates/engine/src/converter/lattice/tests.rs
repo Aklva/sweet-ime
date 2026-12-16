@@ -359,3 +359,168 @@ fn compact_search_matches_full_lattice_for_every_hiragana() {
     }
     assert!(saved > 0);
 }
+
+#[test]
+fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
+    let Some(conv) = converter() else { return };
+    let unk = conv.dict.unknown_id();
+    let mut history = crate::UserHistory::new();
+    history.learn("てんき", "転機", unk, unk);
+    history.learn("はし", "端", unk, unk);
+    let conv = conv.with_history(history);
+
+    let full_solve = |text: &str, left_ctx: &str, min_step: i32| {
+        let extras = conv.extras_in_context(text, left_ctx);
+        let mut lat = conv.build_for_search(text, &[], &extras, left_ctx, true);
+        conv.viterbi(&mut lat);
+        let path = conv.best_path(&lat).unwrap();
+        let mut spans = Vec::new();
+        let mut prev_rid = lat.nodes[BOS as usize].rid;
+        let mut prev_start = 0usize;
+        for &id in &path {
+            let node = &lat.nodes[id as usize];
+            if conv.dict.connection(prev_rid, node.lid) + node.wcost >= min_step {
+                spans.push((prev_start, node.end));
+            }
+            prev_rid = node.rid;
+            prev_start = node.start;
+        }
+        if conv.dict.connection(prev_rid, lat.nodes[EOS as usize].lid) >= min_step {
+            spans.push((prev_start, text.len()));
+        }
+        (
+            conv.to_words(&lat, text, &path),
+            lat.nodes[EOS as usize].best,
+            spans,
+        )
+    };
+
+    let cases: &[(&str, &str)] = &[
+        ("", "きょうはいいてんきですね"),
+        ("", "わたしはにほんごのにゅうりょくほうしきをつくっています"),
+        ("", "はしでたべるはしをわたる"),
+        ("", "かみをきるときかいがこしょうした"),
+        ("", "しゅうしゅうがつかないもとに戻すもとにもどして"),
+        ("", "しずかかかんたんかのように"),
+        ("", "ししかしてし"),
+        ("", "ああああすごいぃぃ"),
+        ("", "1234えんanthropic、てすと"),
+        ("先ほど", "こうざをかいせつした"),
+        ("食べて", "いるところですがおさきに"),
+        ("100", "えんかかった"),
+    ];
+
+    for &(ctx, sentence) in cases {
+        let boundaries: Vec<usize> = sentence
+            .char_indices()
+            .skip(1)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(sentence.len()))
+            .collect();
+        // Forward typing 1 char at a time
+        for &end in &boundaries {
+            let prefix = &sentence[..end];
+            let extras = conv.extras_in_context(prefix, ctx);
+            let inc = conv
+                .convert_single_incremental(prefix, &extras, ctx, Some(4000))
+                .unwrap();
+            let full = full_solve(prefix, ctx, 4000);
+            assert_eq!(inc, full, "forward mismatch ctx={ctx:?} prefix={prefix:?}");
+        }
+        // Backspace 1 char at a time
+        for &end in boundaries.iter().rev().skip(1) {
+            let prefix = &sentence[..end];
+            let extras = conv.extras_in_context(prefix, ctx);
+            let inc = conv
+                .convert_single_incremental(prefix, &extras, ctx, Some(4000))
+                .unwrap();
+            let full = full_solve(prefix, ctx, 4000);
+            assert_eq!(
+                inc, full,
+                "backspace mismatch ctx={ctx:?} prefix={prefix:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cube_pruning_finds_joint_two_word_kanji_switch() {
+    use crate::dict::{self, Dictionary, SourceEntry};
+    use std::io::{Seek, SeekFrom, Write};
+
+    // Build a minimal dictionary where the 1-best spine is "視界|努め" (cost 100+100),
+    // while "司会|務め" costs slightly more individually (220+220) but has strong
+    // mutual kanji pair co-occurrence in ContextStats.
+    let entry = |reading: &str, surface: &str, cost| SourceEntry {
+        reading: reading.into(),
+        lid: 0,
+        rid: 0,
+        cost,
+        surface: surface.into(),
+    };
+    let mut dict_bytes = Vec::new();
+    dict::build(
+        &mut dict_bytes,
+        vec![
+            entry("あ", "あ", 100),
+            entry("しかい", "視界", 100),
+            entry("しかい", "司会", 250),
+            entry("を", "を", 100),
+            entry("つとめ", "努め", 100),
+            entry("つとめ", "務め", 250),
+        ],
+        &["名詞,一般,*,*,*,*,*".into()],
+        &[0i16],
+    )
+    .unwrap();
+    let pid = std::process::id();
+    let dict_path = std::env::temp_dir().join(format!("sweet-cube-test-{pid}.dict"));
+    let ctx_path = std::env::temp_dir().join(format!("sweet-cube-test-{pid}.ctx"));
+    std::fs::write(&dict_path, dict_bytes).unwrap();
+
+    // Build a synthetic SWCTX001 / SWPAIR01 file where 司 (id=1) and 務 (id=2)
+    // have strong mutual kanji-pair lift (+120 / 20 = +6.0), while neither
+    // 司+努 nor 視+務 has lift.
+    const NGRAM_BYTES: usize = 8 + 4 * (65536 + (4 << 19) + (4 << 21) + (4 << 22));
+    const ID_BYTES: usize = 2 * (0xa000 - 0x4e00);
+    const PAIRS: usize = NGRAM_BYTES + 8 + ID_BYTES;
+    const FILE_BYTES: usize = PAIRS + 4096 * 4097 / 2;
+    let mut ctx_file = std::fs::File::create(&ctx_path).unwrap();
+    ctx_file.set_len(FILE_BYTES as u64).unwrap();
+    ctx_file.write_all(b"SWCTX001").unwrap();
+    ctx_file.seek(SeekFrom::Start(NGRAM_BYTES as u64)).unwrap();
+    ctx_file.write_all(b"SWPAIR01").unwrap();
+    let write_id = |f: &mut std::fs::File, ch: char, id: u16| {
+        let off = NGRAM_BYTES + 8 + 2 * (ch as usize - 0x4e00);
+        f.seek(SeekFrom::Start(off as u64)).unwrap();
+        f.write_all(&id.to_le_bytes()).unwrap();
+    };
+    write_id(&mut ctx_file, '司', 1);
+    write_id(&mut ctx_file, '務', 2);
+    // Pair (high=2, low=1) -> PAIRS + 2*1/2 + 1 - 1 = PAIRS + 1
+    ctx_file.seek(SeekFrom::Start((PAIRS + 1) as u64)).unwrap();
+    ctx_file.write_all(&[100u8]).unwrap();
+    drop(ctx_file);
+
+    let text = format!("{}しかいをつとめ", "あ".repeat(12));
+    let conv_plain = Converter::new(Dictionary::open(&dict_path).unwrap());
+    assert!(
+        conv_plain.convert(&text, &[], 1)[0]
+            .surface()
+            .ends_with("視界を努め")
+    );
+
+    let conv_ctx = Converter::new(Dictionary::open(&dict_path).unwrap())
+        .with_context_stats(&ctx_path)
+        .unwrap();
+    let got = conv_ctx.convert(&text, &[], 1)[0].surface();
+    assert!(
+        got.ends_with("司会を務め"),
+        "expected Cube Pruning to jointly switch both homophones, got {got}"
+    );
+
+    drop(conv_plain);
+    drop(conv_ctx);
+    let _ = std::fs::remove_file(dict_path);
+    let _ = std::fs::remove_file(ctx_path);
+}

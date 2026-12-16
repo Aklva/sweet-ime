@@ -17,6 +17,17 @@ impl Converter {
     /// `connection(prev, node) + node.wcost >= min_step_cost`, indicating a
     /// likely typo-damaged region.
     pub fn suspicious_kana_spans(&self, text: &str, min_step_cost: i32) -> Vec<(usize, usize)> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if self.active_context_stats(text, &[], "").is_none() {
+            let extras = self.extras_in_context(text, "");
+            if let Some((_, _, spans)) =
+                self.convert_single_incremental(text, &extras, "", Some(min_step_cost))
+            {
+                return spans;
+            }
+        }
         self.with_suspicious_path(text, min_step_cost, |_, _, spans| spans)
             .unwrap_or_default()
     }
@@ -39,6 +50,18 @@ impl Converter {
         left_context: &str,
         min_step_cost: i32,
     ) -> (Option<Conversion>, Vec<(usize, usize)>) {
+        if text.is_empty() {
+            return (None, Vec::new());
+        }
+        if self.active_context_stats(text, &[], left_context).is_none() {
+            let extras = self.extras_in_context(text, left_context);
+            if let Some((words, cost, spans)) =
+                self.convert_single_incremental(text, &extras, left_context, Some(min_step_cost))
+            {
+                let segments = self.segment(words, &[]);
+                return (Some(Conversion { segments, cost }), spans);
+            }
+        }
         self.with_suspicious_path_in_context(
             text,
             left_context,
@@ -159,6 +182,17 @@ impl Converter {
             return Vec::new();
         }
         let extras = self.extras_in_context(text, left_context);
+        if n == 1
+            && boundaries.is_empty()
+            && self
+                .active_context_stats(text, boundaries, left_context)
+                .is_none()
+            && let Some((words, cost, _)) =
+                self.convert_single_incremental(text, &extras, left_context, None)
+        {
+            let segments = self.segment(words, boundaries);
+            return vec![Conversion { segments, cost }];
+        }
         let mut lat = self.build_for_search(text, boundaries, &extras, left_context, n == 1);
         self.viterbi(&mut lat);
         if n == 1 {

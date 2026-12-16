@@ -924,8 +924,22 @@ impl Dictionary {
         &'s self,
         text: &str,
         index: Option<&KanaIndex>,
-        mut f: impl FnMut(usize, LazyEntry<'s>),
+        f: impl FnMut(usize, LazyEntry<'s>),
     ) {
+        let _ = self.common_prefix_indexed_after(text, 0, index, f);
+    }
+
+    /// Like [`Dictionary::common_prefix_indexed`], emitting only words whose
+    /// reading is strictly longer than `skip` bytes. Returns how many bytes of
+    /// `text` the FST search read: no dictionary reading starts with
+    /// `text[..n + 1]` if `n < text.len()`.
+    pub(crate) fn common_prefix_indexed_after<'s>(
+        &'s self,
+        text: &str,
+        skip: usize,
+        index: Option<&KanaIndex>,
+        mut f: impl FnMut(usize, LazyEntry<'s>),
+    ) -> usize {
         let fst = self.fst.as_fst();
         let mut node = fst.root();
         let mut out = Output::zero();
@@ -934,12 +948,13 @@ impl Dictionary {
         let text_bytes = text.as_bytes();
         for (i, &byte) in text_bytes.iter().enumerate() {
             let Some(ti) = node.find_input(byte) else {
-                return;
+                return i;
             };
             let t = node.transition(ti);
             out = out.cat(t.out);
             node = fst.node(t.addr);
             if node.is_final()
+                && i + 1 > skip
                 && text_bytes
                     .get(i + 1)
                     .is_none_or(|&next| (next & 0xc0) != 0x80)
@@ -990,6 +1005,7 @@ impl Dictionary {
                 }
             }
         }
+        text_bytes.len()
     }
 }
 
