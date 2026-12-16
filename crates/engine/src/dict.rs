@@ -31,6 +31,9 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DICT_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAGIC: &[u8; 8] = b"SWDICT01";
 const LEXICON_MAGIC: &[u8; 8] = b"SWLEX001";
@@ -263,6 +266,7 @@ impl AsRef<[u8]> for Bytes {
 }
 
 pub struct Dictionary {
+    id: u64,
     map: Arc<Mmap>,
     fst: fst::Map<Bytes>,
     dim: usize,
@@ -525,6 +529,7 @@ impl Dictionary {
             Box::new([])
         };
         Ok(Self {
+            id: NEXT_DICT_ID.fetch_add(1, Ordering::Relaxed),
             map,
             fst,
             dim,
@@ -580,6 +585,13 @@ impl Dictionary {
 
     pub fn entry_count(&self) -> usize {
         self.ent_count
+    }
+
+    /// Process-unique identity token for cache invalidation across dropped and
+    /// reloaded dictionaries.
+    #[inline]
+    pub(crate) fn identity(&self) -> u64 {
+        self.id
     }
 
     /// Connection cost between the right id of the previous word and the

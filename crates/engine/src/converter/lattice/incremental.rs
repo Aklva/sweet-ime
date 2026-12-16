@@ -109,8 +109,7 @@ struct CachedExtraKey {
 
 #[derive(Default)]
 pub(super) struct LivePrefixCache {
-    dict_key: usize,
-    dict_entries: usize,
+    dict_id: u64,
     bos_state: (u16, bool, bool),
     emit_arabic_counters: bool,
     active_ctx: String,
@@ -317,8 +316,7 @@ impl Converter {
         let bos_state = self.context_bos_state(left_context);
         let (bos_rid, penalize_bos_particle, penalize_bos_aux) = bos_state;
         let active_ctx = active_context_line(left_context);
-        let dict_key = std::ptr::from_ref(&self.dict) as usize;
-        let dict_entries = self.dict.entry_count();
+        let dict_id = self.dict.identity();
         let emit_arabic_counters = self.number_pos.is_some();
         let cur_kana_len = leading_kana_len(text);
         let cur_trailing_vowel = trailing_vowel_start(text);
@@ -334,8 +332,7 @@ impl Converter {
                 extras,
                 left_context,
                 active_ctx,
-                dict_key,
-                dict_entries,
+                dict_id,
                 bos_state,
                 bos_rid,
                 penalize_bos_particle,
@@ -361,8 +358,7 @@ impl Converter {
         extras: &[Extra],
         left_context: &str,
         active_ctx: &str,
-        dict_key: usize,
-        dict_entries: usize,
+        dict_id: u64,
         bos_state: (u16, bool, bool),
         bos_rid: u16,
         penalize_bos_particle: bool,
@@ -411,8 +407,7 @@ impl Converter {
             && penalize_bos_particle
             && (cache.text.get(..3).is_some_and(is_bos_particle_char)
                 || text.get(..3).is_some_and(is_bos_particle_char));
-        let same_env = cache.dict_key == dict_key
-            && cache.dict_entries == dict_entries
+        let same_env = cache.dict_id == dict_id
             && cache.bos_state == bos_state
             && cache.emit_arabic_counters == emit_arabic_counters
             && cache.active_ctx == active_ctx
@@ -532,8 +527,7 @@ impl Converter {
         if safe == 0 {
             // Fresh build into cache.
             cache.clear();
-            cache.dict_key = dict_key;
-            cache.dict_entries = dict_entries;
+            cache.dict_id = dict_id;
             cache.bos_state = bos_state;
             cache.emit_arabic_counters = emit_arabic_counters;
             cache.active_ctx.clear();

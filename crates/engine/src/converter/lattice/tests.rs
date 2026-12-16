@@ -524,3 +524,219 @@ fn cube_pruning_finds_joint_two_word_kanji_switch() {
     let _ = std::fs::remove_file(dict_path);
     let _ = std::fs::remove_file(ctx_path);
 }
+
+#[test]
+fn cube_pruning_unequal_word_deltas_do_not_promote_hybrid() {
+    use crate::dict::{self, Dictionary, SourceEntry};
+    use std::io::{Seek, SeekFrom, Write};
+
+    // Unequal per-word cost deltas (視界=100, 努め=100 vs 司会=110, 務め=390):
+    // a uniform split (-151 each) would turn 司会 into -41 and promote the
+    // unscored hybrid "司会を努め" (cost 1200 + 59) over "司会を務め" (1200 + 198).
+    let entry = |reading: &str, surface: &str, cost| SourceEntry {
+        reading: reading.into(),
+        lid: 0,
+        rid: 0,
+        cost,
+        surface: surface.into(),
+    };
+    let mut dict_bytes = Vec::new();
+    dict::build(
+        &mut dict_bytes,
+        vec![
+            entry("あ", "あ", 100),
+            entry("しかい", "視界", 100),
+            entry("しかい", "司会", 110),
+            entry("を", "を", 100),
+            entry("つとめ", "努め", 100),
+            entry("つとめ", "務め", 390),
+        ],
+        &["名詞,一般,*,*,*,*,*".into()],
+        &[0i16],
+    )
+    .unwrap();
+    let pid = std::process::id();
+    let dict_path = std::env::temp_dir().join(format!("sweet-cube-unequal-{pid}.dict"));
+    let ctx_path = std::env::temp_dir().join(format!("sweet-cube-unequal-{pid}.ctx"));
+    std::fs::write(&dict_path, dict_bytes).unwrap();
+
+    const NGRAM_BYTES: usize = 8 + 4 * (65536 + (4 << 19) + (4 << 21) + (4 << 22));
+    const ID_BYTES: usize = 2 * (0xa000 - 0x4e00);
+    const PAIRS: usize = NGRAM_BYTES + 8 + ID_BYTES;
+    const FILE_BYTES: usize = PAIRS + 4096 * 4097 / 2;
+    let mut ctx_file = std::fs::File::create(&ctx_path).unwrap();
+    ctx_file.set_len(FILE_BYTES as u64).unwrap();
+    ctx_file.write_all(b"SWCTX001").unwrap();
+    ctx_file.seek(SeekFrom::Start(NGRAM_BYTES as u64)).unwrap();
+    ctx_file.write_all(b"SWPAIR01").unwrap();
+    let write_id = |f: &mut std::fs::File, ch: char, id: u16| {
+        let off = NGRAM_BYTES + 8 + 2 * (ch as usize - 0x4e00);
+        f.seek(SeekFrom::Start(off as u64)).unwrap();
+        f.write_all(&id.to_le_bytes()).unwrap();
+    };
+    write_id(&mut ctx_file, '司', 1);
+    write_id(&mut ctx_file, '務', 2);
+    ctx_file.seek(SeekFrom::Start((PAIRS + 1) as u64)).unwrap();
+    ctx_file.write_all(&[100u8]).unwrap();
+    drop(ctx_file);
+
+    let text = format!("{}しかいをつとめ", "あ".repeat(12));
+    let conv_plain = Converter::new(Dictionary::open(&dict_path).unwrap());
+    let plain = &conv_plain.convert(&text, &[], 1)[0];
+    assert!(plain.surface().ends_with("視界を努め"));
+    let plain_cost = plain.cost;
+
+    let conv_ctx = Converter::new(Dictionary::open(&dict_path).unwrap())
+        .with_context_stats(&ctx_path)
+        .unwrap();
+    let best = &conv_ctx.convert(&text, &[], 1)[0];
+    assert!(
+        best.surface().ends_with("司会を務め"),
+        "expected joint winner 司会を務め (not unscored hybrid), got {}",
+        best.surface()
+    );
+    assert_eq!(best.cost, plain_cost - 2);
+
+    // N-best must keep the joint winner #1 ahead of any hybrid or baseline.
+    let nbest = conv_ctx.convert(&text, &[], 4);
+    assert!(nbest[0].surface().ends_with("司会を務め"));
+    assert_eq!(nbest[0].cost, plain_cost - 2);
+    for cand in &nbest[1..] {
+        assert!(
+            cand.cost > nbest[0].cost,
+            "alternative {} (cost {}) must not beat joint winner (cost {})",
+            cand.surface(),
+            cand.cost,
+            nbest[0].cost
+        );
+    }
+
+    drop(conv_plain);
+    drop(conv_ctx);
+    let _ = std::fs::remove_file(dict_path);
+    let _ = std::fs::remove_file(ctx_path);
+}
+
+#[test]
+fn cube_pruning_preserves_kanji_history_across_kana_gap() {
+    use crate::dict::{self, Dictionary, SourceEntry};
+    use std::io::{Seek, SeekFrom, Write};
+
+    // With a 3-kana gap ("として") between "しかい" and "つとめ", both
+    // "視界として" and "司会として" share the same (rid, last3, last3_len).
+    // Beam deduplication must keep distinct kanji histories so Cube Pruning
+    // still discovers the joint "司会として務め" candidate.
+    let entry = |reading: &str, surface: &str, cost| SourceEntry {
+        reading: reading.into(),
+        lid: 0,
+        rid: 0,
+        cost,
+        surface: surface.into(),
+    };
+    let mut dict_bytes = Vec::new();
+    dict::build(
+        &mut dict_bytes,
+        vec![
+            entry("あ", "あ", 100),
+            entry("しかい", "視界", 100),
+            entry("しかい", "司会", 250),
+            entry("として", "として", 100),
+            entry("つとめ", "努め", 100),
+            entry("つとめ", "務め", 250),
+        ],
+        &["名詞,一般,*,*,*,*,*".into()],
+        &[0i16],
+    )
+    .unwrap();
+    let pid = std::process::id();
+    let dict_path = std::env::temp_dir().join(format!("sweet-cube-gap-{pid}.dict"));
+    let ctx_path = std::env::temp_dir().join(format!("sweet-cube-gap-{pid}.ctx"));
+    std::fs::write(&dict_path, dict_bytes).unwrap();
+
+    const NGRAM_BYTES: usize = 8 + 4 * (65536 + (4 << 19) + (4 << 21) + (4 << 22));
+    const ID_BYTES: usize = 2 * (0xa000 - 0x4e00);
+    const PAIRS: usize = NGRAM_BYTES + 8 + ID_BYTES;
+    const FILE_BYTES: usize = PAIRS + 4096 * 4097 / 2;
+    let mut ctx_file = std::fs::File::create(&ctx_path).unwrap();
+    ctx_file.set_len(FILE_BYTES as u64).unwrap();
+    ctx_file.write_all(b"SWCTX001").unwrap();
+    ctx_file.seek(SeekFrom::Start(NGRAM_BYTES as u64)).unwrap();
+    ctx_file.write_all(b"SWPAIR01").unwrap();
+    let write_id = |f: &mut std::fs::File, ch: char, id: u16| {
+        let off = NGRAM_BYTES + 8 + 2 * (ch as usize - 0x4e00);
+        f.seek(SeekFrom::Start(off as u64)).unwrap();
+        f.write_all(&id.to_le_bytes()).unwrap();
+    };
+    write_id(&mut ctx_file, '司', 1);
+    write_id(&mut ctx_file, '務', 2);
+    ctx_file.seek(SeekFrom::Start((PAIRS + 1) as u64)).unwrap();
+    ctx_file.write_all(&[100u8]).unwrap();
+    drop(ctx_file);
+
+    let text = format!("{}しかいとしてつとめ", "あ".repeat(12));
+    let conv_ctx = Converter::new(Dictionary::open(&dict_path).unwrap())
+        .with_context_stats(&ctx_path)
+        .unwrap();
+    let got = conv_ctx.convert(&text, &[], 1)[0].surface();
+    assert!(
+        got.ends_with("司会として務め"),
+        "expected Cube Pruning to preserve kanji history across 3-kana gap, got {got}"
+    );
+
+    drop(conv_ctx);
+    let _ = std::fs::remove_file(dict_path);
+    let _ = std::fs::remove_file(ctx_path);
+}
+
+#[test]
+fn incremental_cache_separates_distinct_dictionaries() {
+    use crate::dict::{self, Dictionary, SourceEntry};
+
+    let build_one = |path: &std::path::Path, surface: &str| {
+        let mut bytes = Vec::new();
+        dict::build(
+            &mut bytes,
+            vec![
+                SourceEntry {
+                    reading: "しかい".into(),
+                    lid: 0,
+                    rid: 0,
+                    cost: 100,
+                    surface: surface.into(),
+                },
+                SourceEntry {
+                    reading: "を".into(),
+                    lid: 0,
+                    rid: 0,
+                    cost: 100,
+                    surface: "を".into(),
+                },
+            ],
+            &["名詞,一般,*,*,*,*,*".into()],
+            &[0i16],
+        )
+        .unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let pid = std::process::id();
+    let path_a = std::env::temp_dir().join(format!("sweet-inc-id-a-{pid}.dict"));
+    let path_b = std::env::temp_dir().join(format!("sweet-inc-id-b-{pid}.dict"));
+    build_one(&path_a, "視界");
+    build_one(&path_b, "司会");
+
+    let dict_a = Dictionary::open(&path_a).unwrap();
+    let id_a = dict_a.identity();
+    let conv_a = Box::new(Converter::new(dict_a));
+    assert_eq!(conv_a.convert("しかい", &[], 1)[0].surface(), "視界");
+    drop(conv_a);
+
+    let dict_b = Dictionary::open(&path_b).unwrap();
+    let id_b = dict_b.identity();
+    assert_ne!(id_a, id_b);
+    let conv_b = Box::new(Converter::new(dict_b));
+    assert_eq!(conv_b.convert("しかいを", &[], 1)[0].surface(), "司会を");
+    drop(conv_b);
+
+    let _ = std::fs::remove_file(path_a);
+    let _ = std::fs::remove_file(path_b);
+}

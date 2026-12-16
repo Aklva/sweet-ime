@@ -22,6 +22,8 @@ const ALPHA_4GRAM: f32 = 240.0;
 const ALPHA_PAIR: f32 = 240.0;
 const MIN_JOINT_GAIN: f32 = 120.0;
 
+type CubeStateKey = (u16, [u16; 3], u8, [u16; CUBE_MAX_KANJI], u8);
+
 #[derive(Clone, Copy)]
 struct CubeHyp {
     score: f32,
@@ -214,7 +216,7 @@ impl Converter {
         let mut hyps_at: Vec<Vec<u32>> = vec![Vec::new(); len + 1];
         hyps_at[0].push(0);
 
-        let mut seen_state: HashSet<(u16, [u16; 3], u8)> = HashSet::with_capacity(CUBE_BEAM * 2);
+        let mut seen_state: HashSet<CubeStateKey> = HashSet::with_capacity(CUBE_BEAM * 2);
         let mut kept: Vec<u32> = Vec::with_capacity(CUBE_BEAM);
         let mut pq: BinaryHeap<CubeItem> = BinaryHeap::with_capacity(CUBE_MAX_POPS * 2);
         let mut visited: HashSet<(usize, usize)> = HashSet::with_capacity(CUBE_MAX_POPS * 2);
@@ -232,7 +234,7 @@ impl Converter {
             kept.clear();
             for hid in in_hyps {
                 let h = &arena[hid as usize];
-                if seen_state.insert((h.rid, h.last3, h.last3_len)) {
+                if seen_state.insert((h.rid, h.last3, h.last3_len, h.kanji, h.kanji_len)) {
                     kept.push(hid);
                     if kept.len() >= CUBE_BEAM {
                         break;
@@ -463,20 +465,134 @@ impl Converter {
         if cur_win < cur_weigh {
             return;
         }
-        let needed = cur_win.saturating_sub(cur_weigh).saturating_add(1);
-        let diff_nodes: Vec<u32> = winner
+        // Align `weigh_path` and `winner` into minimal common-boundary differing
+        // spans so each span receives only the reduction needed for its own
+        // local cost gap, avoiding over-subsidizing cheap words into unscored
+        // hybrids.
+        let mut wi = 0usize;
+        let mut ui = 0usize;
+        let mut prev_w_rid = bos_rid;
+        let mut prev_u_rid = bos_rid;
+        let mut adjustments: Vec<(u32, i32)> = Vec::new();
+        while wi < weigh_path.len() || ui < winner.len() {
+            if wi < weigh_path.len() && ui < winner.len() && weigh_path[wi] == winner[ui] {
+                let rid = lat.nodes[weigh_path[wi] as usize].rid;
+                prev_w_rid = rid;
+                prev_u_rid = rid;
+                wi += 1;
+                ui += 1;
+                continue;
+            }
+            let w_start = wi;
+            let u_start = ui;
+            let mut w_end = if wi < weigh_path.len() {
+                let e = lat.nodes[weigh_path[wi] as usize].end;
+                wi += 1;
+                e
+            } else {
+                len
+            };
+            let mut u_end = if ui < winner.len() {
+                let e = lat.nodes[winner[ui] as usize].end;
+                ui += 1;
+                e
+            } else {
+                len
+            };
+            while w_end != u_end {
+                if w_end < u_end {
+                    if wi >= weigh_path.len() {
+                        return;
+                    }
+                    w_end = lat.nodes[weigh_path[wi] as usize].end;
+                    wi += 1;
+                } else {
+                    if ui >= winner.len() {
+                        return;
+                    }
+                    u_end = lat.nodes[winner[ui] as usize].end;
+                    ui += 1;
+                }
+            }
+            let next_w_lid = weigh_path
+                .get(wi)
+                .map_or(0, |&id| lat.nodes[id as usize].lid);
+            let next_u_lid = winner.get(ui).map_or(0, |&id| lat.nodes[id as usize].lid);
+            let include_out = (wi == weigh_path.len() && ui == winner.len())
+                || (wi < weigh_path.len() && ui < winner.len() && weigh_path[wi] == winner[ui]);
+
+            let mut c_weigh = 0i32;
+            let mut rid = prev_w_rid;
+            for &id in &weigh_path[w_start..wi] {
+                let nd = &lat.nodes[id as usize];
+                c_weigh = c_weigh
+                    .saturating_add(self.dict.connection(rid, nd.lid))
+                    .saturating_add(nd.wcost);
+                rid = nd.rid;
+            }
+            prev_w_rid = rid;
+            if include_out {
+                c_weigh = c_weigh.saturating_add(self.dict.connection(rid, next_w_lid));
+            }
+
+            let mut c_win = 0i32;
+            let mut rid = prev_u_rid;
+            for &id in &winner[u_start..ui] {
+                let nd = &lat.nodes[id as usize];
+                c_win = c_win
+                    .saturating_add(self.dict.connection(rid, nd.lid))
+                    .saturating_add(nd.wcost);
+                rid = nd.rid;
+            }
+            prev_u_rid = rid;
+            if include_out {
+                c_win = c_win.saturating_add(self.dict.connection(rid, next_u_lid));
+            }
+
+            let gap = c_win.saturating_sub(c_weigh);
+            if gap >= 0 {
+                let span_need = gap.saturating_add(1);
+                let win_seg = &winner[u_start..ui];
+                if win_seg.is_empty() {
+                    return;
+                }
+                let k = win_seg.len() as i32;
+                let base = span_need / k;
+                let rem = span_need % k;
+                for (idx, &id) in win_seg.iter().enumerate() {
+                    let delta = base + i32::from((idx as i32) < rem);
+                    if delta > 0 {
+                        adjustments.push((id, delta));
+                    }
+                }
+            }
+        }
+        let total_delta: i32 = adjustments
             .iter()
-            .copied()
-            .filter(|id| !weigh_path.contains(id))
-            .collect();
-        if diff_nodes.is_empty() || needed > CUBE_WINDOW.saturating_mul(diff_nodes.len() as i32) {
+            .fold(0i32, |acc, &(_, d)| acc.saturating_add(d));
+        if adjustments.is_empty()
+            || total_delta > CUBE_WINDOW.saturating_mul(adjustments.len() as i32)
+        {
             return;
         }
-        let per_node = (needed / diff_nodes.len() as i32) + 1;
-        for id in diff_nodes {
+        let mut saved: Vec<(u32, i32)> = Vec::with_capacity(adjustments.len());
+        let mut min_start = usize::MAX;
+        for &(id, delta) in &adjustments {
             let nd = &mut lat.nodes[id as usize];
-            nd.wcost = nd.wcost.saturating_sub(per_node);
-            lat.dirty_from = lat.dirty_from.min(nd.start);
+            saved.push((id, nd.wcost));
+            nd.wcost = nd.wcost.saturating_sub(delta);
+            min_start = min_start.min(nd.start);
+        }
+        lat.dirty_from = lat.dirty_from.min(min_start);
+        self.viterbi(lat);
+        // Keep the refinement only if Viterbi actually selects `winner`;
+        // otherwise revert so an unscored hybrid can never win.
+        if self.best_path(lat).as_deref() != Some(winner.as_slice()) {
+            for &(id, old_wcost) in &saved {
+                lat.nodes[id as usize].wcost = old_wcost;
+            }
+            lat.dirty_from = lat.dirty_from.min(min_start);
+            self.viterbi(lat);
         }
     }
 }
