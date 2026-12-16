@@ -11,6 +11,8 @@ use super::{Converter, Word};
 
 mod context;
 mod convert;
+mod cube;
+mod incremental;
 mod phrases;
 #[cfg(test)]
 mod tests;
@@ -67,16 +69,51 @@ impl<'a> Node<'a> {
 
 const MAX_CACHED_NODES: usize = 1024;
 
+// Dictionary nodes with the same start form one contiguous run. Only
+// additional words appended after the dictionary pass need linked storage.
+#[derive(Clone, Copy)]
+struct Starts {
+    first: u32,
+    limit: u32,
+    extra: u32,
+}
+
+impl Starts {
+    fn run(first: u32, limit: u32) -> Self {
+        Self {
+            first,
+            limit,
+            extra: NONE,
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.limit == self.first && self.extra == NONE
+    }
+
+    // Preserve reverse insertion order for equal-cost spellings.
+    #[inline]
+    fn ids(self, extras: &[(u32, u32)]) -> impl Iterator<Item = u32> {
+        let mut next = self.extra;
+        std::iter::from_fn(move || {
+            let &(id, link) = extras.get(next as usize)?;
+            next = link;
+            Some(id)
+        })
+        .chain((self.first..self.limit).rev())
+    }
+}
+
 struct Lattice<'a> {
     /// First byte offset whose outgoing nodes need their best costs recomputed.
     dirty_from: usize,
     nodes: Vec<Node<'a>>,
-    /// Intrusive singly-linked lists of node indices ending/starting at each byte position
+    /// Intrusive singly-linked lists of node indices ending at each byte position
     /// (stored in reverse insertion order).
     end_head: Vec<u32>,
     end_next: Vec<u32>,
-    begin_head: Vec<u32>,
-    begin_next: Vec<u32>,
+    begin_head: Vec<Starts>,
+    extra_links: Vec<(u32, u32)>,
 }
 
 impl Lattice<'_> {
@@ -117,7 +154,7 @@ impl Drop for Lattice<'_> {
         let end_head = std::mem::take(&mut self.end_head);
         let end_next = std::mem::take(&mut self.end_next);
         let begin_head = std::mem::take(&mut self.begin_head);
-        let begin_next = std::mem::take(&mut self.begin_next);
+        let extra_links = std::mem::take(&mut self.extra_links);
         let _ = VITERBI_SCRATCH.try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
                 if self.nodes.capacity() <= MAX_CACHED_NODES
@@ -145,10 +182,10 @@ impl Drop for Lattice<'_> {
                 {
                     scratch.lat_begin_head = begin_head;
                 }
-                if begin_next.capacity() <= 4096
-                    && begin_next.capacity() > scratch.lat_begin_next.capacity()
+                if extra_links.capacity() <= 4096
+                    && extra_links.capacity() > scratch.lat_extra_links.capacity()
                 {
-                    scratch.lat_begin_next = begin_next;
+                    scratch.lat_extra_links = extra_links;
                 }
             }
         });
@@ -345,11 +382,12 @@ struct ViterbiScratch {
     cost_predecessors: Vec<(u16, i32)>,
     successors: Vec<u16>,
     cost_lattice: CostLattice,
+    live_cache: incremental::LivePrefixCache,
     lat_nodes: Vec<Node<'static>>,
     lat_end_head: Vec<u32>,
     lat_end_next: Vec<u32>,
-    lat_begin_head: Vec<u32>,
-    lat_begin_next: Vec<u32>,
+    lat_begin_head: Vec<Starts>,
+    lat_extra_links: Vec<(u32, u32)>,
     astar_arena: Vec<(u32, u32)>,
     deferred: Vec<Reverse<i64>>,
     astar_heap: BinaryHeap<Reverse<i64>>,
@@ -366,11 +404,12 @@ impl ViterbiScratch {
             cost_predecessors: Vec::new(),
             successors: Vec::new(),
             cost_lattice: CostLattice::default(),
+            live_cache: incremental::LivePrefixCache::default(),
             lat_nodes: Vec::new(),
             lat_end_head: Vec::new(),
             lat_end_next: Vec::new(),
             lat_begin_head: Vec::new(),
-            lat_begin_next: Vec::new(),
+            lat_extra_links: Vec::new(),
             astar_arena: Vec::new(),
             deferred: Vec::new(),
             astar_heap: BinaryHeap::new(),
@@ -422,6 +461,7 @@ impl ViterbiScratch {
             self.cost_lattice.begin_head.clear();
             self.cost_lattice.begin_head.shrink_to(256);
         }
+        self.live_cache.trim();
     }
 
     fn prepare(&mut self, pos_count: usize, span: usize) -> u32 {
@@ -567,83 +607,12 @@ impl Converter {
         extras: &'a [Extra],
         left_context: &str,
     ) -> Lattice<'a> {
-        let (bos_rid, penalize_bos_particle, penalize_bos_aux) =
-            self.context_bos_state(left_context);
-        let len = text.len();
-        let cap = (len * 4).max(32);
-        let (mut nodes, mut end_head, mut end_next, mut begin_head, mut begin_next) =
-            with_viterbi_scratch(|scratch| {
-                (
-                    std::mem::take(&mut scratch.lat_nodes),
-                    std::mem::take(&mut scratch.lat_end_head),
-                    std::mem::take(&mut scratch.lat_end_next),
-                    std::mem::take(&mut scratch.lat_begin_head),
-                    std::mem::take(&mut scratch.lat_begin_next),
-                )
-            });
-        end_head.clear();
-        end_head.resize(len + 1, NONE);
-        end_next.clear();
-        end_next.reserve(cap);
-        begin_head.clear();
-        begin_head.resize(len + 1, NONE);
-        begin_next.clear();
-        begin_next.reserve(cap);
-        // Round small allocations so doubling stays within the reuse limit.
-        nodes.reserve(if cap <= MAX_CACHED_NODES {
-            cap.next_power_of_two()
-        } else {
-            cap
-        });
-        let mut lat = Lattice {
-            dirty_from: 0,
-            nodes,
-            end_head,
-            end_next,
-            begin_head,
-            begin_next,
-        };
-        let push = |lat: &mut Lattice<'a>, n: Node<'a>| {
-            let id = lat.nodes.len() as u32;
-            lat.end_next.push(lat.end_head[n.end]);
-            lat.end_head[n.end] = id;
-            lat.begin_next.push(lat.begin_head[n.start]);
-            lat.begin_head[n.start] = id;
-            lat.nodes.push(n);
-        };
-        // BOS / EOS
-        lat.nodes.push(Node {
-            start: 0,
-            end: 0,
-            lid: 0,
-            rid: bos_rid,
-            wcost: 0,
-            surface_bytes: b"",
-            best: 0,
-            best_prev: NONE,
-            origin: None,
-        });
-        lat.end_next.push(NONE);
-        lat.end_head[0] = BOS;
-        lat.begin_next.push(NONE);
-        lat.nodes.push(Node {
-            start: len,
-            end: len,
-            lid: 0,
-            rid: 0,
-            wcost: 0,
-            surface_bytes: b"",
-            best: i32::MAX,
-            best_prev: NONE,
-            origin: None,
-        });
-        lat.end_next.push(NONE);
-        lat.begin_next.push(NONE);
+        self.build_for_search(text, boundaries, extras, left_context, false)
+    }
 
-        let crosses = |s: usize, e: usize| boundaries.iter().any(|&b| s < b && b < e);
-        let unk = self.dict.unknown_id();
-        let is_shi_input = text == "し";
-        let penalize_final_ka_suffix = len >= 9 && text.ends_with('か') && {
+    pub(super) fn should_penalize_final_ka_suffix(&self, text: &str) -> bool {
+        let len = text.len();
+        len >= 9 && text.ends_with('か') && {
             let stem = &text[..len - 'か'.len_utf8()];
             let has_lexical_ka = self
                 .dict
@@ -663,8 +632,112 @@ impl Converter {
                 }
                 min_keiyodoshi < i16::MAX && min_other > min_keiyodoshi.saturating_add(400)
             }
-        };
+        }
+    }
 
+    pub(super) fn active_context_stats(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+    ) -> Option<&super::context_stats::ContextStats> {
+        self.stats.as_deref().filter(|_| {
+            if !boundaries.is_empty() || text.len() > 1024 {
+                return false;
+            }
+            let min_chars = if active_context_line(left_context).trim().is_empty() {
+                16
+            } else {
+                8
+            };
+            text.chars().nth(min_chars - 1).is_some()
+        })
+    }
+
+    fn build_for_search<'a>(
+        &'a self,
+        text: &'a str,
+        boundaries: &[usize],
+        extras: &'a [Extra],
+        left_context: &str,
+        single: bool,
+    ) -> Lattice<'a> {
+        let (bos_rid, penalize_bos_particle, penalize_bos_aux) =
+            self.context_bos_state(left_context);
+        let len = text.len();
+        let cap = (len * 4).max(32);
+        let (mut nodes, mut end_head, mut end_next, mut begin_head, mut extra_links) =
+            with_viterbi_scratch(|scratch| {
+                (
+                    std::mem::take(&mut scratch.lat_nodes),
+                    std::mem::take(&mut scratch.lat_end_head),
+                    std::mem::take(&mut scratch.lat_end_next),
+                    std::mem::take(&mut scratch.lat_begin_head),
+                    std::mem::take(&mut scratch.lat_extra_links),
+                )
+            });
+        end_head.clear();
+        end_head.resize(len + 1, NONE);
+        end_next.clear();
+        end_next.reserve(cap);
+        begin_head.clear();
+        begin_head.resize(len + 1, Starts::run(0, 0));
+        extra_links.clear();
+        // Round small allocations so doubling stays within the reuse limit.
+        nodes.reserve(if cap <= MAX_CACHED_NODES {
+            cap.next_power_of_two()
+        } else {
+            cap
+        });
+        let mut lat = Lattice {
+            dirty_from: 0,
+            nodes,
+            end_head,
+            end_next,
+            begin_head,
+            extra_links,
+        };
+        let push = |lat: &mut Lattice<'a>, n: Node<'a>| {
+            let id = lat.nodes.len() as u32;
+            lat.end_next.push(lat.end_head[n.end]);
+            lat.end_head[n.end] = id;
+            lat.nodes.push(n);
+        };
+        // BOS / EOS
+        lat.nodes.push(Node {
+            start: 0,
+            end: 0,
+            lid: 0,
+            rid: bos_rid,
+            wcost: 0,
+            surface_bytes: b"",
+            best: 0,
+            best_prev: NONE,
+            origin: None,
+        });
+        lat.end_next.push(NONE);
+        lat.end_head[0] = BOS;
+        lat.nodes.push(Node {
+            start: len,
+            end: len,
+            lid: 0,
+            rid: 0,
+            wcost: 0,
+            surface_bytes: b"",
+            best: i32::MAX,
+            best_prev: NONE,
+            origin: None,
+        });
+        lat.end_next.push(NONE);
+
+        let crosses = |s: usize, e: usize| boundaries.iter().any(|&b| s < b && b < e);
+        let unk = self.dict.unknown_id();
+        let is_shi_input = text == "し";
+        let penalize_final_ka_suffix = self.should_penalize_final_ka_suffix(text);
+
+        // Context rescoring needs all spellings. Determine eligibility
+        // before generating any nodes, including short live compositions.
+        let stats = self.active_context_stats(text, boundaries, left_context);
         let mut seen_counters: Vec<(usize, &'static str)> = Vec::new();
         let trailing_vowel_start = text
             .chars()
@@ -674,6 +747,7 @@ impl Converter {
         let emit_arabic_counters = self.number_pos.is_some();
         let mut pos = 0;
         while pos < len {
+            let first = lat.nodes.len() as u32;
             let rest = &text[pos..];
             let c = rest.chars().next().unwrap();
             if !is_kana(c) {
@@ -714,6 +788,7 @@ impl Converter {
                         origin: None,
                     },
                 );
+                lat.begin_head[pos] = Starts::run(first, first + 1);
                 // Keep the literal run as a fallback, but also allow a
                 // recognized spelling to connect to punctuation inside it
                 // (the c and 、 of "anthropic," share a non-kana run).
@@ -757,9 +832,14 @@ impl Converter {
             };
             // Check the reading once here instead of scanning the collocation
             // rules for each dictionary entry at an unrelated position.
+            let before = if pos == 0 {
+                active_context_line(left_context)
+            } else {
+                &text[..pos]
+            };
             let has_context_rule = match c {
                 'え' => rest.starts_with("えん"),
-                'お' => true,
+                'お' => before.ends_with('を'),
                 'か' => {
                     rest.starts_with("かみ")
                         || rest.starts_with("かぜ")
@@ -774,7 +854,11 @@ impl Converter {
                         || rest.starts_with("いじょう")
                         || rest.starts_with("いち")
                 }
-                'き' => true,
+                'き' => {
+                    before.ends_with(['が', 'も', 'は', 'を'])
+                        || rest.starts_with("きかい")
+                        || rest.starts_with("きょうかい")
+                }
                 'ま' => rest.starts_with("まんしゃ"),
                 'こ' => rest.starts_with("こうざ") || rest.starts_with("こたえ"),
                 'し' => {
@@ -790,10 +874,26 @@ impl Converter {
                 'け' => rest.starts_with("けんとう"),
                 'ほ' => rest.starts_with("ほうてい"),
                 'も' => rest.starts_with("もと"),
-                'ふ' | 'や' | 'と' | 'じ' => true,
+                'ふ' | 'や' => before.ends_with('が'),
+                'と' => before.ends_with('を'),
+                'じ' => {
+                    before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ")
+                }
                 _ => false,
             };
-            self.dict.common_prefix_lazy(rest, |l, e| {
+            // Only collapse spellings when every surface with the same POS
+            // receives the same adjustment. Context rescoring needs all paths.
+            let compact = single
+                && stats.is_none()
+                && !has_context_rule
+                && !is_shi_input
+                && !repeated_vowel
+                && ka_suffix_penalty == 0
+                && !(pos == 0
+                    && penalize_bos_particle
+                    && bos_particle_penalty(&rest[..cl], text, &rest[..cl], PosClass::Functional)
+                        != 0);
+            let emit = |l: usize, e: crate::dict::LazyEntry<'a>| {
                 if !boundaries.is_empty() && crosses(pos, pos + l) {
                     return;
                 }
@@ -885,7 +985,9 @@ impl Converter {
                         );
                     }
                 }
-            });
+            };
+            self.dict
+                .common_prefix_indexed(rest, compact.then_some(&self.kana_index), emit);
             // Always allow a single-character fallback to keep the lattice connected.
             push(
                 &mut lat,
@@ -901,10 +1003,15 @@ impl Converter {
                     origin: None,
                 },
             );
+            lat.begin_head[pos] = Starts::run(first, lat.nodes.len() as u32);
             pos += cl;
         }
         for x in extras {
             if x.end > x.start && !crosses(x.start, x.end) {
+                let starts = &mut lat.begin_head[x.start];
+                let link = lat.extra_links.len() as u32;
+                lat.extra_links.push((lat.nodes.len() as u32, starts.extra));
+                starts.extra = link;
                 push(
                     &mut lat,
                     Node {
@@ -931,21 +1038,9 @@ impl Converter {
                 );
             }
         }
-        lat.begin_next[EOS as usize] = lat.begin_head[len];
-        lat.begin_head[len] = EOS;
-        if let Some(stats) = &self.stats
-            && boundaries.is_empty()
-            && text.len() <= 1024
-        {
-            // Require enough evidence on either side of a replacement.
-            let min_chars = if active_context_line(left_context).trim().is_empty() {
-                16
-            } else {
-                8
-            };
-            if text.chars().nth(min_chars - 1).is_some() {
-                self.weigh_context(&mut lat, stats, left_context);
-            }
+        lat.begin_head[len] = Starts::run(EOS, EOS + 1);
+        if let Some(stats) = stats {
+            self.weigh_context(&mut lat, stats, left_context);
         }
         lat
     }
@@ -976,6 +1071,9 @@ impl Converter {
         }
         let mut line = Vec::new();
         let mut offsets = Vec::new();
+        let orig_wcosts: Vec<i32> = lat.nodes.iter().map(|n| n.wcost).collect();
+        let orig_best: Vec<i32> = lat.nodes.iter().map(|n| n.best).collect();
+        let orig_eos_best = lat.nodes[EOS as usize].best;
         let context = active_context_line(left);
         let from = context.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
         append(&mut line, &context[from..]);
@@ -1078,6 +1176,18 @@ impl Converter {
             node.wcost = node.wcost.saturating_sub(gain);
             lat.dirty_from = lat.dirty_from.min(node.start);
         }
+        self.viterbi(lat);
+        if let Some(weigh_path) = self.best_path(lat) {
+            self.cube_refine_context(
+                lat,
+                &orig_wcosts,
+                &orig_best,
+                orig_eos_best,
+                stats,
+                left,
+                &weigh_path,
+            );
+        }
     }
 
     fn viterbi(&self, lat: &mut Lattice<'_>) {
@@ -1104,7 +1214,7 @@ impl Converter {
             ..
         } = scratch;
         for pos in lat.dirty_from..=len {
-            if lat.begin_head[pos] == NONE || lat.end_head[pos] == NONE {
+            if lat.begin_head[pos].is_empty() || lat.end_head[pos] == NONE {
                 continue;
             }
             let tag = first_tag + pos as u32;
@@ -1136,8 +1246,7 @@ impl Converter {
                 && let Some(row) = self.dict.connection_row_le(rid)
             {
                 // With one incoming POS, each node can read the row directly.
-                let mut id = lat.begin_head[pos];
-                while id != NONE {
+                for id in lat.begin_head[pos].ids(&lat.extra_links) {
                     let node = &mut lat.nodes[id as usize];
                     let best = cost.saturating_add(i32::from(row[node.lid as usize]));
                     node.best = if best == i32::MAX {
@@ -1146,22 +1255,19 @@ impl Converter {
                         best.saturating_add(node.wcost)
                     };
                     node.best_prev = prev_id;
-                    id = lat.begin_next[id as usize];
                 }
                 continue;
             }
             // Collect unique successor left-POS ids so we can stream each
             // predecessor's contiguous connection-matrix row once.
             successors.clear();
-            let mut id = lat.begin_head[pos];
-            while id != NONE {
+            for id in lat.begin_head[pos].ids(&lat.extra_links) {
                 let lid = lat.nodes[id as usize].lid;
                 let entry = &mut incoming[lid as usize];
                 if entry.0 != tag {
                     *entry = (tag, i32::MAX, NONE);
                     successors.push(lid);
                 }
-                id = lat.begin_next[id as usize];
             }
             for &(rid, cost, prev_id) in predecessors.iter() {
                 if let Some(row) = self.dict.connection_row_le(rid) {
@@ -1184,8 +1290,7 @@ impl Converter {
                     }
                 }
             }
-            let mut id = lat.begin_head[pos];
-            while id != NONE {
+            for id in lat.begin_head[pos].ids(&lat.extra_links) {
                 let node = &mut lat.nodes[id as usize];
                 let (_, best, prev_id) = incoming[node.lid as usize];
                 node.best = if best == i32::MAX {
@@ -1194,7 +1299,6 @@ impl Converter {
                     best.saturating_add(node.wcost)
                 };
                 node.best_prev = prev_id;
-                id = lat.begin_next[id as usize];
             }
         }
     }

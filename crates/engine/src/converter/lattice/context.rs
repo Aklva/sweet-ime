@@ -172,7 +172,8 @@ pub(super) fn context_bonus(
         }
         '漢' if surface == "漢字"
             && reading == "かんじ"
-            && (after.starts_with("のよみ")
+            && (after.starts_with("へんかん")
+                || after.starts_with("のよみ")
                 || after.starts_with("をけんさく")
                 || after.starts_with("をかく")
                 || after.starts_with("をおぼ")
@@ -293,7 +294,10 @@ pub(super) fn context_bonus(
         }
         '精' if reading == "せいど"
             && surface == "精度"
-            && (after.starts_with("をたか")
+            && (prev_ends("へんかんの", "変換の")
+                || prev_ends("にんしきの", "認識の")
+                || prev_ends("にゅうりょくの", "入力の")
+                || after.starts_with("をたか")
                 || after.starts_with("をあげ")
                 || after.starts_with("があが")
                 || after.starts_with("がたか")

@@ -98,6 +98,58 @@ impl ContextStats {
         u16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]) as usize
     }
 
+    #[inline]
+    pub(super) fn kanji_id(&self, c: u16) -> u16 {
+        self.id(c) as u16
+    }
+
+    /// Combine the strongest association with the aggregate of weaker ones
+    /// over pre-extracted non-zero kanji IDs.
+    pub(super) fn connection_ids(&self, word_kanji: &[u16], ctx_kanji: &[u16]) -> f32 {
+        if word_kanji.is_empty() || ctx_kanji.is_empty() {
+            return 0.0;
+        }
+        let mut score = 0.0;
+        let mut n = 0;
+        for &a_u16 in word_kanji {
+            let a = a_u16 as usize;
+            if a == 0 {
+                continue;
+            }
+            let mut best = 0.0f32;
+            let mut sum = 0.0;
+            let mut m = 0;
+            for &b_u16 in ctx_kanji {
+                let b = b_u16 as usize;
+                if b == 0 {
+                    continue;
+                }
+                let high = a.max(b);
+                let idx = PAIRS + high * (high - 1) / 2 + a.min(b) - 1;
+                let lift = self.bytes[idx] as i8 as f32 / 20.0;
+                best = best.max(lift);
+                sum += lift;
+                m += 1;
+            }
+            if m > 0 {
+                score += best + sum / (m as f32).sqrt();
+                n += 1;
+            }
+        }
+        1.5 * score / (n.max(1) as f32).sqrt()
+    }
+
+    /// Incremental 4-gram score for appending `word` after up to 3 preceding
+    /// UTF-16 code units `hist3`, without heap allocation.
+    pub(super) fn score_step(&self, hist3: &[u16], word: &[u16]) -> f32 {
+        let mut buf = [0u16; 64];
+        let hlen = hist3.len().min(3);
+        buf[..hlen].copy_from_slice(&hist3[hist3.len() - hlen..]);
+        let wlen = word.len().min(buf.len() - hlen);
+        buf[hlen..hlen + wlen].copy_from_slice(&word[..wlen]);
+        self.score(&buf[..hlen + wlen], hlen)
+    }
+
     /// Combine the strongest association with the aggregate of weaker ones.
     pub(super) fn connection(&self, word: &[u16], context: &[u16]) -> f32 {
         let mut score = 0.0;
