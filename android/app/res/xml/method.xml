@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- A change of mobile network (mcc, mnc) does not change the keys, so it
-     keeps the text being typed instead of restarting the input (Android 13+). -->
+     keeps the text being typed instead of restarting the input. Android 12
+     (API 31) and later honor this; Android 10 and 11 still restart. -->
 <input-method xmlns:android="http://schemas.android.com/apk/res/android"
     android:settingsActivity="io.github.sweetime.SettingsActivity"
     android:configChanges="mcc|mnc">
