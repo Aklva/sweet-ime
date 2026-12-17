@@ -468,8 +468,10 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 // view. After a rotation (portrait, landscape with the keys
                 // hidden, portrait) no second pass follows, so the window
                 // keeps the height without the padding and the IME's own bar
-                // covers the bottom row. Lay out again to resize it.
-                v.post(v::requestLayout);
+                // covers the bottom row. Lay out again to resize it. The
+                // floating candidates for a hardware keyboard hide the keys
+                // and need no extra pass while the window opens and closes.
+                if (v.getVisibility() == View.VISIBLE) v.post(v::requestLayout);
             }
             return insets;
         });
