@@ -461,7 +461,16 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         // Keep the keys above the navigation bar (edge to edge since Android 15).
         root.setOnApplyWindowInsetsListener((v, insets) -> {
-            v.setPadding(0, 0, 0, bottomInset(insets));
+            int inset = bottomInset(insets);
+            if (v.getPaddingBottom() != inset) {
+                v.setPadding(0, 0, 0, inset);
+                // The insets arrive after the first measure of a new input
+                // view. After a rotation (portrait, landscape with the keys
+                // hidden, portrait) no second pass follows, so the window
+                // keeps the height without the padding and the IME's own bar
+                // covers the bottom row. Lay out again to resize it.
+                v.post(v::requestLayout);
+            }
             return insets;
         });
         FrameLayout host = new FrameLayout(this);
