@@ -596,6 +596,10 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             floatingShowRequested = false;
             return true;
         }
+        // Android can deliver the show for this IME's own request twice.
+        // Leaving the floating list here would bring up the soft keys and
+        // keep the window open after the text is committed.
+        if (hardwareCandidates && isInputViewShown()) return true;
         if (!softKeysShown()) return true;
         // The soft keys can show again (the field was tapped after Back, or
         // the hardware keyboard was disconnected): leave the floating list.
