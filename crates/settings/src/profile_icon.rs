@@ -102,18 +102,23 @@ fn read_limited(path: &Path) -> Result<Vec<u8>, String> {
 
 /// Registers both TSF DLLs again so the profile picks up the icon file.
 fn register(dir: &Path) -> Result<(), String> {
-    let windows = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    // The folders come from the system, not `SystemRoot`, which each user
+    // can override for this elevated process.
     for (regsvr32, dll) in [
-        (r"System32\regsvr32.exe", r"x64\sweet_tsf.dll"),
-        (r"SysWOW64\regsvr32.exe", r"x86\sweet_tsf.dll"),
+        (
+            crate::system::windows_system_exe("regsvr32.exe"),
+            r"x64\sweet_tsf.dll",
+        ),
+        (
+            crate::system::windows_dir_exe(r"SysWOW64\regsvr32.exe"),
+            r"x86\sweet_tsf.dll",
+        ),
     ] {
         let dll = dir.join(dll);
         if !dll.is_file() {
             continue;
         }
-        let status = Command::new(windows.join(regsvr32))
+        let status = Command::new(regsvr32)
             .arg("/s")
             .arg(&dll)
             .creation_flags(CREATE_NO_WINDOW)

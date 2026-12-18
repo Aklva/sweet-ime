@@ -777,7 +777,7 @@ pub fn stop_stale_core(target: &Path) {
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-        if CORE_EXES.iter().any(|exe| name.eq_ignore_ascii_case(exe))
+        if is_core_process_name(&name)
             && let Ok(process) = unsafe {
                 OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
@@ -830,6 +830,17 @@ fn is_stale_core_image(image: &Path, target: &Path) -> bool {
         && CORE_EXES
             .iter()
             .any(|exe| name.starts_with(&format!("{exe}.")))
+}
+
+/// True for a Toolhelp process name that may be a core. Windows may report
+/// a renamed image by its `.old` name or its original one, so this only
+/// checks the stem; the full image path decides.
+fn is_core_process_name(name: &str) -> bool {
+    CORE_EXES.iter().any(|exe| {
+        let stem = exe.trim_end_matches(".exe");
+        name.get(..stem.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(stem))
+    })
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -1387,6 +1398,17 @@ mod tests {
         assert!(!stale(r"C:\Program Files\SweetIME\sweet-core-broker.exe"));
         assert!(!stale(r"C:\Program Files\SweetIME\sweet_tsf.dll.1.0.old"));
         assert!(!stale(r"C:\Other\sweet-core-broker.exe.1.0.old"));
+    }
+
+    #[test]
+    fn core_process_names_include_renamed_images() {
+        assert!(is_core_process_name("sweet-core-broker.exe"));
+        assert!(is_core_process_name("SWEET-CORE-SERVER.EXE"));
+        assert!(is_core_process_name(
+            "sweet-core-broker.exe.1797593628043.0.old"
+        ));
+        assert!(!is_core_process_name("sweet-settings.exe"));
+        assert!(!is_core_process_name("sweet-core"));
     }
 
     #[test]
