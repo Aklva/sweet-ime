@@ -40,6 +40,96 @@ pub(super) fn context_bonus(
         return 0;
     };
     match first {
+        // Distinguish laundry from making a selection using weather
+        // and household context on the current line.
+        '洗' if surface == "洗濯"
+            && reading == "せんたく"
+            && (prev_ends("てんきがいいから", "天気がいいから")
+                || prev_ends("てんきがいいので", "天気がいいので")
+                || prev_ends("てんきがよいので", "天気が良いので")
+                || prev_ends("てんきがよくて", "天気が良くて")
+                || prev_ends("はれたので", "晴れたので")
+                || prev_ends("ふくを", "服を")
+                || prev_ends("たおるを", "タオルを")
+                || prev_ends("しゃつを", "シャツを")) =>
+        {
+            2600
+        }
+        '山' if surface == "山"
+            && reading == "やま"
+            && after.starts_with('は')
+            && (prev_ends("たかい", "高い")
+                || prev_ends("いちの", "一の")
+                || prev_ends("のぼった", "登った")
+                || prev_ends("ゆきの", "雪の")) =>
+        {
+            1800
+        }
+        '代' if surface == "代"
+            && reading == "だい"
+            && (prev_ends("びよういん", "美容院")
+                || prev_ends("びょういん", "病院")
+                || prev_ends("くりーにんぐ", "クリーニング")
+                || prev_ends("たくしー", "タクシー")
+                || prev_ends("がそりん", "ガソリン")
+                || prev_ends("でんき", "電気")) =>
+        {
+            2400
+        }
+        '方' if surface == "方"
+            && reading == "ほう"
+            && (prev_ends("こっちの", "")
+                || prev_ends("そっちの", "")
+                || prev_ends("あっちの", "")
+                || prev_ends("どっちの", "")) =>
+        {
+            1500
+        }
+        'お' if surface == "お酢"
+            && reading == "おす"
+            && (prev_ends("さとうと", "砂糖と")
+                || prev_ends("しおと", "塩と")
+                || prev_ends("しょうゆと", "醤油と")
+                || prev_ends("みりんと", "味醂と")) =>
+        {
+            2800
+        }
+        '臭' if surface.starts_with("臭っ")
+            && reading.starts_with("におっ")
+            && (prev_ends("くんくん", "クンクン") || prev_ends("ぷーんと", "プーンと")) =>
+        {
+            3000
+        }
+        '念' if surface == "念"
+            && reading == "ねん"
+            && after.starts_with("のため")
+            && (before.is_empty() && ctx.is_empty() || prev_ends("、", "")) =>
+        {
+            3000
+        }
+        '立' if surface == "立ち" && reading == "たち" && after.starts_with("きえ") => 2400,
+        '棚' if surface == "棚"
+            && reading == "たな"
+            && after.is_empty()
+            && before.is_empty()
+            && ctx.is_empty() =>
+        {
+            1900
+        }
+        '行' if surface == "行か"
+            && reading == "いか"
+            && after.starts_with("なけれ")
+            && (before.is_empty() && ctx.is_empty()
+                || prev_ends("に", "")
+                || prev_ends("へ", "")) =>
+        {
+            1300
+        }
+        '来' if surface == "来る" && reading == "くる" && after.starts_with("わぁ") => 1500,
+        '今' if surface == "今日" && reading == "きょう" && after.starts_with("きゅうりょうび") => {
+            1800
+        }
+
         '位' if surface == "位置"
             && reading == "いち"
             && (prev_ends("たいしょうの", "対称の")
@@ -123,12 +213,19 @@ pub(super) fn context_bonus(
             1200
         }
         '渡' if reading.starts_with("わた") && prev_ends("はしを", "橋を") => 1200,
+        '着' if reading == "つく"
+            && prev_ends("もう", "")
+            && (after.is_empty() || after.starts_with(['さ', 'よ', 'ね', 'ぞ', '！', '。'])) =>
+        {
+            2200
+        }
         '着' if (reading.starts_with("つく") || reading.starts_with("つい"))
             && (prev_ends("えきに", "駅に")
                 || prev_ends("なんじに", "何時に")
                 || prev_ends("くうこうに", "空港に")
                 || prev_ends("いえに", "家に")
-                || prev_ends("ほてるに", "ホテルに")) =>
+                || prev_ends("ほてるに", "ホテルに")
+                || prev_ends("もうすぐ", "")) =>
         {
             1200
         }

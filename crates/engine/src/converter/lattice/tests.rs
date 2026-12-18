@@ -162,9 +162,47 @@ fn typo_variants_reusing_the_typed_prefix_score_the_same() {
 }
 
 #[test]
+fn expanded_lists_include_traditional_forms_and_contracted_counters() {
+    let Some(conv) = converter() else { return };
+    for (reading, variant) in [
+        ("がっこう", "學校"),
+        ("としょかん", "圖書館"),
+        ("よさん", "豫算"),
+        ("いっぴょう", "1票"),
+        ("はってん", "8点"),
+    ] {
+        let all = conv.convert(reading, &[], 40);
+        assert!(all.iter().any(|c| c.surface() == variant), "{reading}");
+        let segment = conv.segment_candidates(reading, 40);
+        assert_eq!(
+            segment.iter().filter(|s| *s == variant).count(),
+            1,
+            "{reading}"
+        );
+    }
+    assert_eq!(conv.convert("はってん", &[], 10)[0].surface(), "発展");
+    assert!(
+        conv.convert("いっぴょう", &[], 2)
+            .iter()
+            .any(|c| c.surface() == "一票")
+    );
+}
+
+#[test]
 fn left_context_disambiguates_collocations_and_bos_continuations() {
     let Some(conv) = converter() else { return };
     for (ctx, reading, expected) in [
+        (
+            "",
+            "てんきがいいのでしゅだんをせんたくする",
+            "天気がいいので手段を選択する",
+        ),
+        ("", "きょうきゅうりょうがふえる", "供給量が増える"),
+        ("", "しおとおす", "塩とお酢"),
+        ("", "かいしゃにいかなければ", "会社に行かなければ"),
+        ("", "いいごえん", "いいご縁"),
+        ("", "ごえん", "5円"),
+        ("天気がいいので", "せんたくする", "洗濯する"),
         ("写真を", "とる", "撮る"),
         ("体重を", "はかる", "量る"),
         ("ブレーキが", "きく", "利く"),
@@ -406,6 +444,15 @@ fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
         ("", "ああああすごいぃぃ"),
         ("", "1234えんanthropic、てすと"),
         ("原稿の", "こうせいをしてくださる"),
+        ("", "いかなければ"),
+        ("", "もうつくさぁ"),
+        ("", "きょうきゅうりょうび"),
+        ("", "ねんのため"),
+        ("", "たなに"),
+        ("", "にほんいちのやまは"),
+        ("", "くるわぁ"),
+        ("", "たちきえ"),
+        ("", "いいごえんがある"),
         ("", "いじょうがみつかる"),
         ("先ほど", "こうざをかいせつした"),
         ("食べて", "いるところですがおさきに"),

@@ -43,7 +43,8 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
     // Only the specific readings in `context.rs` that inspect `after`:
     match c {
         'い' => {
-            (rem <= 21 && (rest.starts_with("いち") || rest == "い"))
+            (rem <= 15 && rest.starts_with("いか"))
+                || (rem <= 21 && (rest.starts_with("いち") || rest == "い"))
                 || (rem <= 27 && (rest.starts_with("いじ") || rest == "い"))
         }
         'し' => {
@@ -57,10 +58,15 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
             (rem <= 18 && (rest.starts_with("かみ") || rest.starts_with("かぜ") || rest == "か"))
                 || (rem <= 30 && (rest.starts_with("かん") || rest == "か"))
         }
+        'や' => rem <= 9 && rest.starts_with("やま"),
+        'ね' => rem <= 15 && rest.starts_with("ねん"),
+        'く' => rem <= 12 && rest.starts_with("くる"),
+        'つ' => rem <= 10 && rest.starts_with("つく"),
+        'た' => rem <= 12 && (rest.starts_with("たち") || rest.starts_with("たな")),
         'は' => rem <= 18 && (rest.starts_with("はし") || rest == "は"),
         'き' => {
             (rem <= 24 && (rest.starts_with("きか") || rest == "き"))
-                || (rem <= 27 && (rest.starts_with("きょ") || rest == "き"))
+                || (rem <= 30 && (rest.starts_with("きょ") || rest == "き"))
         }
         'こ' => rem <= 30 && (rest.starts_with("こう") || rest == "こ"),
         'じ' => {

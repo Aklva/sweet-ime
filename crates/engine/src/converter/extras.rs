@@ -19,6 +19,8 @@ pub(super) enum Origin {
     Greeting,
     CasualPhrase,
     ColloquialEnding,
+    Traditional,
+    Honorific,
 }
 
 /// A word placed into the lattice in addition to the system dictionary.
@@ -505,6 +507,7 @@ impl Converter {
         self.long_vowel_extras(text, &mut out);
         self.release_phrase_extra(text, &mut out);
         self.greeting_extra(text, &mut out);
+        self.honorific_extras(text, left_context, &mut out);
         self.colloquial_ending_extra(text, &mut out);
         for (start, reading, reference) in casual_phrases(text) {
             self.casual_phrase_extra(start, reading, reference, &mut out);
@@ -602,6 +605,92 @@ impl Converter {
                 origin: Origin::Greeting,
             });
         }
+    }
+
+    // The honorific in 御縁 is commonly written in kana. Prefer it
+    // after a modifier of 縁, leaving amounts and medical 誤嚥 intact.
+    fn honorific_extras(&self, text: &str, left_context: &str, out: &mut Vec<Extra>) {
+        for (start, reading) in text.match_indices("ごえん") {
+            let before = if start == 0 {
+                left_context
+            } else {
+                &text[..start]
+            };
+            if ![
+                "いい",
+                "よい",
+                "良い",
+                "よき",
+                "良き",
+                "ふしぎな",
+                "不思議な",
+                "すてきな",
+                "素敵な",
+                "ありがたい",
+                "こんな",
+                "どんな",
+                "なにかの",
+                "何かの",
+            ]
+            .iter()
+            .any(|s| before.ends_with(s))
+            {
+                continue;
+            }
+            if let Some(entry) = self
+                .dict
+                .lookup_entries(reading)
+                .find(|e| e.surface == "御縁")
+            {
+                out.push(Extra {
+                    start,
+                    end: start + reading.len(),
+                    lid: entry.lid,
+                    rid: entry.rid,
+                    cost: i32::from(entry.cost) - 2600,
+                    surface: "ご縁".to_owned(),
+                    origin: Origin::Honorific,
+                });
+            }
+        }
+    }
+
+    // A single contracted digit before a counter is not a standalone
+    // number ("いっ" also begins many verbs). Offer the complete form
+    // only in expanded lists, without replacing words like 発展.
+    pub(super) fn contracted_counter_extras(&self, reading: &str, out: &mut Vec<Extra>) {
+        let Some((_, arabic_id)) = self.number_pos else {
+            return;
+        };
+        let Some((digit, rest)) = [('1', "いっ"), ('6', "ろっ"), ('8', "はっ")]
+            .into_iter()
+            .find_map(|(d, k)| reading.strip_prefix(k).map(|r| (d, r)))
+        else {
+            return;
+        };
+        let suffix = match rest {
+            "ぴょう" => "票",
+            "ぽん" => "本",
+            "ぴき" => "匹",
+            "ぱい" => "杯",
+            "ぷん" => "分",
+            "こ" => "個",
+            "かい" => "回",
+            "けん" => "件",
+            "てん" if digit != '6' => "点",
+            "さつ" if digit != '6' => "冊",
+            "とう" if digit != '6' => "頭",
+            _ => return,
+        };
+        out.push(Extra {
+            start: 0,
+            end: reading.len(),
+            lid: arabic_id,
+            rid: self.noun_pos,
+            cost: 9500,
+            surface: format!("{digit}{suffix}"),
+            origin: Origin::Number,
+        });
     }
 
     fn release_phrase_extra(&self, text: &str, out: &mut Vec<Extra>) {

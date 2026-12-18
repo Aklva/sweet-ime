@@ -24,7 +24,7 @@ use context::context_bonus;
 fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
     match c {
         'え' => rest.starts_with("えん"),
-        'お' => before.ends_with('を'),
+        'お' => before.ends_with('を') || (before.ends_with('と') && rest.starts_with("おす")),
         'か' => {
             rest.starts_with("かみ")
                 || rest.starts_with("かぜ")
@@ -35,12 +35,16 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
         'わ' => rest.starts_with("わた"),
         'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
         'い' => {
-            rest.starts_with("いれ") || rest.starts_with("いじょう") || rest.starts_with("いち")
+            rest.starts_with("いかなけれ")
+                || rest.starts_with("いれ")
+                || rest.starts_with("いじょう")
+                || rest.starts_with("いち")
         }
         'き' => {
             before.ends_with(['が', 'も', 'は', 'を'])
                 || rest.starts_with("きかい")
                 || rest.starts_with("きょうかい")
+                || rest.starts_with("きょうきゅうりょうび")
         }
         'ま' => rest.starts_with("まんしゃ"),
         'こ' => {
@@ -52,14 +56,23 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
                 || rest.starts_with("しんにん")
         }
         'せ' => {
-            rest.starts_with("せいど")
+            rest.starts_with("せんたく")
+                || rest.starts_with("せいど")
                 || rest.starts_with("せいさん")
                 || rest.starts_with("せいかく")
         }
         'け' => rest.starts_with("けんとう"),
-        'ほ' => rest.starts_with("ほうてい"),
+        'ほ' => {
+            rest.starts_with("ほうてい") || (before.ends_with('の') && rest.starts_with("ほう"))
+        }
+        'に' => rest.starts_with("にお") && !before.is_empty(),
+        'ね' => rest.starts_with("ねんのため"),
+        'た' => rest.starts_with("たちきえ") || (rest == "たな" && before.is_empty()),
+        'だ' => rest.starts_with("だい") && !before.is_empty(),
+        'く' => rest.starts_with("くるわぁ"),
         'も' => rest.starts_with("もと"),
-        'ふ' | 'や' => before.ends_with('が'),
+        'ふ' => before.ends_with('が'),
+        'や' => before.ends_with('が') || rest.starts_with("やまは"),
         'と' => before.ends_with('を'),
         'じ' => before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ"),
         _ => false,

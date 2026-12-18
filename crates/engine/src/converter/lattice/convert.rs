@@ -182,7 +182,11 @@ impl Converter {
         if text.is_empty() {
             return Vec::new();
         }
-        let extras = self.extras_in_context(text, left_context);
+        let mut extras = self.extras_in_context(text, left_context);
+        if n > 1 && boundaries.is_empty() {
+            self.traditional_extras(text, &mut extras);
+            self.contracted_counter_extras(text, &mut extras);
+        }
         if n == 1
             && boundaries.is_empty()
             && self
@@ -652,6 +656,10 @@ impl Converter {
         self.number_extras(reading, &mut extras);
         self.spelling_extras(reading, &mut extras);
         self.long_vowel_extras(reading, &mut extras);
+        if n > 1 {
+            self.traditional_extras(reading, &mut extras);
+            self.contracted_counter_extras(reading, &mut extras);
+        }
         let mut lat = self.build_lattice(reading, &[], &extras);
         self.viterbi(&mut lat);
         self.for_each_nbest_path(&lat, n.saturating_mul(2), |_, path| {
