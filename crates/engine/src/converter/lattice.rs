@@ -377,7 +377,9 @@ impl CostPrefix {
 
 struct ViterbiScratch {
     incoming: Vec<(u32, i32, u32)>,
-    outgoing: Vec<(u32, u32)>,
+    // Validate stale indices against the current list. One entry per
+    // distinct u16 rid means every valid index fits in u16.
+    outgoing: Vec<u16>,
     predecessors: Vec<(u16, i32, u32)>,
     cost_predecessors: Vec<(u16, i32)>,
     successors: Vec<u16>,
@@ -399,7 +401,7 @@ impl ViterbiScratch {
     fn new(pos_count: usize) -> Self {
         Self {
             incoming: vec![(u32::MAX, i32::MAX, NONE); pos_count],
-            outgoing: vec![(u32::MAX, 0); pos_count],
+            outgoing: vec![0; pos_count],
             predecessors: Vec::new(),
             cost_predecessors: Vec::new(),
             successors: Vec::new(),
@@ -467,7 +469,7 @@ impl ViterbiScratch {
     fn prepare(&mut self, pos_count: usize, span: usize) -> u32 {
         if self.incoming.len() < pos_count {
             self.incoming.resize(pos_count, (u32::MAX, i32::MAX, NONE));
-            self.outgoing.resize(pos_count, (u32::MAX, 0));
+            self.outgoing.resize(pos_count, 0);
         }
         let span_u32 = u32::try_from(span).unwrap_or(u32::MAX);
         if self
@@ -476,7 +478,6 @@ impl ViterbiScratch {
             .is_none_or(|end| end == u32::MAX)
         {
             self.incoming.fill((u32::MAX, i32::MAX, NONE));
-            self.outgoing.fill((u32::MAX, 0));
             self.next_tag = 0;
         }
         let first_tag = self.next_tag;
@@ -1224,8 +1225,10 @@ impl Converter {
                 let prev = &lat.nodes[id as usize];
                 if prev.best != i32::MAX {
                     let entry = &mut outgoing[prev.rid as usize];
-                    if entry.0 == tag {
-                        let pred = &mut predecessors[entry.1 as usize];
+                    if let Some(pred) = predecessors
+                        .get_mut(*entry as usize)
+                        .filter(|pred| pred.0 == prev.rid)
+                    {
                         // `end_head` walks descending node ids; strict `<` keeps
                         // the largest `id` on ties to match `ends_at().find(...)`.
                         if prev.best < pred.1 {
@@ -1233,7 +1236,7 @@ impl Converter {
                             pred.2 = id;
                         }
                     } else {
-                        *entry = (tag, predecessors.len() as u32);
+                        *entry = predecessors.len() as u16;
                         predecessors.push((prev.rid, prev.best, id));
                     }
                 }
@@ -1409,11 +1412,14 @@ impl Converter {
                         let prev = &lat.nodes[id as usize];
                         if prev.best != i32::MAX {
                             let entry = &mut outgoing[prev.rid as usize];
-                            if entry.0 == tag {
-                                let best = &mut cost_predecessors[entry.1 as usize].1;
+                            if let Some(pred) = cost_predecessors
+                                .get_mut(*entry as usize)
+                                .filter(|pred| pred.0 == prev.rid)
+                            {
+                                let best = &mut pred.1;
                                 *best = (*best).min(prev.best);
                             } else {
-                                *entry = (tag, cost_predecessors.len() as u32);
+                                *entry = cost_predecessors.len() as u16;
                                 cost_predecessors.push((prev.rid, prev.best));
                             }
                         }

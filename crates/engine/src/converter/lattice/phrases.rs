@@ -358,7 +358,10 @@ impl Converter {
         let katakana_char = |c: char| matches!(c, 'ァ'..='ヺ' | 'ー');
         let mut prev_ends_katakana = false;
         let mut prev_is_sahen = false;
-        for w in words {
+        let mut group_len = 0;
+        let mut reading_len = 0;
+        let mut surface_len = 0;
+        for w in words.iter() {
             let meta = self.dict.pos_meta_bits(w.lid);
             let mut class = PosClass::from_u8((meta & META_CLASS_MASK) as u8);
             // の and ん before です (申し訳ないのですが) attach like particles.
@@ -419,7 +422,7 @@ impl Converter {
                 false
             } else {
                 match class {
-                    PosClass::Functional => segs.is_empty(),
+                    PosClass::Functional => group_len == 0,
                     PosClass::Noun => !matches!(prev_class, PosClass::Noun | PosClass::Prefix),
                     PosClass::Content => {
                         let is_suru = matches!(
@@ -452,18 +455,35 @@ impl Converter {
             prev_class = class;
             prev_is_sahen = (meta & META_SAHEN_SETSUZOKU) != 0;
             prev_ends_katakana = w.surface.chars().next_back().is_some_and(katakana_char);
-            if start_new || segs.is_empty() {
-                segs.push(Segment {
-                    reading: String::new(),
-                    surface: String::new(),
-                    words: Vec::with_capacity(2),
-                });
+            if start_new && group_len != 0 {
+                segs.push((group_len, reading_len, surface_len));
+                group_len = 0;
+                reading_len = 0;
+                surface_len = 0;
             }
-            let s = segs.last_mut().unwrap();
-            s.reading.push_str(&w.reading);
-            s.surface.push_str(&w.surface);
-            s.words.push(w);
+            group_len += 1;
+            reading_len += w.reading.len();
+            surface_len += w.surface.len();
         }
-        segs
+        if group_len != 0 {
+            segs.push((group_len, reading_len, surface_len));
+        }
+        // The boundaries now give exact capacities for all three allocations.
+        let mut pending = words.into_iter();
+        segs.into_iter()
+            .map(|(count, reading_len, surface_len)| {
+                let mut segment = Segment {
+                    reading: String::with_capacity(reading_len),
+                    surface: String::with_capacity(surface_len),
+                    words: Vec::with_capacity(count),
+                };
+                for w in pending.by_ref().take(count) {
+                    segment.reading.push_str(&w.reading);
+                    segment.surface.push_str(&w.surface);
+                    segment.words.push(w);
+                }
+                segment
+            })
+            .collect()
     }
 }

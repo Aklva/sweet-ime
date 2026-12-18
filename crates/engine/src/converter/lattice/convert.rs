@@ -230,7 +230,8 @@ impl Converter {
             for &id in path {
                 let nd = &lat.nodes[id as usize];
                 surface_buf.push_str(
-                    std::str::from_utf8(nd.surface_bytes).unwrap_or(&text[nd.start..nd.end]),
+                    std::str::from_utf8(nd.surface_bytes)
+                        .unwrap_or_else(|_| &text[nd.start..nd.end]),
                 );
             }
             let maybe_ascii_hyphen = text_has_prolonged
@@ -398,7 +399,8 @@ impl Converter {
             for &id in path {
                 let nd = &lat.nodes[id as usize];
                 surface_buf.push_str(
-                    std::str::from_utf8(nd.surface_bytes).unwrap_or(&text[nd.start..nd.end]),
+                    std::str::from_utf8(nd.surface_bytes)
+                        .unwrap_or_else(|_| &text[nd.start..nd.end]),
                 );
             }
             let maybe_ascii_hyphen = text_has_prolonged

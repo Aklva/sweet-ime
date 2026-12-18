@@ -860,15 +860,18 @@ impl Converter {
                     let prev = &cache.nodes[id as usize];
                     if prev.best != i32::MAX {
                         let entry = &mut outgoing[prev.rid as usize];
-                        if entry.0 == tag {
-                            let pred = &mut cache.step_preds[entry.1 as usize];
+                        if let Some(pred) = cache
+                            .step_preds
+                            .get_mut(*entry as usize)
+                            .filter(|pred| pred.0 == prev.rid)
+                        {
                             if prev.best < pred.1 || (prev.best == pred.1 && prev.order > pred.3) {
                                 pred.1 = prev.best;
                                 pred.2 = id;
                                 pred.3 = prev.order;
                             }
                         } else {
-                            *entry = (tag, cache.step_preds.len() as u32);
+                            *entry = cache.step_preds.len() as u16;
                             cache.step_preds.push((prev.rid, prev.best, id, prev.order));
                         }
                     }
