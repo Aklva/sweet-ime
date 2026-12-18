@@ -423,7 +423,15 @@ jobs:
           # A hardware keyboard, so the smoke test can also check the
           # candidate row shown without soft keys.
           enable-hw-keyboard: true
-          script: bash android/tests/smoke.sh out/SweetIME-Android.apk
+          script: SWEET_IME_SMOKE_DIAG=out/smoke-diag bash android/tests/smoke.sh out/SweetIME-Android.apk
+
+      - name: Store the Android diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-smoke-diagnostics
+          path: out/smoke-diag
+          if-no-files-found: ignore
 
   linux:
     name: Test fcitx5 (${{ matrix.arch }})
