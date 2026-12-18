@@ -299,7 +299,7 @@ fn rd_u16(b: &[u8], o: usize) -> u16 {
 // FST v3 stores the masked CRC32C of everything except its last four bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
-fn masked_crc32c(bytes: &[u8]) -> u32 {
+fn extend_crc32c(initial: u32, bytes: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     // Independent chains hide the latency of CRC32. To concatenate two
     // lanes, advance the first remainder by LANE zero bytes, then XOR the
@@ -334,7 +334,7 @@ fn masked_crc32c(bytes: &[u8]) -> u32 {
                 ^ SHIFT[3][d as usize],
         )
     };
-    let mut crc = u32::MAX as u64;
+    let mut crc = initial as u64;
     let (blocks, rest) = bytes.as_chunks::<{ LANE * 3 }>();
     for block in blocks {
         let (words, _) = block.as_chunks::<8>();
@@ -354,17 +354,39 @@ fn masked_crc32c(bytes: &[u8]) -> u32 {
     for &byte in tail {
         crc = _mm_crc32_u8(crc, byte);
     }
+    crc
+}
+
+#[cfg(target_arch = "x86_64")]
+fn mask_crc32c(crc: u32) -> u32 {
     (!crc).rotate_right(15).wrapping_add(0xa282ead8)
 }
 
-fn verify_index(index: &fst::Map<&[u8]>) -> io::Result<()> {
+fn verify_index(index: &fst::Map<&[u8]>, _source: Option<(&File, usize)>) -> io::Result<()> {
     let raw = index.as_fst();
     #[cfg(target_arch = "x86_64")]
     if rd_u64(raw.as_bytes(), 0) == 3 && is_x86_feature_detected!("sse4.2") {
         let bytes = raw.as_bytes();
         let end = bytes.len() - 4;
-        // SAFETY: CPU support checked above.
-        if unsafe { masked_crc32c(&bytes[..end]) } == rd_u32(bytes, end) {
+        // Verify the complete checksum in short-lived mappings. Keeping a
+        // single view resident would fault in the entire index at startup.
+        const WINDOW: usize = 3 * 1024 * 1024;
+        let mut crc = u32::MAX;
+        for (i, chunk) in bytes[..end].chunks(WINDOW).enumerate() {
+            let view = _source.and_then(|(file, offset)| {
+                // SAFETY: same immutable file and bounds-checked FST section.
+                unsafe {
+                    memmap2::MmapOptions::new()
+                        .offset((offset + i * WINDOW) as u64)
+                        .len(chunk.len())
+                        .map(file)
+                }
+                .ok()
+            });
+            // SAFETY: CPU support checked above.
+            crc = unsafe { extend_crc32c(crc, view.as_deref().unwrap_or(chunk)) };
+        }
+        if mask_crc32c(crc) == rd_u32(bytes, end) {
             return Ok(());
         }
         return Err(invalid("dictionary index checksum mismatch"));
@@ -478,7 +500,7 @@ impl Dictionary {
         .ok();
         let checked = fst::Map::new(validation.as_deref().unwrap_or(fst_bytes))
             .map_err(|e| invalid(&e.to_string()))?;
-        verify_index(&checked)?;
+        verify_index(&checked, (!lexicon).then_some((&file, fst_off)))?;
         if lexicon {
             // The CRC does not cover node addresses. Walk every key so a
             // crafted lexicon panics here (caught) instead of during a lookup
@@ -581,6 +603,11 @@ impl Dictionary {
 
     pub fn unknown_id(&self) -> u16 {
         self.unk_id
+    }
+
+    pub(crate) fn surface_at(&self, offset: u32, len: u16) -> &[u8] {
+        let start = offset as usize;
+        &self.map[self.str_off..self.str_end][start..start + len as usize]
     }
 
     pub fn entry_count(&self) -> usize {
@@ -900,6 +927,7 @@ pub(crate) struct LazyEntry<'a> {
     pub lid: u16,
     pub rid: u16,
     pub cost: i16,
+    pub surface_offset: u32,
     surface_bytes: &'a [u8],
 }
 
@@ -1010,6 +1038,7 @@ impl Dictionary {
                                 lid,
                                 rid,
                                 cost: rd_u16(entry, 4) as i16,
+                                surface_offset: soff as u32,
                                 surface_bytes,
                             },
                         );
@@ -1069,6 +1098,7 @@ impl Dictionary {
                         lid,
                         rid,
                         cost: rd_u16(b, o + 4) as i16,
+                        surface_offset: soff as u32,
                         surface_bytes,
                     };
                     if !visit(extra_chars, entry) {
@@ -1147,23 +1177,19 @@ fn write_dictionary(
     let mut ent_bytes: Vec<u8> = Vec::with_capacity(entries.len() * ENTRY_LEN);
     let mut builder = fst::MapBuilder::memory();
 
-    let mut i = 0;
-    while i < entries.len() {
-        let mut j = i;
-        while j < entries.len() && entries[j].reading == entries[i].reading {
-            j += 1;
-        }
-        let count = j - i;
-        if count > 0xff_ffff {
-            return Err(invalid("too many homophones"));
-        }
-        builder
-            .insert(
-                entries[i].reading.as_bytes(),
-                ((i as u64) << 24) | count as u64,
-            )
-            .map_err(|e| invalid(&e.to_string()))?;
-        for e in &entries[i..j] {
+    // Lay short readings out together. A common-prefix search probes
+    // these groups at nearly every character. Keep the FST keys sorted
+    // and preserve the original tie order within every reading.
+    let bucket = |e: &SourceEntry| match e.reading.len() {
+        0..=3 => 0,
+        4..=6 => 1,
+        7..=9 => 2,
+        _ => 3,
+    };
+    let mut next = [0; 4];
+    for (class, offset) in next.iter_mut().enumerate() {
+        *offset = ent_bytes.len() / ENTRY_LEN;
+        for e in entries.iter().filter(|e| bucket(e) == class) {
             let off = if let Some(&existing) = string_ids.get(e.surface.as_str()) {
                 existing
             } else {
@@ -1181,7 +1207,20 @@ fn write_dictionary(
             ent_bytes.extend_from_slice(&surf_len.to_le_bytes());
             ent_bytes.extend_from_slice(&off.to_le_bytes());
         }
-        i = j;
+    }
+    for group in entries.chunk_by(|a, b| a.reading == b.reading) {
+        let count = group.len();
+        if count > 0xff_ffff {
+            return Err(invalid("too many homophones"));
+        }
+        let first = &mut next[bucket(&group[0])];
+        builder
+            .insert(
+                group[0].reading.as_bytes(),
+                ((*first as u64) << 24) | count as u64,
+            )
+            .map_err(|e| invalid(&e.to_string()))?;
+        *first += count;
     }
     let entry_count = entries.len();
     drop(string_ids);
@@ -1245,6 +1284,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn length_grouped_entries_keep_lookup_and_prediction_order() {
+        let rows = [
+            ("あ", "亜"),
+            ("あ", "阿"),
+            ("あいうえ", "長"),
+            ("いう", "言う"),
+            ("いうえ", "中"),
+            ("いうえお", "長"),
+            ("お", "尾"),
+        ];
+        let entries = rows
+            .iter()
+            .map(|&(reading, surface)| SourceEntry {
+                reading: reading.into(),
+                lid: 0,
+                rid: 0,
+                cost: 10,
+                surface: surface.into(),
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        build(&mut bytes, entries, &["名詞,一般,*,*,*,*,*".into()], &[0]).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("sweet-ime-groups-{}.dict", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let dict = Dictionary::open(&path).unwrap();
+        let mut seen = Vec::new();
+        for text in ["あいうえ", "いうえお", "お"] {
+            dict.common_prefix_lazy(text, |n, e| {
+                assert_eq!(
+                    dict.surface_at(e.surface_offset, e.surface_len() as u16),
+                    e.surface_bytes()
+                );
+                seen.push((&text[..n], e.surface().unwrap()));
+            });
+        }
+        assert_eq!(seen, rows);
+        let predicted = dict.predictive("い", 3);
+        assert_eq!(
+            predicted
+                .iter()
+                .map(|(r, e)| (r.as_str(), e.surface))
+                .collect::<Vec<_>>(),
+            rows[3..6]
+        );
+        drop(dict);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn compact_group_keeps_tie_order_and_special_surfaces() {
         let entry = |lid: u16, rid: u16, cost: i16, len: u16, off: u32| {
             let mut e = [0; ENTRY_LEN];
@@ -1278,8 +1367,28 @@ mod tests {
         for offset in [17, 1024, 2048, 3072, bytes.len() - 1] {
             for _ in 0..2 {
                 let map = fst::Map::new(bytes.as_slice()).unwrap();
-                assert_eq!(verify_index(&map).is_ok(), map.as_fst().verify().is_ok());
+                assert_eq!(
+                    verify_index(&map, None).is_ok(),
+                    map.as_fst().verify().is_ok()
+                );
                 bytes[offset] ^= 1;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn crc_state_continues_across_unaligned_windows() {
+        if !is_x86_feature_detected!("sse4.2") {
+            return;
+        }
+        let data: Vec<u8> = (0..19237).map(|i| (i * 13) as u8).collect();
+        // SAFETY: CPU support checked above.
+        unsafe {
+            let whole = extend_crc32c(u32::MAX, &data);
+            for split in [0, 5, 3072, 6147, data.len()] {
+                let crc = extend_crc32c(u32::MAX, &data[..split]);
+                assert_eq!(extend_crc32c(crc, &data[split..]), whole);
             }
         }
     }

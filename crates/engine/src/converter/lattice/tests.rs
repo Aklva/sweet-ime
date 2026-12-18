@@ -405,6 +405,8 @@ fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
         ("", "ししかしてし"),
         ("", "ああああすごいぃぃ"),
         ("", "1234えんanthropic、てすと"),
+        ("原稿の", "こうせいをしてくださる"),
+        ("", "いじょうがみつかる"),
         ("先ほど", "こうざをかいせつした"),
         ("食べて", "いるところですがおさきに"),
         ("100", "えんかかった"),
@@ -739,4 +741,22 @@ fn incremental_cache_separates_distinct_dictionaries() {
 
     let _ = std::fs::remove_file(path_a);
     let _ = std::fs::remove_file(path_b);
+}
+
+#[test]
+fn proofreading_requests_respect_the_object_and_numeric_thresholds() {
+    let Some(conv) = converter() else { return };
+    for (ctx, reading, expected) in [
+        ("原稿の", "こうせいをいらいする", "校正"),
+        ("システムの", "こうせいをいらいする", "構成"),
+        ("", "いじょうがはっせいした", "異常"),
+        ("１０", "いじょうがある", "以上"),
+    ] {
+        let result = conv.convert_best(reading, &[], ctx);
+        assert!(
+            result[0].surface().starts_with(expected),
+            "{ctx} {reading}: {:?}",
+            result[0].surface()
+        );
+    }
 }

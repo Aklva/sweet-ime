@@ -255,14 +255,32 @@ pub(super) fn context_bonus(
         {
             1200
         }
+        // A request to proofread, especially manuscript or copy. Avoid
+        // overriding an explicit object such as a system's configuration.
+        '校' if surface == "校正"
+            && reading == "こうせい"
+            && ((before.is_empty() && ctx.is_empty())
+                || prev_ends("げんこうの", "原稿の")
+                || prev_ends("ぶんしょうの", "文章の")
+                || prev_ends("きじの", "記事の")
+                || prev_ends("ほんぶんの", "本文の"))
+            && (after.starts_with("をおねがい")
+                || after.starts_with("をいらい")
+                || after.starts_with("をたの")
+                || after.starts_with("をしてくださ")) =>
+        {
+            2800
+        }
         '異' if surface == "異常"
             && reading == "いじょう"
+            && !before.ends_with(is_digit)
+            && !ctx.ends_with(is_digit)
             && (after.starts_with("がみつ")
                 || after.starts_with("がはっせい")
                 || after.starts_with("がない")
                 || after.starts_with("がある")) =>
         {
-            1500
+            3000
         }
         '法' if reading == "ほうてい"
             && surface == "法廷"

@@ -20,6 +20,52 @@ mod tests;
 pub(super) use context::active_context_line;
 use context::context_bonus;
 
+#[inline]
+fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
+    match c {
+        'え' => rest.starts_with("えん"),
+        'お' => before.ends_with('を'),
+        'か' => {
+            rest.starts_with("かみ")
+                || rest.starts_with("かぜ")
+                || rest.starts_with("かいせつ")
+                || rest.starts_with("かんじ")
+        }
+        'は' => rest.starts_with("はし") || rest.starts_with("はか"),
+        'わ' => rest.starts_with("わた"),
+        'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
+        'い' => {
+            rest.starts_with("いれ") || rest.starts_with("いじょう") || rest.starts_with("いち")
+        }
+        'き' => {
+            before.ends_with(['が', 'も', 'は', 'を'])
+                || rest.starts_with("きかい")
+                || rest.starts_with("きょうかい")
+        }
+        'ま' => rest.starts_with("まんしゃ"),
+        'こ' => {
+            rest.starts_with("こうせい") || rest.starts_with("こうざ") || rest.starts_with("こたえ")
+        }
+        'し' => {
+            rest.starts_with("しよう")
+                || rest.starts_with("しゅうしゅう")
+                || rest.starts_with("しんにん")
+        }
+        'せ' => {
+            rest.starts_with("せいど")
+                || rest.starts_with("せいさん")
+                || rest.starts_with("せいかく")
+        }
+        'け' => rest.starts_with("けんとう"),
+        'ほ' => rest.starts_with("ほうてい"),
+        'も' => rest.starts_with("もと"),
+        'ふ' | 'や' => before.ends_with('が'),
+        'と' => before.ends_with('を'),
+        'じ' => before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ"),
+        _ => false,
+    }
+}
+
 const NONE: u32 = u32::MAX;
 
 thread_local! {
@@ -838,50 +884,7 @@ impl Converter {
             } else {
                 &text[..pos]
             };
-            let has_context_rule = match c {
-                'え' => rest.starts_with("えん"),
-                'お' => before.ends_with('を'),
-                'か' => {
-                    rest.starts_with("かみ")
-                        || rest.starts_with("かぜ")
-                        || rest.starts_with("かいせつ")
-                        || rest.starts_with("かんじ")
-                }
-                'は' => rest.starts_with("はし") || rest.starts_with("はか"),
-                'わ' => rest.starts_with("わた"),
-                'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
-                'い' => {
-                    rest.starts_with("いれ")
-                        || rest.starts_with("いじょう")
-                        || rest.starts_with("いち")
-                }
-                'き' => {
-                    before.ends_with(['が', 'も', 'は', 'を'])
-                        || rest.starts_with("きかい")
-                        || rest.starts_with("きょうかい")
-                }
-                'ま' => rest.starts_with("まんしゃ"),
-                'こ' => rest.starts_with("こうざ") || rest.starts_with("こたえ"),
-                'し' => {
-                    rest.starts_with("しよう")
-                        || rest.starts_with("しゅうしゅう")
-                        || rest.starts_with("しんにん")
-                }
-                'せ' => {
-                    rest.starts_with("せいど")
-                        || rest.starts_with("せいさん")
-                        || rest.starts_with("せいかく")
-                }
-                'け' => rest.starts_with("けんとう"),
-                'ほ' => rest.starts_with("ほうてい"),
-                'も' => rest.starts_with("もと"),
-                'ふ' | 'や' => before.ends_with('が'),
-                'と' => before.ends_with('を'),
-                'じ' => {
-                    before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ")
-                }
-                _ => false,
-            };
+            let has_context_rule = has_context_rule_at(before, c, rest);
             // Only collapse spellings when every surface with the same POS
             // receives the same adjustment. Context rescoring needs all paths.
             let compact = single

@@ -62,7 +62,7 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
             (rem <= 24 && (rest.starts_with("きか") || rest == "き"))
                 || (rem <= 27 && (rest.starts_with("きょ") || rest == "き"))
         }
-        'こ' => rem <= 24 && (rest.starts_with("こう") || rest == "こ"),
+        'こ' => rem <= 30 && (rest.starts_with("こう") || rest == "こ"),
         'じ' => {
             (rem <= 18 && (rest.starts_with("じむ") || rest == "じ"))
                 || (rem <= 24 && (rest.starts_with("じし") || rest == "じ"))
@@ -91,6 +91,8 @@ struct CachedNode {
     best_prev: u32,
     /// Exact tie-break key monotonically equivalent to full `build_for_search` node id.
     order: u64,
+    // Dictionary offsets remain valid while same_env matches dict_id.
+    in_dictionary: bool,
     surf_off: u32,
     surf_len: u16,
     origin: Option<Origin>,
@@ -175,7 +177,10 @@ impl LivePrefixCache {
     }
 
     #[inline]
-    fn node_surface(&self, n: &CachedNode) -> &[u8] {
+    fn node_surface<'a>(&'a self, dict: &'a crate::Dictionary, n: &CachedNode) -> &'a [u8] {
+        if n.in_dictionary {
+            return dict.surface_at(n.surf_off, n.surf_len);
+        }
         let s = n.surf_off as usize;
         &self.surf_buf[s..s + n.surf_len as usize]
     }
@@ -191,13 +196,17 @@ impl LivePrefixCache {
         wcost: i32,
         order: u64,
         surface_bytes: &[u8],
+        dictionary_offset: Option<u32>,
         origin: Option<Origin>,
     ) -> u32 {
         let id = self.nodes.len() as u32;
-        let surf_off = self.surf_buf.len() as u32;
         let surf_len = surface_bytes.len().min(u16::MAX as usize) as u16;
-        self.surf_buf
-            .extend_from_slice(&surface_bytes[..surf_len as usize]);
+        let surf_off = dictionary_offset.unwrap_or_else(|| {
+            let offset = self.surf_buf.len() as u32;
+            self.surf_buf
+                .extend_from_slice(&surface_bytes[..surf_len as usize]);
+            offset
+        });
         self.nodes.push(CachedNode {
             start: start as u32,
             end: end as u32,
@@ -207,6 +216,7 @@ impl LivePrefixCache {
             best: i32::MAX,
             best_prev: NONE,
             order,
+            in_dictionary: dictionary_offset.is_some(),
             surf_off,
             surf_len,
             origin,
@@ -228,50 +238,6 @@ fn unk_order(start: usize) -> u64 {
 #[inline]
 fn extra_order(idx: usize) -> u64 {
     (1u64 << 63) | (idx as u64)
-}
-
-#[inline]
-fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
-    match c {
-        'え' => rest.starts_with("えん"),
-        'お' => before.ends_with('を'),
-        'か' => {
-            rest.starts_with("かみ")
-                || rest.starts_with("かぜ")
-                || rest.starts_with("かいせつ")
-                || rest.starts_with("かんじ")
-        }
-        'は' => rest.starts_with("はし") || rest.starts_with("はか"),
-        'わ' => rest.starts_with("わた"),
-        'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
-        'い' => {
-            rest.starts_with("いれ") || rest.starts_with("いじょう") || rest.starts_with("いち")
-        }
-        'き' => {
-            before.ends_with(['が', 'も', 'は', 'を'])
-                || rest.starts_with("きかい")
-                || rest.starts_with("きょうかい")
-        }
-        'ま' => rest.starts_with("まんしゃ"),
-        'こ' => rest.starts_with("こうざ") || rest.starts_with("こたえ"),
-        'し' => {
-            rest.starts_with("しよう")
-                || rest.starts_with("しゅうしゅう")
-                || rest.starts_with("しんにん")
-        }
-        'せ' => {
-            rest.starts_with("せいど")
-                || rest.starts_with("せいさん")
-                || rest.starts_with("せいかく")
-        }
-        'け' => rest.starts_with("けんとう"),
-        'ほ' => rest.starts_with("ほうてい"),
-        'も' => rest.starts_with("もと"),
-        'ふ' | 'や' => before.ends_with('が'),
-        'と' => before.ends_with('を'),
-        'じ' => before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ"),
-        _ => false,
-    }
 }
 
 #[inline]
@@ -543,6 +509,7 @@ impl Converter {
                 best: 0,
                 best_prev: NONE,
                 order: 0,
+                in_dictionary: false,
                 surf_off: 0,
                 surf_len: 0,
                 origin: None,
@@ -599,6 +566,7 @@ impl Converter {
                         dict_order(pos, e, 0),
                         &text.as_bytes()[pos..e],
                         None,
+                        None,
                     );
                 }
                 let next_pos = extras
@@ -648,7 +616,7 @@ impl Converter {
                     0
                 };
                 let before = if pos == 0 { active_ctx } else { &text[..pos] };
-                let has_context_rule = has_context_rule_at(before, c, rest);
+                let has_context_rule = super::has_context_rule_at(before, c, rest);
                 let compact = !has_context_rule
                     && !is_shi_input
                     && !repeated_vowel
@@ -737,6 +705,7 @@ impl Converter {
                             wcost,
                             dict_order(pos, end, entry_idx),
                             e.surface_bytes(),
+                            Some(e.surface_offset),
                             None,
                         );
                         entry_idx += 1;
@@ -756,6 +725,7 @@ impl Converter {
                                 i32::from(e.cost) + super::super::extras::NUMBER_ARABIC_EXTRA,
                                 dict_order(pos, end, entry_idx),
                                 arabic.as_bytes(),
+                                None,
                                 Some(Origin::Number),
                             );
                             entry_idx += 1;
@@ -773,6 +743,7 @@ impl Converter {
                     UNKNOWN_CHAR_COST,
                     unk_order(pos),
                     &text.as_bytes()[pos..pos + cl],
+                    None,
                     None,
                 );
             }
@@ -804,6 +775,7 @@ impl Converter {
                     best: i32::MAX,
                     best_prev: NONE,
                     order: extra_order(idx),
+                    in_dictionary: false,
                     surf_off,
                     surf_len,
                     origin: Some(origin),
@@ -1044,7 +1016,8 @@ impl Converter {
             let n = &cache.nodes[id as usize];
             let s = n.start as usize;
             let e = n.end as usize;
-            let surface_str = std::str::from_utf8(cache.node_surface(n)).unwrap_or(&text[s..e]);
+            let surface_str =
+                std::str::from_utf8(cache.node_surface(&self.dict, n)).unwrap_or(&text[s..e]);
             let word = Word {
                 reading: text[s..e].to_string(),
                 surface: surface_str.to_string(),

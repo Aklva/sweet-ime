@@ -2813,8 +2813,12 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
         let margin = match spelled_cost(&generated) {
             Some(cost) => {
-                if local
-                    && cost.saturating_sub(first.cost) > cost_window
+                // A single kanji substitution far outside the lattice
+                // window can turn a rare dictionary compound into a
+                // phonetic guess, even without committed context.
+                let gap = cost.saturating_sub(first.cost);
+                if ((local && gap > cost_window)
+                    || (self.zenz.is_xsmall() && left_context.is_empty() && gap > 3000))
                     && changes_kanji(&best_surface, &generated)
                     && best_surface.chars().count() == generated.chars().count()
                     && !separate_edits(&best_surface, &generated)
@@ -3132,6 +3136,32 @@ mod tests {
                 conv.convert_best(reading, &[], "")[0].surface(),
                 expected,
                 "{reading}"
+            );
+        }
+    }
+
+    #[test]
+    fn xsmall_keeps_dictionary_compounds_in_context() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/");
+        let Ok(model) = Zenz::load(format!("{root}zenz-v3.1-xsmall.swz")) else {
+            return;
+        };
+        let Ok(dict) = Dictionary::open(format!("{root}system.dict")) else {
+            return;
+        };
+        let has_tokuryu = dict
+            .lookup("とくりゅう")
+            .iter()
+            .any(|e| e.surface == "匿流");
+        let conv = Converter::new(dict).with_reranker(Box::new(ZenzReranker::new(model)));
+        assert_eq!(
+            conv.convert_best("いじょうがみつかった", &[], "")[0].surface(),
+            "異常が見つかった"
+        );
+        if has_tokuryu {
+            assert_eq!(
+                conv.convert_best("とくりゅうのはんざい", &[], "")[0].surface(),
+                "匿流の犯罪"
             );
         }
     }
