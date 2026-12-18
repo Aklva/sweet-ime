@@ -107,6 +107,20 @@ struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
+    fn to_word(self, text: &str) -> Word {
+        let surface_str =
+            std::str::from_utf8(self.surface_bytes).unwrap_or(&text[self.start..self.end]);
+        Word {
+            reading: text[self.start..self.end].to_string(),
+            surface: surface_str.to_string(),
+            lid: self.lid,
+            rid: self.rid,
+            cost: self.wcost,
+            learned: self.origin == Some(Origin::Learned),
+            user: self.origin == Some(Origin::User),
+        }
+    }
+
     #[inline]
     fn surface(&self) -> &'a str {
         std::str::from_utf8(self.surface_bytes).unwrap_or("")
@@ -1634,16 +1648,7 @@ impl Converter {
         let mut words = Vec::with_capacity(path.len());
         for &i in path {
             let n = &lat.nodes[i as usize];
-            let surface_str = std::str::from_utf8(n.surface_bytes).unwrap_or(&text[n.start..n.end]);
-            let word = Word {
-                reading: text[n.start..n.end].to_string(),
-                surface: surface_str.to_string(),
-                lid: n.lid,
-                rid: n.rid,
-                cost: n.wcost,
-                learned: n.origin == Some(Origin::Learned),
-                user: n.origin == Some(Origin::User),
-            };
+            let word = n.to_word(text);
             if let Some(parts) = self.split_motion_compound(&word) {
                 words.extend(parts);
             } else {
@@ -1678,7 +1683,7 @@ fn ascii_hyphens(words: &mut [Word]) {
     }
 }
 
-pub(super) fn repeated_kanji_in_words(words: &[Word]) -> Option<(&str, usize)> {
+pub(super) fn repeated_kanji_in_words(words: &[std::rc::Rc<Word>]) -> Option<(&str, usize)> {
     let mut readings = Vec::new();
     for word in words.iter().filter(|word| super::kanji_homophone(word)) {
         if let Some((_, count)) = readings

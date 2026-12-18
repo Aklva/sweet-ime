@@ -323,10 +323,17 @@ impl Converter {
                 let reading = reading.to_owned();
                 homophone_pool_raw(&pool, &mut selected, &reading, count);
             }
+            drop(pool);
             selected
                 .into_iter()
                 .map(|(cost, _, words)| Conversion {
-                    segments: self.segment(words, boundaries),
+                    segments: self.segment(
+                        words
+                            .into_iter()
+                            .map(std::rc::Rc::unwrap_or_clone)
+                            .collect(),
+                        boundaries,
+                    ),
                     cost,
                 })
                 .collect::<Vec<_>>()

@@ -760,3 +760,29 @@ fn proofreading_requests_respect_the_object_and_numeric_thresholds() {
         );
     }
 }
+
+#[test]
+fn shared_draft_words_preserve_paths_and_displayed_surfaces() {
+    let Some(conv) = converter() else { return };
+    for text in [
+        "きょうはいいてんきですね",
+        "きしゃのきしゃがきしゃできしゃした",
+        "がっこうにいく",
+        "gtkー4",
+    ] {
+        for n in [1, 8, 48] {
+            let raw = conv.convert_raw_pool_in_context(text, &[], "", n, false);
+            let plain = conv.convert_pool_in_context(text, &[], "", n, false);
+            assert_eq!(raw.len(), plain.len());
+            for ((cost, surface, words), expected) in raw.into_iter().zip(plain) {
+                assert_eq!(cost, expected.cost);
+                assert_eq!(surface, expected.surface());
+                let owned: Vec<_> = words
+                    .into_iter()
+                    .map(std::rc::Rc::unwrap_or_clone)
+                    .collect();
+                assert_eq!(conv.segment(owned, &[]), expected.segments);
+            }
+        }
+    }
+}
