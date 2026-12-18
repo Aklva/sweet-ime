@@ -4,6 +4,39 @@ set -euo pipefail
 apk=${1:?pass the built Sweet IME APK}
 package=io.github.sweetime
 ime="$package/.SweetIme"
+# Set SWEET_IME_SMOKE_DIAG to a directory to keep the full dumps of a failed run.
+diag_dir=${SWEET_IME_SMOKE_DIAG:-}
+
+# On failure, print the input state and the IME's log, so a failure that does
+# not reproduce locally can still be traced.
+report_failure() {
+    local status=$?
+    trap - EXIT
+    if ((status != 0)); then
+        set +e
+        local dumps
+        dumps=$(mktemp -d)
+        timeout 30 adb shell dumpsys input_method > "$dumps/input_method.txt" 2>&1
+        timeout 30 adb shell dumpsys activity service "$ime" > "$dumps/service.txt" 2>&1
+        timeout 30 adb shell dumpsys window windows > "$dumps/window.txt" 2>&1
+        timeout 60 adb logcat -d > "$dumps/logcat.txt" 2>&1
+        {
+            printf '::group::Input state after the failure\n'
+            grep -hE 'mInputShown|mShowInputRequested|mCursor|mInputStarted|mIsInputViewShown|mWindowVisible|floatingCandidates|reason=' \
+                "$dumps/input_method.txt" "$dumps/service.txt"
+            printf '::endgroup::\n::group::IME log\n'
+            grep -E 'ImeTracker|SweetIME|Config changes|AndroidRuntime' "$dumps/logcat.txt" | tail -n 300
+            printf '::endgroup::\n'
+        } >&2
+        if [[ -n $diag_dir ]]; then
+            mkdir -p "$diag_dir"
+            cp "$dumps"/* "$diag_dir"/
+        fi
+        rm -rf "$dumps"
+    fi
+    exit "$status"
+}
+trap report_failure EXIT
 
 adb install -g "$apk"
 adb logcat -c
