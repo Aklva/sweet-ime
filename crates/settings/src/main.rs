@@ -22,6 +22,8 @@ mod learning_page;
 mod lucide_icons;
 mod markdown;
 mod neural_page;
+#[cfg(windows)]
+mod profile_icon;
 mod reports_page;
 mod romaji_page;
 mod server_autostart;
@@ -29,6 +31,8 @@ mod sidebar;
 #[cfg(windows)]
 mod single_instance;
 mod system;
+#[cfg(windows)]
+mod taskbar_icon;
 #[cfg(not(target_os = "macos"))]
 mod theme_page;
 mod update;
@@ -56,6 +60,13 @@ const WINDOW_TITLE: &str = "Sweet IME";
 const WINDOW_TITLE: &str = "Sweet IME の設定";
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(code) = profile_icon::run_elevated(&args) {
+            std::process::exit(code);
+        }
+    }
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--sign-in") {
         if let Err(error) = server_autostart::start_at_sign_in() {
@@ -238,6 +249,8 @@ struct App {
     activation: single_instance::Activation,
     #[cfg(windows)]
     backdrop: window_backdrop::WindowBackdrop,
+    #[cfg(windows)]
+    taskbar_icon: taskbar_icon::TaskbarIcon,
     #[cfg(target_os = "linux")]
     wayland_blur: wayland_blur::WindowBlur,
     clear_color: [f32; 4],
@@ -355,6 +368,8 @@ impl App {
             activation: single_instance::Activation::register(cc)?,
             #[cfg(windows)]
             backdrop,
+            #[cfg(windows)]
+            taskbar_icon: taskbar_icon::TaskbarIcon::new(cc, &icon_page::app_icon(opts.app_icon_style)),
             #[cfg(target_os = "linux")]
             wayland_blur: wayland_blur::WindowBlur::default(),
             clear_color,
@@ -1430,6 +1445,8 @@ impl App {
         }
         if icon_changes.app_icon {
             let icon = icon_page::app_icon(self.opts.app_icon_style);
+            #[cfg(windows)]
+            self.taskbar_icon.set(&icon);
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
         }

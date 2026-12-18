@@ -141,6 +141,8 @@ pub struct IconSettings {
     app_tiles: HashMap<&'static str, Option<TextureHandle>>,
     #[cfg(windows)]
     mode_images: HashMap<&'static str, Option<TextureHandle>>,
+    #[cfg(windows)]
+    profile_icon: crate::profile_icon::ProfileIcon,
 }
 
 impl IconSettings {
@@ -261,6 +263,52 @@ impl IconSettings {
                 },
             );
         }
+        #[cfg(windows)]
+        self.profile_icon_ui(ui, opts.app_icon_style, status);
+    }
+
+    /// Uses the app icon for Sweet IME in the language bar and the input
+    /// switcher. That icon belongs to the machine, so it changes only on
+    /// request and with administrator rights.
+    #[cfg(windows)]
+    fn profile_icon_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        style: AppIconStyle,
+        status: &mut Option<(String, bool)>,
+    ) {
+        if let Some(result) = self.profile_icon.poll() {
+            *status = Some(match result {
+                Ok(()) => (
+                    "言語バーのアイコンを変更しました。反映されないアプリは、開き直すと変わります。"
+                        .into(),
+                    true,
+                ),
+                Err(e) => (e, false),
+            });
+        }
+        if !crate::profile_icon::available() {
+            return;
+        }
+        setting_divider(ui);
+        setting_row(
+            ui,
+            "言語バーのアイコン",
+            "言語バーと入力の切り替えに出る Sweet IME のアイコンを、上で選んだアイコンにします。管理者の許可が必要で、このパソコンのすべてのユーザーに反映されます。",
+            |ui| {
+                let busy = self.profile_icon.busy();
+                if ui
+                    .add_enabled(!busy, egui::Button::new("このアイコンにする"))
+                    .clicked()
+                {
+                    let icon = (style != AppIconStyle::Default).then(|| app_icon(style));
+                    self.profile_icon.apply(icon.as_ref(), ui.ctx());
+                }
+                if busy {
+                    ui.spinner();
+                }
+            },
+        );
     }
 
     /// "選ぶ…" and "削除" for one stored image. Returns whether it changed.

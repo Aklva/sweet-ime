@@ -733,7 +733,7 @@ pub fn stop_core(target: &Path) {
     // the DLLs and the dictionary mapped after an update or uninstall.
     // Their pending history is not flushed, which is acceptable for this
     // prototype and documented as a limitation.
-    for name in ["sweet-core-broker.exe", "sweet-core-server.exe"] {
+    for name in CORE_EXES {
         let _ = Command::new(system_dir(r"System32\taskkill.exe"))
             .args(["/F", "/IM", name])
             .creation_flags(CREATE_NO_WINDOW)
@@ -743,6 +743,102 @@ pub fn stop_core(target: &Path) {
             .status();
     }
     std::thread::sleep(Duration::from_millis(300));
+}
+
+/// Stops cores that still run from an executable `copy_files` moved aside.
+///
+/// A TSF client restarts the core as soon as `stop_core` ends it, so a core
+/// can start from the old executable just before it is replaced. That core
+/// keeps the per-user pipe, so the new one exits at once and the settings app
+/// sees a server image that no longer matches the install.
+pub fn stop_stale_core(target: &Path) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        PROCESS_NAME_WIN32, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    };
+
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut stopped = false;
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        if CORE_EXES.iter().any(|exe| name.eq_ignore_ascii_case(exe))
+            && let Ok(process) = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    false,
+                    entry.th32ProcessID,
+                )
+            }
+        {
+            let mut buffer = [0u16; 1024];
+            let mut size = buffer.len() as u32;
+            let image = unsafe {
+                QueryFullProcessImageNameW(
+                    process,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buffer.as_mut_ptr()),
+                    &mut size,
+                )
+            }
+            .ok()
+            .map(|()| PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize])));
+            if image.is_some_and(|image| is_stale_core_image(&image, target)) {
+                stopped |= unsafe { TerminateProcess(process, 1) }.is_ok();
+            }
+            unsafe {
+                let _ = CloseHandle(process);
+            }
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    unsafe {
+        let _ = CloseHandle(snapshot);
+    }
+    if stopped {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// The core executables `stop_core` and `stop_stale_core` look for.
+const CORE_EXES: [&str; 2] = ["sweet-core-broker.exe", "sweet-core-server.exe"];
+
+/// True for a core image in `target` that `replace_file` renamed to
+/// `<name>.<time>.<n>.old`.
+fn is_stale_core_image(image: &Path, target: &Path) -> bool {
+    let (Some(dir), Some(name)) = (image.parent(), image.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    same_dir(dir, target)
+        && name.ends_with(".old")
+        && CORE_EXES
+            .iter()
+            .any(|exe| name.starts_with(&format!("{exe}.")))
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let clean = |p: &Path| {
+        let text = p.to_string_lossy().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
+        text.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    clean(a) == clean(b)
 }
 
 /// Starts the core selected by `core-mode.txt` at the standard user's
@@ -1276,6 +1372,21 @@ mod tests {
         assert!(target.join("uninstall.exe").exists());
         assert!(remove_files(&target) || !target.join("system.dict").exists());
         assert!(!target.join("system.dict").exists());
+    }
+
+    #[test]
+    fn stale_core_images_are_renamed_cores_in_the_install_folder() {
+        let target = Path::new(r"C:\Program Files\SweetIME");
+        let stale = |p: &str| is_stale_core_image(Path::new(p), target);
+        assert!(stale(
+            r"C:\Program Files\SweetIME\sweet-core-broker.exe.1797593628043.0.old"
+        ));
+        assert!(stale(
+            r"\\?\c:\program files\sweetime\SWEET-CORE-SERVER.EXE.1.2.old"
+        ));
+        assert!(!stale(r"C:\Program Files\SweetIME\sweet-core-broker.exe"));
+        assert!(!stale(r"C:\Program Files\SweetIME\sweet_tsf.dll.1.0.old"));
+        assert!(!stale(r"C:\Other\sweet-core-broker.exe.1.0.old"));
     }
 
     #[test]
