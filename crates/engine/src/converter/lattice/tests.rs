@@ -399,6 +399,37 @@ fn compact_search_matches_full_lattice_for_every_hiragana() {
 }
 
 #[test]
+fn incremental_ties_prefer_later_extras_after_append_and_rollback() {
+    let Some(conv) = converter() else { return };
+    // Equalize the outgoing cost to both EOS and the next extra (lid 0).
+    // The first two compete within a rid, the last across different rids.
+    for text in ["あ", "あい", "あいう", "あい", "あ", "あいう"] {
+        let mut extras = Vec::new();
+        for (start, ch) in text.char_indices() {
+            for (rid, surface) in [(0, "甲"), (0, "乙"), (1, "丙")] {
+                extras.push(Extra {
+                    start,
+                    end: start + ch.len_utf8(),
+                    lid: 0,
+                    rid,
+                    cost: -100_000 - conv.dict.connection(rid, 0),
+                    surface: surface.into(),
+                    origin: Origin::User,
+                });
+            }
+        }
+        let (words, cost, _) = conv
+            .convert_single_incremental(text, &extras, "", None)
+            .unwrap();
+        let mut lat = conv.build_for_search(text, &[], &extras, "", true);
+        conv.viterbi(&mut lat);
+        assert_eq!(cost, lat.nodes[EOS as usize].best);
+        assert_eq!(words.len(), text.chars().count());
+        assert!(words.iter().all(|word| word.surface == "丙"));
+    }
+}
+
+#[test]
 fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
     let Some(conv) = converter() else { return };
     let unk = conv.dict.unknown_id();
