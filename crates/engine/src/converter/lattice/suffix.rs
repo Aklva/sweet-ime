@@ -27,7 +27,7 @@ pub(super) struct Suffix {
     min_right_from: Vec<i32>,
     // Precomputed FST cursors for each 3-byte step of base.text[pos..].
     cursors: Vec<Cursor>,
-    cursor_offsets: Vec<u32>,
+    crossing: Vec<Vec<(usize, Cursor)>>,
     // Incoming edges at each boundary strictly inside the edit.
     middle: Vec<Vec<(u16, i32)>>,
 }
@@ -217,16 +217,21 @@ impl Suffix {
             self.min_right_from[k] = suf_min;
         }
 
-        // Precompute FST cursors along base.text[pos..] so variants can jump
-        // directly to `shared` without re-walking the unchanged prefix.
-        self.cursors.clear();
-        self.cursor_offsets.clear();
-        self.cursor_offsets.reserve(n_chars + 1);
-        for pos in (0..len).step_by(3) {
-            self.cursor_offsets.push(self.cursors.len() as u32);
-            dict.prefix_cursors(&base.text[pos..], &mut self.cursors);
+        // Index viable word starts by edit boundary. Each variant visits
+        // only prefixes still in the FST, in the same order as the lattice.
+        if self.crossing.len() <= n_chars {
+            self.crossing.resize_with(n_chars + 1, Vec::new);
         }
-        self.cursor_offsets.push(self.cursors.len() as u32);
+        for starts in &mut self.crossing[..=n_chars] {
+            starts.clear();
+        }
+        for pos in (0..len).step_by(3) {
+            self.cursors.clear();
+            dict.prefix_cursors(&base.text[pos..], &mut self.cursors);
+            for (i, &cursor) in self.cursors.iter().enumerate() {
+                self.crossing[pos / 3 + i + 1].push((pos, cursor));
+            }
+        }
         self.ready = true;
     }
 
@@ -345,21 +350,11 @@ impl Suffix {
         let next = &self.next;
         let min_next = &self.min_next;
         let left_lbs = &self.left_lb;
-        let cursors = &self.cursors;
-        let cursor_offsets = &self.cursor_offsets;
-        for pos in (0..cut).step_by(3) {
-            let prefix_cursor = if pos < shared {
-                let c_idx = pos / 3;
-                let c_start = cursor_offsets[c_idx] as usize;
-                let c_end = cursor_offsets[c_idx + 1] as usize;
-                let steps = (shared - pos) / 3;
-                if steps > c_end - c_start {
-                    continue;
-                }
-                Some(cursors[c_start + steps - 1])
-            } else {
-                None
-            };
+        let crossing = self.crossing[shared / 3]
+            .iter()
+            .map(|&(pos, cursor)| (pos, Some(cursor)));
+        let inside = (shared..cut).step_by(3).map(|pos| (pos, None));
+        for (pos, prefix_cursor) in crossing.chain(inside) {
             let (before, after) = self.middle.split_at_mut(pos.saturating_sub(shared));
             let (preds, left_lb, use_var) = if SINGLE || pos <= shared {
                 (base.preds_at(pos), left_lbs[pos / 3], false)
@@ -476,6 +471,12 @@ impl Suffix {
             };
             if let Some(cursor) = prefix_cursor {
                 let skip = shared - pos;
+                // The kana cache includes the two-character prefix and a
+                // bitmap of valid third characters, including negative hits.
+                if skip <= 6 {
+                    dict.typo_prefix_costs_bounded(&text[pos..], skip, max_w, &mut visit);
+                    continue;
+                }
                 dict.prefix_costs_from_cursor_bounded(
                     &text[pos..],
                     skip,

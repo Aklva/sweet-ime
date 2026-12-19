@@ -1,6 +1,7 @@
 //! Measure synchronous key handling separately from live refinements.
 //! Run with cargo run --release -p sweet-cli --example live_latency.
 //! Set SWEET_ZENZ to the local model and SWEET_ZENZ_SIMD to select a CPU path.
+//! Set SWEET_ZENZ_CACHE to a cache directory to measure shared Q8 weights.
 //! Pass -- --dump to compare each pass against the first and write the
 //! last pass's preedits and suggestions to stdout. With --fresh, release
 //! conversion caches between passes while keeping the same loaded model.
@@ -66,8 +67,10 @@ fn main() -> anyhow::Result<()> {
     let mut initial = Vec::new();
     let mut converter = Converter::new(Dictionary::open("data/system.dict")?);
     if let Some(path) = std::env::var_os("SWEET_ZENZ") {
+        let cache = std::env::var_os("SWEET_ZENZ_CACHE").map(std::path::PathBuf::from);
         converter = converter.with_reranker(Box::new(ZenzReranker::new(Zenz::load_with_cache(
-            path, None,
+            path,
+            cache.as_deref(),
         )?)));
     }
     for pass in 0..4 {

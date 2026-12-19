@@ -158,6 +158,34 @@ fn edited_kana_costs_match_independent_lattices() {
 }
 
 #[test]
+fn bounded_crossing_costs_match_independent_lattices() {
+    let Some(conv) = converter() else { return };
+    for original in ["とうきょうえき", "きょうはあめです", "きょーと", "カタカナ"]
+    {
+        let mut cases = Vec::new();
+        for pos in (0..original.len()).step_by(3) {
+            for edit in ["", "ん", "あ", "しょ", "ー", "カ"] {
+                let text = format!("{}{edit}{}", &original[..pos], &original[pos + 3..]);
+                let exact = conv.typo_cost(&text);
+                cases.push((text, exact));
+            }
+        }
+        conv.score_typos_bounded(|cost| {
+            cost(original, i32::MAX);
+            for (text, exact) in cases {
+                for bound in [exact - 1, exact, exact + 1] {
+                    assert_eq!(
+                        cost(&text, bound).min(bound),
+                        exact.min(bound),
+                        "{original} -> {text} at {bound}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
 fn cached_kana_search_keeps_the_cheapest_word_for_every_pos_pair() {
     use std::collections::BTreeMap;
     let Some(conv) = converter() else { return };
