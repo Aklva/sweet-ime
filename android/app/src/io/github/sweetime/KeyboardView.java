@@ -171,6 +171,8 @@ final class KeyboardView extends View {
     private float rowHeightDp = 58;
     /** Row height of the 12-key flick pages. */
     private float flickRowHeightDp = 58;
+    /** Fixed total keyboard height in dp, or 0 to size from the row height. */
+    private int totalHeightDp = 0;
     private float punctuationWidth = 1;
 
     // Swiping on the space bar moves the caret; on the arrows also up and down.
@@ -219,15 +221,18 @@ final class KeyboardView extends View {
     void configure(Theme theme, boolean haptic, boolean sound, boolean kanaFlick, boolean englishFlick,
                    boolean numberRow, boolean keySymbols,
                    int kanaFlickBrackets, boolean keyPreview, boolean keyBorders, int keyHeightDp,
-                   int flickKeyHeightDp, int symbolWidth) {
+                   int flickKeyHeightDp, int totalHeightDp, int symbolWidth) {
         this.theme = theme;
         this.haptic = haptic;
         this.sound = sound;
         this.keyPreview = keyPreview;
         this.keyBorders = keyBorders;
-        boolean layoutChanged = keyHeightDp != rowHeightDp || flickKeyHeightDp != flickRowHeightDp;
+        boolean layoutChanged = keyHeightDp != rowHeightDp
+                || flickKeyHeightDp != flickRowHeightDp
+                || totalHeightDp != this.totalHeightDp;
         rowHeightDp = keyHeightDp;
         flickRowHeightDp = flickKeyHeightDp;
+        this.totalHeightDp = totalHeightDp;
         float width = symbolWidth == 0 ? 0.85f : symbolWidth == 2 ? 1.35f : 1f;
         if (kanaFlick != this.kanaFlick || englishFlick != this.englishFlick
                 || numberRow != this.numberRow || keySymbols != this.keySymbols
@@ -486,7 +491,9 @@ final class KeyboardView extends View {
     protected void onMeasure(int widthSpec, int heightSpec) {
         int w = MeasureSpec.getSize(widthSpec);
         float row = isFlickPage() ? flickRowHeightDp : rowHeightDp;
-        int h = (int) (rows.size() * row * density + 8 * density);
+        int h = totalHeightDp > 0
+                ? (int) (totalHeightDp * density)
+                : (int) (rows.size() * row * density + 8 * density);
         setMeasuredDimension(w, h);
     }
 

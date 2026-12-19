@@ -742,6 +742,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 Prefs.flag(this, Prefs.KEY_BORDERS, true),
                 Prefs.keyHeightDp(this),
                 Prefs.flickKeyHeightDp(this),
+                Prefs.fixedHeight(this) ? Prefs.totalHeightDp(this) : 0,
                 Prefs.number(this, Prefs.PUNCTUATION_WIDTH, 1));
         return fontChanged;
     }

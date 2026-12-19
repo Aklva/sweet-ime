@@ -473,8 +473,28 @@ public final class SettingsActivity extends Activity {
         layout.addView(prefToggle("数字の欄はテンキー",
                 "電話番号や認証コードなど数字の入力欄では、テンキーで開きます。",
                 Prefs.NUMBER_PAD, true));
-        layout.addView(heightSlider("キーの高さ（QWERTY）", Prefs.KEY_HEIGHT_DP, Prefs.keyHeightDp(this)));
-        layout.addView(heightSlider("キーの高さ（フリック）", Prefs.FLICK_KEY_HEIGHT_DP, Prefs.flickKeyHeightDp(this)));
+        boolean fixedHeight = Prefs.fixedHeight(this);
+        View totalHeight = heightSlider("キーボード全体の高さ", Prefs.TOTAL_HEIGHT_DP,
+                Prefs.totalHeightDp(this), Prefs.MIN_TOTAL_HEIGHT_DP, Prefs.MAX_TOTAL_HEIGHT_DP);
+        View qwertyHeight = heightSlider("キーの高さ（QWERTY）", Prefs.KEY_HEIGHT_DP,
+                Prefs.keyHeightDp(this), Prefs.MIN_KEY_HEIGHT_DP, Prefs.MAX_KEY_HEIGHT_DP);
+        View flickHeight = heightSlider("キーの高さ（フリック）", Prefs.FLICK_KEY_HEIGHT_DP,
+                Prefs.flickKeyHeightDp(this), Prefs.MIN_KEY_HEIGHT_DP, Prefs.MAX_KEY_HEIGHT_DP);
+        totalHeight.setVisibility(fixedHeight ? View.VISIBLE : View.GONE);
+        qwertyHeight.setVisibility(fixedHeight ? View.GONE : View.VISIBLE);
+        flickHeight.setVisibility(fixedHeight ? View.GONE : View.VISIBLE);
+        layout.addView(toggle("キーボードの高さを揃える",
+                "数字の段や記号ページ、日英の切り替えでキーボード全体の高さが変わらないようにします。",
+                fixedHeight, on -> {
+                    Prefs.keyboard(this).edit().putBoolean(Prefs.FIXED_HEIGHT, on).apply();
+                    totalHeight.setVisibility(on ? View.VISIBLE : View.GONE);
+                    qwertyHeight.setVisibility(on ? View.GONE : View.VISIBLE);
+                    flickHeight.setVisibility(on ? View.GONE : View.VISIBLE);
+                    return true;
+                }));
+        layout.addView(totalHeight);
+        layout.addView(qwertyHeight);
+        layout.addView(flickHeight);
         layout.addView(choice("QWERTY の句読点キーの幅", new String[] {"細め", "標準", "広め"}, Prefs.PUNCTUATION_WIDTH, 1));
         LinearLayout feedback = card("押したときの反応");
         feedback.addView(prefToggle("キーのプレビュー", "押したキーを大きく表示します。", Prefs.KEY_PREVIEW, true));
@@ -1721,8 +1741,8 @@ public final class SettingsActivity extends Activity {
                 });
     }
 
-    /** A slider for the row height in dp, saved as `key`. */
-    private View heightSlider(String title, String key, int current) {
+    /** A slider for a height value in dp, saved as `key`. */
+    private View heightSlider(String title, String key, int current, int minDp, int maxDp) {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(0, dp(10), 0, dp(6));
@@ -1734,14 +1754,14 @@ public final class SettingsActivity extends Activity {
         head.addView(value);
         col.addView(head);
         android.widget.SeekBar bar = new android.widget.SeekBar(this);
-        bar.setMax(Prefs.MAX_KEY_HEIGHT_DP - Prefs.MIN_KEY_HEIGHT_DP);
-        bar.setProgress(current - Prefs.MIN_KEY_HEIGHT_DP);
+        bar.setMax(maxDp - minDp);
+        bar.setProgress(current - minDp);
         bar.setProgressTintList(ColorStateList.valueOf(theme.accent));
         bar.setThumbTintList(ColorStateList.valueOf(theme.accent));
         bar.setContentDescription(title);
         bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(android.widget.SeekBar s, int progress, boolean user) {
-                int dp = Prefs.MIN_KEY_HEIGHT_DP + progress;
+                int dp = minDp + progress;
                 value.setText(dp + "dp");
                 if (user) Prefs.keyboard(SettingsActivity.this).edit().putInt(key, dp).apply();
             }
