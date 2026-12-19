@@ -212,17 +212,44 @@ impl Converter {
         if text.is_empty() {
             return Vec::new();
         }
-        let extras = self.extras_in_context(text, left_context);
-        if n == 1
+        let single = n == 1
             && boundaries.is_empty()
             && self
                 .active_context_stats(text, boundaries, left_context)
-                .is_none()
+                .is_none();
+        let dynamic = self.mutable_extras(text);
+        // ASCII spellings depend on the keys typed in this composition.
+        // Cache only pure kana, with no learned, user or external edges.
+        let cacheable = single
+            && left_context.is_empty()
+            && dynamic.is_empty()
+            && text.len() <= 96
+            && !self.private_mode()
+            && text.chars().all(super::is_kana);
+        let english = self.english_words_enabled();
+        if cacheable
+            && let Ok(last) = self.last_kana.try_lock()
+            && let Some((reading, enabled, best)) = last.as_ref()
+            && *enabled == english
+            && reading == text
+        {
+            return vec![best.clone()];
+        }
+        let extras = self.append_system_extras(text, left_context, dynamic);
+        if single
             && let Some((words, cost, _)) =
                 self.convert_single_incremental(text, &extras, left_context, None)
         {
             let segments = self.segment(words, boundaries);
-            return vec![Conversion { segments, cost }];
+            let best = Conversion { segments, cost };
+            if cacheable
+                && let Ok(mut last) = self.last_kana.try_lock()
+                && !self.private_mode()
+                && english == self.english_words_enabled()
+            {
+                *last = Some((text.to_owned(), english, best.clone()));
+            }
+            return vec![best];
         }
         let mut lat = self.build_for_search(text, boundaries, &extras, left_context, n == 1);
         self.viterbi(&mut lat);

@@ -8,6 +8,24 @@ fn converter() -> Option<Converter> {
 }
 
 #[test]
+fn repeated_best_respects_learning_boundaries_and_private_mode() {
+    let Some(conv) = converter() else { return };
+    let text = "きょうは";
+    let original = conv.convert(text, &[], 1);
+    assert_eq!(conv.convert(text, &[], 1), original);
+    assert!(conv.last_kana.lock().unwrap().is_some());
+    assert!(conv.convert(text, &[6], 1)[0].segments.len() >= 2);
+    conv.learn(text, "今日葉");
+    assert_eq!(conv.convert(text, &[], 1)[0].surface(), "今日葉");
+    conv.apply_options(&crate::Options {
+        private_mode: true,
+        ..Default::default()
+    });
+    assert_eq!(conv.convert(text, &[], 1), original);
+    assert!(conv.last_kana.lock().unwrap().is_none());
+}
+
+#[test]
 fn outgoing_runs_match_reverse_insertion_order_at_every_byte() {
     let Some(conv) = converter() else { return };
     let extra = |start, end| Extra {

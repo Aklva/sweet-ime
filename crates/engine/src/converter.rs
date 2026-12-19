@@ -185,6 +185,8 @@ pub trait ConverterApi: Send + Sync {
 }
 
 pub struct Converter {
+    // One context-free kana result. Mutable dictionaries are probed before lookup.
+    last_kana: Mutex<Option<(String, bool, Conversion)>>,
     completions: Mutex<CompletionCache>,
     stats: Option<Box<context_stats::ContextStats>>,
     dict: Dictionary,
@@ -534,6 +536,7 @@ impl Converter {
         }
         Self {
             dict,
+            last_kana: Mutex::default(),
             stats: None,
             kana_index: Default::default(),
             reranker: None,

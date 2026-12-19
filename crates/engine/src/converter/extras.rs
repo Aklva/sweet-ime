@@ -499,9 +499,23 @@ impl Converter {
     /// Every extra lattice word for `text` in `left_context`: learned and user
     /// dictionary words, numbers, spellings, and colloquial endings.
     pub(super) fn extras_in_context(&self, text: &str, left_context: &str) -> Vec<Extra> {
+        let out = self.mutable_extras(text);
+        self.append_system_extras(text, left_context, out)
+    }
+
+    pub(super) fn mutable_extras(&self, text: &str) -> Vec<Extra> {
         let mut out = self.learned_extras(text);
         self.user_extras(text, &mut out);
         self.external_extras(text, &mut out);
+        out
+    }
+
+    pub(super) fn append_system_extras(
+        &self,
+        text: &str,
+        left_context: &str,
+        mut out: Vec<Extra>,
+    ) -> Vec<Extra> {
         self.number_extras_in_context(text, left_context, &mut out);
         self.spelling_extras(text, &mut out);
         self.long_vowel_extras(text, &mut out);

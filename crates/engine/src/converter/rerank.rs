@@ -254,6 +254,7 @@ impl Converter {
     /// when the application loses focus. The next conversion is a little
     /// slower while it rebuilds them.
     pub fn release_memory(&self) {
+        *self.last_kana.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.completions.lock().unwrap_or_else(|e| e.into_inner()) =
             super::CompletionCache::default();
         super::lattice::release_scratch();

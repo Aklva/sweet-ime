@@ -41,7 +41,17 @@ enum CachedGreedy {
     Exited { prefix: Vec<u32>, prefix_score: f32 },
 }
 
+// Keep one bounded result with its KV state. Generation replaces both so a
+// hit always has the corresponding greedy trace and draft scores available.
+struct ScoreSnapshot {
+    candidates: Vec<Vec<u32>>,
+    mode: (bool, bool, bool),
+    scores: Vec<f32>,
+    offset: f32,
+}
+
 struct PrefixCache {
+    snapshot: Option<ScoreSnapshot>,
     tokens: Vec<u32>,
     /// Number of leading tokens in `tokens` that belong to the prompt itself
     /// (up to and including `OUTPUT_TAG`). Any trailing tokens in `tokens` are
@@ -1425,6 +1435,7 @@ impl Zenz {
             cached_tokens.extend_from_slice(&out[..keep_out]);
             *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
                 tokens: cached_tokens,
+                snapshot: None,
                 prompt_len: prompt_cache_len,
                 kv: cache,
                 next_greedy: (track_score && initial_prefix.is_none())
@@ -1589,11 +1600,22 @@ impl Zenz {
         } else {
             p - 1
         };
-        let cached = self
-            .prefix_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let mode = (relative, check_greedy, export_scores);
+        let cached = {
+            let mut slot = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = slot.as_ref()
+                && entry.prompt_len == prompt_len
+                && entry.tokens == ids
+                && let Some(last) = &entry.snapshot
+                && last.mode == mode
+                && last.candidates == toks
+                && !sweet_engine::cancel::is_cancelled()
+                && !sweet_engine::system_load::state().high_memory
+            {
+                return (last.scores.clone(), last.offset);
+            }
+            slot.take()
+        };
         let (mut cache, reuse) = match cached {
             Some(mut entry) => {
                 let common = entry
@@ -1767,7 +1789,17 @@ impl Zenz {
             cache.truncate(cached_len);
             cache.trim_excess(self.model.cfg.kv_dim());
             let has_full_prompt = cached_len >= prompt_len;
+            let snapshot = (cached_len == p
+                && toks.len() <= 32
+                && toks.iter().map(Vec::len).sum::<usize>() <= 1024)
+                .then(|| ScoreSnapshot {
+                    candidates: toks.to_vec(),
+                    mode,
+                    scores: scores.clone(),
+                    offset: shared_lp,
+                });
             *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
+                snapshot,
                 tokens: ids[..cached_len].to_vec(),
                 prompt_len,
                 kv: cache,
@@ -3231,6 +3263,31 @@ mod tests {
         let want = fresh.score_candidates(&p2, &c2, true);
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert!((g - w).abs() < 1e-3, "cand {i}: cached={g} vs fresh={w}");
+        }
+    }
+
+    #[test]
+    fn repeated_scores_preserve_candidate_order_and_scoring_mode() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(z) = Zenz::load(path) else { return };
+        let prompt = Zenz::prompt("きょうははしをわたる", "先ほどから");
+        let mut candidates = ["今日は橋を渡る", "今日は箸を渡る"].map(str::to_owned);
+        let first = z.score(&prompt, &candidates);
+        assert_eq!(first, z.score(&prompt, &candidates));
+        candidates.reverse();
+        let reversed = z.score(&prompt, &candidates);
+        for (a, b) in first.iter().rev().zip(&reversed) {
+            assert!((a - b).abs() < 1e-3);
+        }
+        let relative = z.score_candidates_opt(&prompt, &candidates, true, true);
+        z.release_memory();
+        assert!(z.prefix_cache.lock().unwrap().is_none());
+        let fresh = z.score_candidates_opt(&prompt, &candidates, true, true);
+        for (a, b) in relative.iter().zip(&fresh) {
+            assert!((a - b).abs() < 1e-3);
         }
     }
 
