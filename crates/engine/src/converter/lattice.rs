@@ -482,9 +482,15 @@ impl ViterbiScratch {
     }
 
     fn prepare(&mut self, pos_count: usize, span: usize) -> u32 {
+        if self.outgoing.len() < pos_count {
+            self.outgoing.resize(pos_count, (u32::MAX, 0));
+        }
+        self.prepare_incoming(pos_count, span)
+    }
+
+    fn prepare_incoming(&mut self, pos_count: usize, span: usize) -> u32 {
         if self.incoming.len() < pos_count {
             self.incoming.resize(pos_count, (u32::MAX, i32::MAX, NONE));
-            self.outgoing.resize(pos_count, (u32::MAX, 0));
         }
         let span_u32 = u32::try_from(span).unwrap_or(u32::MAX);
         if self

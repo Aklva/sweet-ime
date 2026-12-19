@@ -550,6 +550,9 @@ fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
 
     let cases: &[(&str, &str)] = &[
         ("", "きょうはいいてんきですね"),
+        ("", "にほんごのへんかんこうほ"),
+        ("", "いちにちにさんにんずつ"),
+        ("", "しがつついたちにいっかい"),
         ("", "わたしはにほんごのにゅうりょくほうしきをつくっています"),
         ("", "はしでたべるはしをわたる"),
         ("", "かみをきるときかいがこしょうした"),
@@ -592,6 +595,32 @@ fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
                 inc, full,
                 "backspace mismatch ctx={ctx:?} prefix={prefix:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn cold_single_best_matches_full_viterbi_for_evaluation_readings() {
+    let Some(conv) = converter() else { return };
+    for cases in [
+        include_str!("../../../../../eval/everyday.tsv"),
+        include_str!("../../../../../eval/newwords.tsv"),
+    ] {
+        for text in cases
+            .lines()
+            .filter(|l| l.starts_with("OK:"))
+            .filter_map(|l| l.split('\t').nth(1))
+        {
+            conv.release_memory();
+            let extras = conv.extras_in_context(text, "");
+            let (words, cost, _) = conv
+                .convert_single_incremental(text, &extras, "", None)
+                .unwrap();
+            let mut lat = conv.build_for_search(text, &[], &extras, "", true);
+            conv.viterbi(&mut lat);
+            let path = conv.best_path(&lat).unwrap();
+            assert_eq!(cost, lat.nodes[EOS as usize].best, "{text}");
+            assert_eq!(words, conv.to_words(&lat, text, &path), "{text}");
         }
     }
 }

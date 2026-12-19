@@ -1076,33 +1076,51 @@ impl Model {
                         // 7) FFN up-projection (`fc_w`) + activation + quantization -> `ff_act`.
                         let fc1_counter = &counters_ref[c_idx];
                         c_idx += 1;
-                        unsafe {
-                            matmul_weight_team_blocks(
-                                Product {
-                                    act: &*act_ref.get(),
-                                    w: &ql.fc_w,
-                                    bias: (!is_llama).then_some(l.fc_b),
-                                    rows: active,
-                                    accumulate: false,
-                                },
-                                ffp.0,
-                                0..total_fc_blocks,
-                                threads,
-                                fc1_counter,
-                            );
-                        }
-                        barrier.wait();
-                        unsafe {
-                            if is_llama {
-                                quantize_swiglu_team(
-                                    ffp.0, n_ff, ff_kpad, ff_groups, ff_qp.0, ff_sp.0, ar0, ar1,
+                        let up = Product {
+                            act: unsafe { &*act_ref.get() },
+                            w: &ql.fc_w,
+                            bias: (!is_llama).then_some(l.fc_b),
+                            rows: active,
+                            accumulate: false,
+                        };
+                        #[cfg(target_arch = "x86_64")]
+                        let tiled = !is_llama
+                            && n_ff == ff_kpad
+                            && unsafe {
+                                crate::kernels::project_gelu_tiles(
+                                    up,
+                                    ffp.0,
+                                    ff_qp.0,
+                                    ff_sp.0,
                                     shift,
+                                    fc1_counter,
+                                )
+                            };
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let tiled = false;
+                        if !tiled {
+                            unsafe {
+                                matmul_weight_team_blocks(
+                                    up,
+                                    ffp.0,
+                                    0..total_fc_blocks,
+                                    threads,
+                                    fc1_counter,
                                 );
-                            } else {
-                                quantize_gelu_groups_team(
-                                    ffp.0, n_ff, ff_kpad, ff_groups, ff_qp.0, ff_sp.0, active,
-                                    shift, tid, threads,
-                                );
+                            }
+                            barrier.wait();
+                            unsafe {
+                                if is_llama {
+                                    quantize_swiglu_team(
+                                        ffp.0, n_ff, ff_kpad, ff_groups, ff_qp.0, ff_sp.0, ar0,
+                                        ar1, shift,
+                                    );
+                                } else {
+                                    quantize_gelu_groups_team(
+                                        ffp.0, n_ff, ff_kpad, ff_groups, ff_qp.0, ff_sp.0, active,
+                                        shift, tid, threads,
+                                    );
+                                }
                             }
                         }
                         barrier.wait();

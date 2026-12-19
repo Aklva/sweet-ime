@@ -1372,6 +1372,52 @@ pub(crate) unsafe fn quantize_gelu_team(
     }
 }
 
+/// Claim complete Q8 output groups and consume each tile before moving on.
+/// The caller provides disjoint output storage and waits for all workers
+/// before the down projection. Returns false if the split path is needed.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn project_gelu_tiles(
+    p: Product<WeightMatrix>,
+    fp: *mut f32,
+    qp: *mut i8,
+    sp: *mut f32,
+    shift: bool,
+    counter: &std::sync::atomic::AtomicUsize,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // At larger row counts, distributing single projection blocks balances
+    // the team better than keeping pairs of blocks on the same worker.
+    let WeightMatrix::Q8(w) = p.w else {
+        return false;
+    };
+    if p.rows > 3 || !has_avx2_fma() || !w.n.is_multiple_of(GROUP) {
+        return false;
+    }
+    let groups = w.n / GROUP;
+    let product = p.with(w);
+    loop {
+        let first = counter.fetch_add(2, Relaxed);
+        if first >= groups {
+            break;
+        }
+        let end = (first + 2).min(groups);
+        let len = (end - first) * GROUP;
+        // Two 16-column blocks per quantization group. Each claim owns
+        // these columns for every row of all three buffers.
+        unsafe {
+            matmul_q8_blocks(&product, fp, first * 2..end * 2);
+            for row in 0..p.rows {
+                let g = row * groups + first;
+                let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
+                let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
+                let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
+                quantize_gelu_group_range_avx2(src, len, dst, scales, 0, end - first, shift);
+            }
+        }
+    }
+    true
+}
+
 /// Fused GELU + per-group INT8 quantization parallelized across `(row, group)`
 /// tiles so every worker gets equal work regardless of batch size `active`.
 #[allow(clippy::too_many_arguments)]
@@ -1399,10 +1445,15 @@ pub(crate) unsafe fn quantize_gelu_groups_team(
             let r = item / groups;
             let g0 = item % groups;
             let take = (end_item - item).min(groups - g0);
-            let src = unsafe { std::slice::from_raw_parts(fp.add(r * k), k) };
-            let qc = unsafe { std::slice::from_raw_parts_mut(qp.add(r * k_pad), k_pad) };
-            let sc = unsafe { std::slice::from_raw_parts_mut(sp.add(r * groups), groups) };
-            unsafe { quantize_gelu_group_range_avx2(src, k_pad, qc, sc, g0, g0 + take, shift) };
+            // Workers can own different groups in the same row. Borrow
+            // only this worker's interval, including for the mutable outputs.
+            unsafe {
+                let len = take * GROUP;
+                let src = std::slice::from_raw_parts(fp.add(r * k + g0 * GROUP), len);
+                let qc = std::slice::from_raw_parts_mut(qp.add(r * k_pad + g0 * GROUP), len);
+                let sc = std::slice::from_raw_parts_mut(sp.add(r * groups + g0), take);
+                quantize_gelu_group_range_avx2(src, len, qc, sc, 0, take, shift);
+            }
             item += take;
         }
         return;
@@ -2885,6 +2936,58 @@ unsafe fn matmul_q8_avx2(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::R
     }
 }
 
+/// A down-projection strip spans 48 KiB at k=3072. Reuse each 12 KiB
+/// panel across up to 24 rows, without changing the floating-point sum
+/// order. Bias and output scales apply only after the last panel.
+/// Returns the first row still needing the small-batch kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx2_down_panels(
+    a: &QuantizedRows,
+    strip: *const i8,
+    ws: *const i16,
+    sp: *const f32,
+    bp: *const f32,
+    y: *mut f32,
+    m: usize,
+    j: usize,
+    n: usize,
+    accumulate: bool,
+) -> usize {
+    const PANEL: usize = 24;
+    let mut carry = [[0.0f32; 3 * 16]; 8];
+    let mut i = 0;
+    while i + 12 <= m {
+        let tiles = ((m - i) / 3).min(carry.len());
+        for g in (0..a.groups).step_by(PANEL) {
+            for (tile, sums) in carry[..tiles].iter_mut().enumerate() {
+                // Each tile holds three full rows of sixteen unscaled sums.
+                unsafe {
+                    micro_q8_avx2_3x16_shifted_reg::<true>(
+                        a,
+                        strip,
+                        ws,
+                        sp,
+                        bp,
+                        y,
+                        i + tile * 3,
+                        j,
+                        n,
+                        accumulate,
+                        g,
+                        (g + PANEL).min(a.groups),
+                        sums.as_mut_ptr(),
+                    );
+                }
+            }
+        }
+        i += tiles * 3;
+    }
+    i
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -2958,6 +3061,9 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
         let mut i = 0;
         #[cfg(target_arch = "x86_64")]
         if SHIFTED && a.qmax <= 63 {
+            if a.groups >= 64 && m >= 12 {
+                i = unsafe { avx2_down_panels(a, strip, ws, sp, bp, y, m, j, w.n, accumulate) };
+            }
             while i < m {
                 let rem = m - i;
                 unsafe {
@@ -2967,8 +3073,20 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
                         );
                         i += 4;
                     } else if rem >= 3 {
-                        micro_q8_avx2_3x16_shifted_reg(
-                            a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                        micro_q8_avx2_3x16_shifted_reg::<false>(
+                            a,
+                            strip,
+                            ws,
+                            sp,
+                            bp,
+                            y,
+                            i,
+                            j,
+                            w.n,
+                            accumulate,
+                            0,
+                            a.groups,
+                            std::ptr::null_mut(),
                         );
                         i += 3;
                     } else if rem == 2 {
@@ -6469,7 +6587,7 @@ unsafe fn micro_q8_avx2_2x16_shifted_reg(
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn micro_q8_avx2_3x16_shifted_reg(
+unsafe fn micro_q8_avx2_3x16_shifted_reg<const PARTIAL: bool>(
     a: &QuantizedRows,
     strip: *const i8,
     sums: *const i16,
@@ -6482,6 +6600,7 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg(
     accumulate: bool,
     g_start: usize,
     g_end: usize,
+    carry: *mut f32,
 ) {
     use std::arch::x86_64::*;
     unsafe {
@@ -6491,6 +6610,14 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg(
         let mut f11 = _mm256_setzero_ps();
         let mut f20 = _mm256_setzero_ps();
         let mut f21 = _mm256_setzero_ps();
+        if PARTIAL && g_start != 0 {
+            f00 = _mm256_loadu_ps(carry);
+            f01 = _mm256_loadu_ps(carry.add(8));
+            f10 = _mm256_loadu_ps(carry.add(16));
+            f11 = _mm256_loadu_ps(carry.add(24));
+            f20 = _mm256_loadu_ps(carry.add(32));
+            f21 = _mm256_loadu_ps(carry.add(40));
+        }
         let xq0 = a.q.as_ptr().add(i * a.k_pad);
         let xq1 = xq0.add(a.k_pad);
         let xq2 = xq1.add(a.k_pad);
@@ -6561,6 +6688,15 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg(
             let sx2 = _mm256_set1_ps(*xs2.add(g));
             f20 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i20), sx2, f20);
             f21 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i21), sx2, f21);
+        }
+        if PARTIAL && g_end < a.groups {
+            _mm256_storeu_ps(carry, f00);
+            _mm256_storeu_ps(carry.add(8), f01);
+            _mm256_storeu_ps(carry.add(16), f10);
+            _mm256_storeu_ps(carry.add(24), f11);
+            _mm256_storeu_ps(carry.add(32), f20);
+            _mm256_storeu_ps(carry.add(40), f21);
+            return;
         }
         if j + 16 <= n {
             let sc0 = _mm256_loadu_ps(scales.add(j));
@@ -6803,10 +6939,68 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tiled_projection_matches_separate_projection_and_gelu() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let (m, k, n) = (3, 128, 96);
+        let (x, w, b) = test_matrix(m, k, n);
+        let mut a = QuantizedRows::default();
+        a.quantize(&x, m, k);
+        let w = WeightMatrix::Q8(Q8Matrix::from_f32(&w, k, n));
+        let p = Product {
+            act: &a,
+            w: &w,
+            bias: Some(&b),
+            rows: m,
+            accumulate: false,
+        };
+        let mut fp = vec![0.0; m * n];
+        let mut other = fp.clone();
+        let mut q = vec![0; m * n];
+        let mut scales = vec![0.0; m * n / GROUP];
+        let mut q2 = q.clone();
+        let mut s2 = scales.clone();
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        unsafe {
+            assert!(project_gelu_tiles(
+                p,
+                fp.as_mut_ptr(),
+                q.as_mut_ptr(),
+                scales.as_mut_ptr(),
+                false,
+                &counter
+            ));
+            let WeightMatrix::Q8(weights) = &w else {
+                unreachable!()
+            };
+            matmul_q8_blocks(&p.with(weights), other.as_mut_ptr(), 0..n / 16);
+            quantize_gelu_team(
+                other.as_mut_ptr(),
+                n,
+                n,
+                n / GROUP,
+                q2.as_mut_ptr(),
+                s2.as_mut_ptr(),
+                0,
+                m,
+                false,
+            );
+        }
+        assert_eq!(q, q2);
+        assert_eq!(scales, s2);
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn q8_shifted_kernels_match_generic() {
-        for m in 2..=15 {
-            for (k, n) in [(64, 37), (128, 64), (768, 48), (3072, 32)] {
+        if !has_avx2_fma() {
+            return;
+        }
+        for m in (2..=15).chain([25, 49]) {
+            for (k, n) in [(64, 37), (128, 64), (768, 48), (2051, 17), (3072, 32)] {
                 let (x, w, b) = test_matrix(m, k, n);
                 let q = Q8Matrix::from_f32(&w, k, n);
                 let mut a = QuantizedRows::default();
