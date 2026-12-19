@@ -9,8 +9,8 @@ use crate::kernels::quantized::matmul_weight_team_blocks;
 use crate::kernels::{
     Attention, GROUP, Q8_0Matrix, Q8Matrix, QuantizedRows, SendMutPtr, WeightMatrix,
     apply_rope_interleaved_f32, argmax_with_max_f32, log_normalizer_f32, log_sum_exp_with_max_f32,
-    quantize_gelu_team, quantize_layer_norm_team, quantize_one_row_team, quantize_rms_norm_team,
-    quantize_swiglu_team, run_team, team_threads,
+    quantize_gelu_groups_team, quantize_layer_norm_team, quantize_one_row_team,
+    quantize_rms_norm_team, quantize_swiglu_team, run_team, team_threads,
 };
 
 mod gguf;
@@ -275,13 +275,19 @@ impl KvCache {
 
     fn extend_for_forward(&mut self, rows: usize, width: usize) {
         let required = rows.checked_mul(width).expect("kv cache length overflow");
-        // Leave room for incremental decoding without doubling all K/V
-        // allocations when a single token crosses a capacity boundary.
+        // Reserve exact capacity on the initial prompt prefill so short
+        // one-shot forwards do not over-allocate, then grow in chunks during
+        // incremental decoding.
         let growth = rows.div_ceil(16).next_power_of_two().max(16);
         let target = rows.next_multiple_of(growth).saturating_mul(width);
         for buf in self.k.iter_mut().chain(self.v.iter_mut()) {
-            if rows > 48 && required > buf.capacity() {
-                buf.reserve_exact(target - buf.len());
+            if required > buf.capacity() {
+                let cap_target = if buf.capacity() == 0 {
+                    required
+                } else {
+                    target
+                };
+                buf.reserve_exact(cap_target.saturating_sub(buf.len()));
             }
             buf.resize(required, 0.0);
         }
@@ -566,13 +572,16 @@ impl Model {
         logits_from: usize,
         f: impl FnOnce(&[f32]) -> T + Send,
     ) -> T {
-        // Keep the layer work on the same workers as the matrix products.
-        let cancel = sweet_engine::cancel::current();
-        crate::kernels::pool().install(|| {
-            in_pool_with(cancel, || {
-                self.forward_impl(tokens, Some(parents), cache, save_kv_prefix, logits_from, f)
+        if crate::kernels::pool().current_thread_index().is_some() {
+            self.forward_impl(tokens, Some(parents), cache, save_kv_prefix, logits_from, f)
+        } else {
+            let cancel = sweet_engine::cancel::current();
+            crate::kernels::pool().install(|| {
+                in_pool_with(cancel, || {
+                    self.forward_impl(tokens, Some(parents), cache, save_kv_prefix, logits_from, f)
+                })
             })
-        })
+        }
     }
 
     fn forward_impl<T>(
@@ -694,9 +703,9 @@ impl Model {
                 .collect();
 
             // All projections use at least `rows` rows. For AVX2 packed Q8
-            // batches, pay the +64 bias once per activation instead of once
-            // per 16 output columns. Mixed weight formats require signed rows.
-            let shift = rows >= 4
+            // batches (`rows >= 2`), fold the +64 bias during quantization once
+            // per activation instead of once per 16 output columns.
+            let shift = rows >= 2
                 && crate::kernels::activation_qmax() == 63
                 && matches!(self.wte_t_w, WeightMatrix::Q8(_))
                 && self.weight_layers.iter().all(|l| {
@@ -704,18 +713,6 @@ impl Model {
                         .iter()
                         .all(|w| matches!(w, WeightMatrix::Q8(_)))
                 });
-            let shift_rows = |ptr: SendMutPtr<i8>, k: usize, start: usize, end: usize| {
-                if shift {
-                    // SAFETY: each worker owns the rows it just quantized.
-                    // Projections read them only after the team barrier.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts_mut(ptr.0.add(start * k), (end - start) * k)
-                    };
-                    for x in bytes {
-                        *x = x.wrapping_add(64);
-                    }
-                }
-            };
             let (raw_act_qp, raw_act_sp, e_kpad, e_groups) =
                 act.0.get_mut().prepare_for_team(t, e, shift);
             let (raw_ff_qp, raw_ff_sp, ff_kpad, ff_groups) =
@@ -814,16 +811,15 @@ impl Model {
                             if is_llama {
                                 quantize_rms_norm_team(
                                     xp.0, l.ln1_w, eps, e, e_kpad, e_groups, act_qp.0, act_sp.0,
-                                    er0, er1,
+                                    er0, er1, shift,
                                 );
                             } else {
                                 quantize_layer_norm_team(
                                     xp.0, l.ln1_w, l.ln1_b, eps, e, e_kpad, e_groups, act_qp.0,
-                                    act_sp.0, er0, er1,
+                                    act_sp.0, er0, er1, shift,
                                 );
                             }
                         }
-                        shift_rows(act_qp, e_kpad, er0, er1);
                         barrier.wait();
 
                         // 2) QKV projection.
@@ -950,59 +946,70 @@ impl Model {
                         }
                         let att_counter = &counters_ref[c_idx];
                         c_idx += 1;
-                        let att_step = if active >= 32 { 2 } else { 1 };
                         let att_row: &mut [f32] = if e <= att_stack.len() {
                             &mut att_stack[..e]
                         } else {
                             &mut att_heap[..e]
                         };
-                        if max_ctx <= 256 {
-                            let mut row_scores = [0.0f32; 256];
+                        let mut stack_scores = [0.0f32; 256];
+                        let mut heap_scores = Vec::new();
+                        let row_scores: &mut [f32] = if max_ctx <= stack_scores.len() {
+                            &mut stack_scores[..max_ctx]
+                        } else {
+                            heap_scores.resize(max_ctx, 0.0);
+                            &mut heap_scores
+                        };
+                        if attention.can_quantize_head64_direct(e_kpad) {
+                            let att_step = if active >= 48 { 2 } else { 1 };
                             loop {
                                 let i0 = att_counter.fetch_add(att_step, Ordering::Relaxed);
                                 if i0 >= active {
                                     break;
                                 }
                                 let i1 = (i0 + att_step).min(active);
-                                for rel in i0..i1 {
+                                for idx in i0..i1 {
+                                    // Process longer-context rows first so heavy rows do not trail at the barrier.
+                                    let rel = active - 1 - idx;
                                     let row_i = start + rel;
                                     let (as_, ae) = anc_ranges_ref[row_i];
-                                    attention.row(
-                                        row_i,
-                                        &anc_data_ref[as_..ae],
-                                        att_row,
-                                        &mut row_scores[..max_ctx],
-                                    );
                                     unsafe {
-                                        quantize_one_row_team(
-                                            att_row, e, e_kpad, e_groups, act_qp.0, act_sp.0, rel,
+                                        attention.row_quantized(
+                                            row_i,
+                                            &anc_data_ref[as_..ae],
+                                            row_scores,
+                                            act_qp.0,
+                                            act_sp.0,
+                                            rel,
+                                            e_kpad,
+                                            e_groups,
+                                            shift,
                                         );
-                                        shift_rows(act_qp, e_kpad, rel, rel + 1);
                                     }
                                 }
                             }
                         } else {
-                            let mut row_scores = vec![0.0f32; max_ctx];
+                            let att_step = if active >= 32 { 2 } else { 1 };
                             loop {
                                 let i0 = att_counter.fetch_add(att_step, Ordering::Relaxed);
                                 if i0 >= active {
                                     break;
                                 }
                                 let i1 = (i0 + att_step).min(active);
-                                for rel in i0..i1 {
+                                for idx in i0..i1 {
+                                    let rel = active - 1 - idx;
                                     let row_i = start + rel;
                                     let (as_, ae) = anc_ranges_ref[row_i];
                                     attention.row(
                                         row_i,
                                         &anc_data_ref[as_..ae],
                                         att_row,
-                                        &mut row_scores,
+                                        row_scores,
                                     );
                                     unsafe {
                                         quantize_one_row_team(
                                             att_row, e, e_kpad, e_groups, act_qp.0, act_sp.0, rel,
+                                            shift,
                                         );
-                                        shift_rows(act_qp, e_kpad, rel, rel + 1);
                                     }
                                 }
                             }
@@ -1045,6 +1052,7 @@ impl Model {
                                     act_sp.0,
                                     ar0,
                                     ar1,
+                                    shift,
                                 );
                             } else {
                                 quantize_layer_norm_team(
@@ -1059,10 +1067,10 @@ impl Model {
                                     act_sp.0,
                                     ar0,
                                     ar1,
+                                    shift,
                                 );
                             }
                         }
-                        shift_rows(act_qp, e_kpad, ar0, ar1);
                         barrier.wait();
 
                         // 7) FFN up-projection (`fc_w`) + activation + quantization -> `ff_act`.
@@ -1088,14 +1096,15 @@ impl Model {
                             if is_llama {
                                 quantize_swiglu_team(
                                     ffp.0, n_ff, ff_kpad, ff_groups, ff_qp.0, ff_sp.0, ar0, ar1,
+                                    shift,
                                 );
                             } else {
-                                quantize_gelu_team(
-                                    ffp.0, n_ff, ff_kpad, ff_groups, ff_qp.0, ff_sp.0, ar0, ar1,
+                                quantize_gelu_groups_team(
+                                    ffp.0, n_ff, ff_kpad, ff_groups, ff_qp.0, ff_sp.0, active,
+                                    shift, tid, threads,
                                 );
                             }
                         }
-                        shift_rows(ff_qp, ff_kpad, ar0, ar1);
                         barrier.wait();
 
                         // 8) FFN down-projection `fc2_w` -> `x[start..t]`.
@@ -1145,6 +1154,7 @@ impl Model {
                                     act_sp.0,
                                     lr0,
                                     lr1,
+                                    shift,
                                 );
                             } else {
                                 quantize_layer_norm_team(
@@ -1159,10 +1169,10 @@ impl Model {
                                     act_sp.0,
                                     lr0,
                                     lr1,
+                                    shift,
                                 );
                             }
                         }
-                        shift_rows(act_qp, e_kpad, lr0, lr1);
                         barrier.wait();
 
                         let lm_counter = &counters_ref[c_idx];

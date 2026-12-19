@@ -5,6 +5,8 @@
 use std::sync::{Arc, OnceLock};
 
 pub(crate) mod quantized;
+#[cfg(target_arch = "x86_64")]
+mod sse;
 pub use quantized::{
     IQ4_XS_BLOCK_BYTES, IQ4_XS_BLOCK_ELEMS, Iq4XsMatrix, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS,
     Q8_0Matrix, WeightMatrix, matmul_weight_prequantized,
@@ -201,13 +203,7 @@ pub(crate) fn team_threads(t: usize, e: usize) -> usize {
         return 1;
     }
     let n = pool().current_num_threads();
-    let cap = if t == 1 {
-        n.min(4)
-    } else if t <= 8 {
-        n.min(6)
-    } else {
-        n
-    };
+    let cap = if t == 1 { n.min(6) } else { n };
     if load.high_cpu { cap.min(2) } else { cap }
 }
 
@@ -479,47 +475,137 @@ impl Q8Matrix {
     }
 }
 
+/// The x86 instruction sets the kernels use, from oldest to newest. Each
+/// level includes the ones before it.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SimdLevel {
+    /// Portable Rust only. x86-64 CPUs all have SSE2, so only
+    /// `SWEET_ZENZ_SIMD=generic` picks this there.
+    Generic,
+    /// SSE2, which every x86-64 CPU has (x86-64-v1).
+    Sse2,
+    /// SSSE3 and SSE4.1, for CPUs without AVX such as Nehalem.
+    Sse41,
+    /// The SSE4.1 kernels in VEX encoding, with 256-bit float steps, for
+    /// CPUs with AVX but not AVX2 such as Sandy Bridge and Ivy Bridge.
+    Avx,
+    Avx2Fma,
+    AvxVnni,
+    Avx512Vnni,
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl SimdLevel {
+    fn detect() -> Self {
+        use std::arch::is_x86_feature_detected as has;
+        let avx2_fma = has!("avx2") && has!("fma");
+        #[cfg(target_arch = "x86_64")]
+        if avx2_fma && has!("avx512f") && has!("avx512bw") && has!("avx512vl") && has!("avx512vnni")
+        {
+            return Self::Avx512Vnni;
+        }
+        if avx2_fma && has!("avxvnni") {
+            Self::AvxVnni
+        } else if avx2_fma {
+            Self::Avx2Fma
+        } else if has!("ssse3") && has!("sse4.1") && has!("avx") {
+            Self::Avx
+        } else if has!("ssse3") && has!("sse4.1") {
+            Self::Sse41
+        } else if has!("sse2") {
+            Self::Sse2
+        } else {
+            Self::Generic
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "generic" | "scalar" => Self::Generic,
+            "sse2" => Self::Sse2,
+            "sse" | "sse4.1" | "sse41" | "ssse3" => Self::Sse41,
+            "avx" => Self::Avx,
+            "avx2" => Self::Avx2Fma,
+            "avxvnni" | "avx-vnni" => Self::AvxVnni,
+            "avx512" | "avx512vnni" | "avx512-vnni" => Self::Avx512Vnni,
+            _ => return None,
+        })
+    }
+}
+
+/// The newest instruction set this CPU has. `SWEET_ZENZ_SIMD` (`generic`,
+/// `sse2`, `sse`, `avx`, `avx2`, `avxvnni`, `avx512`) can lower it, to measure or test the
+/// kernels older CPUs use; it never raises it above what the CPU has.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn simd_level() -> SimdLevel {
+    static LEVEL: OnceLock<SimdLevel> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let detected = SimdLevel::detect();
+        std::env::var("SWEET_ZENZ_SIMD")
+            .ok()
+            .and_then(|name| SimdLevel::from_name(&name))
+            .map_or(detected, |cap| cap.min(detected))
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn has_avx512vnni() -> bool {
-    std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-        && std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx512bw")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("avx512vnni")
+    simd_level() >= SimdLevel::Avx512Vnni
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn has_avxvnni() -> bool {
-    std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-        && std::arch::is_x86_feature_detected!("avxvnni")
+    simd_level() >= SimdLevel::AvxVnni
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn has_avx2_fma() -> bool {
-    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    simd_level() >= SimdLevel::Avx2Fma
+}
+
+/// SSE2 without AVX2: the 128-bit float helpers and the `pmaddwd` matmul
+/// (x86-64 only).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn has_sse2() -> bool {
+    simd_level() >= SimdLevel::Sse2
+}
+
+/// SSSE3 and SSE4.1 without AVX2: the `pmaddubsw` matmul (x86-64 only).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn has_sse41() -> bool {
+    simd_level() >= SimdLevel::Sse41
+}
+
+/// AVX without AVX2: the 128-bit kernels in VEX encoding (x86-64 only).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn has_avx() -> bool {
+    simd_level() >= SimdLevel::Avx
 }
 
 /// Activation quantization range: on AVX2+FMA CPUs without VNNI, using
 /// `[-63, 63]` guarantees two `vpmaddubsw` products (`<= 2 * 2 * 63 * 127 = 32,004`)
 /// fit in signed 16-bit without saturating, halving `vpmaddwd` and `vpaddd`
-/// instructions in the matmul inner loop.
+/// instructions in the matmul inner loop. The SSE4.1 kernels use the same
+/// range to add 64 and multiply the activations as unsigned bytes.
 #[inline]
 pub(crate) fn activation_qmax() -> u8 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         static QMAX: OnceLock<u8> = OnceLock::new();
         *QMAX.get_or_init(|| {
-            let avx2_fma = has_avx2_fma();
             #[cfg(target_arch = "x86_64")]
-            let has_vnni = has_avx512vnni() || has_avxvnni();
+            let narrow = has_sse41() && !has_avx512vnni() && !has_avxvnni();
             #[cfg(target_arch = "x86")]
-            let has_vnni = has_avxvnni();
-            if avx2_fma && !has_vnni { 63 } else { 127 }
+            let narrow = has_avx2_fma() && !has_avxvnni();
+            if narrow { 63 } else { 127 }
         })
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -646,9 +732,7 @@ impl QuantizedRows {
         let b = &b[..e];
         let run_chunk = |r0: usize, rm: usize, qc: &mut [i8], sc: &mut [f32]| {
             #[cfg(target_arch = "x86_64")]
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if has_avx2_fma() {
                 for r in 0..rm {
                     // SAFETY: AVX2+FMA is available and slice bounds are validated above.
                     unsafe {
@@ -660,6 +744,7 @@ impl QuantizedRows {
                             k_pad,
                             &mut qc[r * k_pad..(r + 1) * k_pad],
                             &mut sc[r * groups..(r + 1) * groups],
+                            false,
                         );
                     }
                 }
@@ -770,9 +855,7 @@ impl QuantizedRows {
         let run_chunk = |fc: &mut [f32], qc: &mut [i8], sc: &mut [f32]| {
             let rm = qc.len() / k_pad;
             #[cfg(target_arch = "x86_64")]
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if has_avx2_fma() {
                 for r in 0..rm {
                     // SAFETY: AVX2+FMA is available and slice bounds are validated above.
                     unsafe {
@@ -781,6 +864,7 @@ impl QuantizedRows {
                             k_pad,
                             &mut qc[r * k_pad..(r + 1) * k_pad],
                             &mut sc[r * groups..(r + 1) * groups],
+                            false,
                         );
                     }
                 }
@@ -1046,9 +1130,17 @@ impl QuantizedRows {
     }
 }
 
+#[inline]
+fn shift_i8_slice(slice: &mut [i8]) {
+    for x in slice {
+        *x = x.wrapping_add(64);
+    }
+}
+
 /// Quantizes one row `x` (`[1, k]`) into pre-sized destination slot `row_idx`
 /// inside `(qp, sp)`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn quantize_one_row_team(
     xr: &[f32],
     k: usize,
@@ -1057,6 +1149,7 @@ pub(crate) unsafe fn quantize_one_row_team(
     qp: *mut i8,
     sp: *mut f32,
     row_idx: usize,
+    shift: bool,
 ) {
     let (qc, sc) = unsafe {
         (
@@ -1064,7 +1157,7 @@ pub(crate) unsafe fn quantize_one_row_team(
             std::slice::from_raw_parts_mut(sp.add(row_idx * groups), groups),
         )
     };
-    quantize_dispatch(xr, 1, k, k_pad, qc, sc);
+    quantize_dispatch_maybe_shift(xr, 1, k, k_pad, qc, sc, shift);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1080,6 +1173,7 @@ pub(crate) unsafe fn quantize_layer_norm_team(
     sp: *mut f32,
     r0: usize,
     r1: usize,
+    shift: bool,
 ) {
     if r0 >= r1 {
         return;
@@ -1094,7 +1188,7 @@ pub(crate) unsafe fn quantize_layer_norm_team(
         )
     };
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if has_avx2_fma() {
         for r in 0..rm {
             unsafe {
                 let xr = std::slice::from_raw_parts(xp.add((r0 + r) * e), e);
@@ -1106,6 +1200,7 @@ pub(crate) unsafe fn quantize_layer_norm_team(
                     k_pad,
                     &mut qc[r * k_pad..(r + 1) * k_pad],
                     &mut sc[r * groups..(r + 1) * groups],
+                    shift,
                 );
             }
         }
@@ -1127,6 +1222,9 @@ pub(crate) unsafe fn quantize_layer_norm_team(
                 );
             }
         }
+        if shift {
+            shift_i8_slice(qc);
+        }
         return;
     }
     #[allow(unreachable_code)]
@@ -1142,13 +1240,14 @@ pub(crate) unsafe fn quantize_layer_norm_team(
         for r in 0..rm {
             let xr = unsafe { std::slice::from_raw_parts(xp.add((r0 + r) * e), e) };
             layer_norm_dispatch(xr, w, b, eps, tmp);
-            quantize_dispatch(
+            quantize_dispatch_maybe_shift(
                 tmp,
                 1,
                 e,
                 k_pad,
                 &mut qc[r * k_pad..(r + 1) * k_pad],
                 &mut sc[r * groups..(r + 1) * groups],
+                shift,
             );
         }
     }
@@ -1166,6 +1265,7 @@ pub(crate) unsafe fn quantize_rms_norm_team(
     sp: *mut f32,
     r0: usize,
     r1: usize,
+    shift: bool,
 ) {
     if r0 >= r1 {
         return;
@@ -1189,13 +1289,14 @@ pub(crate) unsafe fn quantize_rms_norm_team(
     for r in 0..rm {
         let xr = unsafe { std::slice::from_raw_parts(xp.add((r0 + r) * e), e) };
         rms_norm_dispatch(xr, w, eps, tmp);
-        quantize_dispatch(
+        quantize_dispatch_maybe_shift(
             tmp,
             1,
             e,
             k_pad,
             &mut qc[r * k_pad..(r + 1) * k_pad],
             &mut sc[r * groups..(r + 1) * groups],
+            shift,
         );
     }
 }
@@ -1210,6 +1311,7 @@ pub(crate) unsafe fn quantize_gelu_team(
     sp: *mut f32,
     r0: usize,
     r1: usize,
+    shift: bool,
 ) {
     if r0 >= r1 {
         return;
@@ -1223,7 +1325,7 @@ pub(crate) unsafe fn quantize_gelu_team(
         )
     };
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if has_avx2_fma() {
         for r in 0..rm {
             unsafe {
                 quantize_gelu_row_avx2(
@@ -1231,6 +1333,7 @@ pub(crate) unsafe fn quantize_gelu_team(
                     k_pad,
                     &mut qc[r * k_pad..(r + 1) * k_pad],
                     &mut sc[r * groups..(r + 1) * groups],
+                    shift,
                 );
             }
         }
@@ -1248,21 +1351,65 @@ pub(crate) unsafe fn quantize_gelu_team(
                 );
             }
         }
+        if shift {
+            shift_i8_slice(qc);
+        }
         return;
     }
     #[allow(unreachable_code)]
     for r in 0..rm {
         let row = &mut fc[r * k..(r + 1) * k];
         gelu_f32(row);
-        quantize_dispatch(
+        quantize_dispatch_maybe_shift(
             row,
             1,
             k,
             k_pad,
             &mut qc[r * k_pad..(r + 1) * k_pad],
             &mut sc[r * groups..(r + 1) * groups],
+            shift,
         );
     }
+}
+
+/// Fused GELU + per-group INT8 quantization parallelized across `(row, group)`
+/// tiles so every worker gets equal work regardless of batch size `active`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn quantize_gelu_groups_team(
+    fp: *mut f32,
+    k: usize,
+    k_pad: usize,
+    groups: usize,
+    qp: *mut i8,
+    sp: *mut f32,
+    active: usize,
+    shift: bool,
+    tid: usize,
+    threads: usize,
+) {
+    if active == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && k == groups * GROUP {
+        let total = active * groups;
+        let mut item = tid * total / threads;
+        let end_item = (tid + 1) * total / threads;
+        while item < end_item {
+            let r = item / groups;
+            let g0 = item % groups;
+            let take = (end_item - item).min(groups - g0);
+            let src = unsafe { std::slice::from_raw_parts(fp.add(r * k), k) };
+            let qc = unsafe { std::slice::from_raw_parts_mut(qp.add(r * k_pad), k_pad) };
+            let sc = unsafe { std::slice::from_raw_parts_mut(sp.add(r * groups), groups) };
+            unsafe { quantize_gelu_group_range_avx2(src, k_pad, qc, sc, g0, g0 + take, shift) };
+            item += take;
+        }
+        return;
+    }
+    let r0 = tid * active / threads;
+    let r1 = (tid + 1) * active / threads;
+    unsafe { quantize_gelu_team(fp, k, k_pad, groups, qp, sp, r0, r1, shift) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1275,6 +1422,7 @@ pub(crate) unsafe fn quantize_swiglu_team(
     sp: *mut f32,
     r0: usize,
     r1: usize,
+    shift: bool,
 ) {
     if r0 >= r1 {
         return;
@@ -1292,13 +1440,14 @@ pub(crate) unsafe fn quantize_swiglu_team(
         let row = &mut fc[r * stride..(r + 1) * stride];
         let (gate, up) = row.split_at_mut(n_ff);
         swiglu_row_f32(gate, up);
-        quantize_dispatch(
+        quantize_dispatch_maybe_shift(
             gate,
             1,
             n_ff,
             k_pad,
             &mut qc[r * k_pad..(r + 1) * k_pad],
             &mut sc[r * groups..(r + 1) * groups],
+            shift,
         );
     }
 }
@@ -1312,20 +1461,50 @@ fn quantize_dispatch(
     q: &mut [i8],
     scales: &mut [f32],
 ) {
+    quantize_dispatch_maybe_shift(x, m, k, k_pad, q, scales, false);
+}
+
+#[inline]
+fn quantize_dispatch_maybe_shift(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    k_pad: usize,
+    q: &mut [i8],
+    scales: &mut [f32],
+    shift: bool,
+) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if has_avx2_fma() {
         // SAFETY: AVX2 is available.
-        unsafe { quantize_rows_avx2(x, m, k, k_pad, q, scales) };
+        unsafe { quantize_rows_avx2(x, m, k, k_pad, q, scales, shift) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        // SAFETY: SSE4.1 is available.
+        unsafe { sse::quantize_rows(x, m, k, k_pad, q, scales) };
+        if shift {
+            shift_i8_slice(&mut q[..m * k_pad]);
+        }
         return;
     }
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is always available on aarch64.
         unsafe { quantize_rows_neon(x, m, k, k_pad, q, scales) };
+        if shift {
+            shift_i8_slice(&mut q[..m * k_pad]);
+        }
         return;
     }
     #[allow(unreachable_code)]
-    quantize_rows(x, m, k, k_pad, q, scales);
+    {
+        quantize_rows(x, m, k, k_pad, q, scales);
+        if shift {
+            shift_i8_slice(&mut q[..m * k_pad]);
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1412,6 +1591,92 @@ unsafe fn quantize_rows_neon(
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn store_quantized_group_avx2(
+    v0: M256Avx,
+    v1: M256Avx,
+    v2: M256Avx,
+    v3: M256Avx,
+    qmax: f32,
+    abs_mask: M256Avx,
+    pos_qmax: M256Avx,
+    neg_qmax: M256Avx,
+    bias_vec: M256iAvx,
+    scale_slot: *mut f32,
+    qp: *mut i8,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let m01 = _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask));
+        let m23 = _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask));
+        let mv = _mm256_max_ps(m01, m23);
+        let hi128 = _mm256_extractf128_ps(mv, 1);
+        let lo128 = _mm256_castps256_ps128(mv);
+        let m128 = _mm_max_ps(lo128, hi128);
+        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
+        let max_abs = _mm_cvtss_f32(m32);
+        if !(max_abs > 0.0 && max_abs.is_finite()) {
+            *scale_slot = 0.0;
+            _mm256_storeu_si256(qp as *mut __m256i, bias_vec);
+            return;
+        }
+        *scale_slot = max_abs / qmax;
+        let vinv = _mm256_set1_ps(qmax / max_abs);
+        let cvt = |v: __m256| {
+            let s = _mm256_mul_ps(v, vinv);
+            _mm256_cvtps_epi32(_mm256_max_ps(_mm256_min_ps(s, pos_qmax), neg_qmax))
+        };
+        let i0 = cvt(v0);
+        let i1 = cvt(v1);
+        let i2 = cvt(v2);
+        let i3 = cvt(v3);
+        let s01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
+        let s23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
+        let b0123 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(s01, s23));
+        _mm256_storeu_si256(qp as *mut __m256i, _mm256_add_epi8(b0123, bias_vec));
+    }
+}
+
+#[cfg(target_arch = "x86")]
+type M256Avx = std::arch::x86::__m256;
+#[cfg(target_arch = "x86_64")]
+type M256Avx = std::arch::x86_64::__m256;
+#[cfg(target_arch = "x86")]
+type M256iAvx = std::arch::x86::__m256i;
+#[cfg(target_arch = "x86_64")]
+type M256iAvx = std::arch::x86_64::__m256i;
+
+#[inline]
+fn store_quantized_tail(
+    vals: &[f32],
+    max_abs: f32,
+    qmax: f32,
+    shift: bool,
+    scale_slot: &mut f32,
+    dst_full: &mut [i8],
+) {
+    let bias: i8 = if shift { 64 } else { 0 };
+    if !(max_abs > 0.0 && max_abs.is_finite()) {
+        *scale_slot = 0.0;
+        dst_full.fill(bias);
+        return;
+    }
+    *scale_slot = max_abs / qmax;
+    let inv = qmax / max_abs;
+    for (d, &v) in dst_full[..vals.len()].iter_mut().zip(vals) {
+        *d = ((v * inv).round_ties_even().clamp(-qmax, qmax) as i8).wrapping_add(bias);
+    }
+    dst_full[vals.len()..].fill(bias);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
 unsafe fn quantize_rows_avx2(
     x: &[f32],
     m: usize,
@@ -1419,6 +1684,7 @@ unsafe fn quantize_rows_avx2(
     k_pad: usize,
     q: &mut [i8],
     scales: &mut [f32],
+    shift: bool,
 ) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
@@ -1430,6 +1696,7 @@ unsafe fn quantize_rows_avx2(
     let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
     let pos_qmax = _mm256_set1_ps(qmax);
     let neg_qmax = _mm256_set1_ps(-qmax);
+    let bias_vec = _mm256_set1_epi8(if shift { 64 } else { 0 });
     for i in 0..m {
         for g in 0..groups {
             let lo = g * GROUP;
@@ -1444,39 +1711,19 @@ unsafe fn quantize_rows_avx2(
                     let v1 = _mm256_loadu_ps(sp.add(8));
                     let v2 = _mm256_loadu_ps(sp.add(16));
                     let v3 = _mm256_loadu_ps(sp.add(24));
-                    let m01 =
-                        _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask));
-                    let m23 =
-                        _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask));
-                    let mv = _mm256_max_ps(m01, m23);
-                    let hi128 = _mm256_extractf128_ps(mv, 1);
-                    let lo128 = _mm256_castps256_ps128(mv);
-                    let m128 = _mm_max_ps(lo128, hi128);
-                    let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-                    let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
-                    let max_abs = _mm_cvtss_f32(m32);
-                    if !(max_abs > 0.0 && max_abs.is_finite()) {
-                        scales[i * groups + g] = 0.0;
-                        _mm256_storeu_si256(
-                            q.as_mut_ptr().add(i * k_pad + lo) as *mut __m256i,
-                            _mm256_setzero_si256(),
-                        );
-                        continue;
-                    }
-                    scales[i * groups + g] = max_abs / qmax;
-                    let vinv = _mm256_set1_ps(qmax / max_abs);
-                    let cvt = |v: __m256| {
-                        let s = _mm256_mul_ps(v, vinv);
-                        _mm256_cvtps_epi32(_mm256_max_ps(_mm256_min_ps(s, pos_qmax), neg_qmax))
-                    };
-                    let i0 = cvt(v0);
-                    let i1 = cvt(v1);
-                    let i2 = cvt(v2);
-                    let i3 = cvt(v3);
-                    let s01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
-                    let s23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
-                    let b0123 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(s01, s23));
-                    _mm256_storeu_si256(q.as_mut_ptr().add(i * k_pad + lo) as *mut __m256i, b0123);
+                    store_quantized_group_avx2(
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                        qmax,
+                        abs_mask,
+                        pos_qmax,
+                        neg_qmax,
+                        bias_vec,
+                        scales.as_mut_ptr().add(i * groups + g),
+                        q.as_mut_ptr().add(i * k_pad + lo),
+                    );
                 }
                 continue;
             }
@@ -1485,18 +1732,14 @@ unsafe fn quantize_rows_avx2(
             for &v in src {
                 max_abs = max_abs.max(v.abs());
             }
-            let dst_full = &mut q[i * k_pad + lo..i * k_pad + lo + GROUP];
-            if !(max_abs > 0.0 && max_abs.is_finite()) {
-                scales[i * groups + g] = 0.0;
-                dst_full.fill(0);
-                continue;
-            }
-            scales[i * groups + g] = max_abs / qmax;
-            let inv = qmax / max_abs;
-            for (d, &v) in dst_full[..hi - lo].iter_mut().zip(src) {
-                *d = (v * inv).round_ties_even().clamp(-qmax, qmax) as i8;
-            }
-            dst_full[hi - lo..].fill(0);
+            store_quantized_tail(
+                src,
+                max_abs,
+                qmax,
+                shift,
+                &mut scales[i * groups + g],
+                &mut q[i * k_pad + lo..i * k_pad + lo + GROUP],
+            );
         }
     }
 }
@@ -1505,6 +1748,7 @@ unsafe fn quantize_rows_avx2(
 #[inline(always)]
 fn quantize_rows(x: &[f32], m: usize, k: usize, k_pad: usize, q: &mut [i8], scales: &mut [f32]) {
     let groups = k_pad / GROUP;
+    let qmax = f32::from(activation_qmax());
     for i in 0..m {
         for g in 0..groups {
             let lo = g * GROUP;
@@ -1530,10 +1774,10 @@ fn quantize_rows(x: &[f32], m: usize, k: usize, k_pad: usize, q: &mut [i8], scal
                 dst_full.fill(0);
                 continue;
             }
-            scales[i * groups + g] = max_abs / 127.0;
-            let inv = 127.0 / max_abs;
+            scales[i * groups + g] = max_abs / qmax;
+            let inv = qmax / max_abs;
             for (d, &v) in dst_full[..hi - lo].iter_mut().zip(src) {
-                *d = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+                *d = (v * inv).round_ties_even().clamp(-qmax, qmax) as i8;
             }
             dst_full[hi - lo..].fill(0);
         }
@@ -1694,14 +1938,12 @@ pub(crate) fn matmul_q8_prequantized_blocks(
             (active_blocks / (threads * 4)).clamp(1, 4)
         };
         let next = std::sync::atomic::AtomicUsize::new(b_start);
-        let worker = || {
-            loop {
-                let b0 = next.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
-                if b0 >= b_end {
-                    break;
-                }
-                run(b0, (b0 + step).min(b_end));
+        let worker = || loop {
+            let b0 = next.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+            if b0 >= b_end {
+                break;
             }
+            run(b0, (b0 + step).min(b_end));
         };
         if pool().current_thread_index().is_some() {
             parallel_run(threads, &worker);
@@ -1738,9 +1980,11 @@ pub(crate) unsafe fn matmul_q8_team_blocks(
         return;
     }
     let step = if m == 1 {
-        ((active_blocks / (threads * 3)).clamp(2, 8) + 1) & !1
+        2
+    } else if m >= 4 || active_blocks <= threads * 12 {
+        1
     } else {
-        (active_blocks / (threads * 4)).clamp(1, 4)
+        2
     };
     loop {
         let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
@@ -1797,6 +2041,18 @@ pub fn q8_kernel() -> &'static str {
     if has_avx2_fma() {
         return "avx2";
     }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx() {
+        return "avx";
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse41() {
+        return "sse4.1";
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        return "sse2";
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
@@ -1822,6 +2078,11 @@ unsafe fn matmul_q8_blocks(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops:
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avx2_fma() {
         unsafe { matmul_q8_avx2(p, y, blocks) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        unsafe { sse::matmul_q8(p, y, blocks) };
         return;
     }
     #[cfg(target_arch = "aarch64")]
@@ -2640,7 +2901,7 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
     let qp = w.q().as_ptr();
     let sp = w.scales().as_ptr();
     let wsp = w.w_sum().as_ptr();
-    if a.groups > 64 && m > AVX2_ROWS {
+    if a.groups > 128 && m > AVX2_ROWS {
         const G_BLOCK: usize = 32;
         for jb in b0..b1 {
             let strip = unsafe { qp.add(jb * w.k_pad * 16) };
@@ -2695,6 +2956,36 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
         let j = jb * 16;
         let ws = unsafe { wsp.add(j * a.groups) };
         let mut i = 0;
+        #[cfg(target_arch = "x86_64")]
+        if SHIFTED && a.qmax <= 63 {
+            while i < m {
+                let rem = m - i;
+                unsafe {
+                    if rem == 4 || (rem > 4 && (rem % 3 == 1)) && rem <= 7 {
+                        micro_q8_avx2::<4, true>(
+                            a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                        );
+                        i += 4;
+                    } else if rem >= 3 {
+                        micro_q8_avx2_3x16_shifted_reg(
+                            a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                        );
+                        i += 3;
+                    } else if rem == 2 {
+                        micro_q8_avx2_2x16_shifted_reg(
+                            a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                        );
+                        i += 2;
+                    } else {
+                        micro_q8_avx2_1x16_shifted_reg(
+                            a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                        );
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
         while i < m {
             let rows = (m - i).min(AVX2_ROWS);
             unsafe {
@@ -3690,6 +3981,11 @@ pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: AVX2+FMA checked above and slices have equal length.
         return unsafe { dot_avx2(a, b) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        // SAFETY: SSE4.1 is available.
+        return unsafe { sse::dot(a, b) };
+    }
     #[cfg(target_arch = "aarch64")]
     {
         return unsafe { dot_neon(a, b) };
@@ -3706,6 +4002,12 @@ pub(crate) fn axpy_f32(out: &mut [f32], v: &[f32], w: f32) {
     if has_avx2_fma() {
         // SAFETY: AVX2+FMA checked above and slices have equal length.
         unsafe { axpy_avx2(out, v, w) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        // SAFETY: SSE4.1 is available.
+        unsafe { sse::axpy(out, v, w) };
         return;
     }
     #[cfg(target_arch = "aarch64")]
@@ -3977,8 +4279,14 @@ pub(crate) unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
 /// In-place GPT-2 GELU (`x / (1 + exp(-2 * sqrt(2/pi) * (x + 0.044715 * x^3)))`).
 pub(crate) fn gelu_f32(v: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if has_avx2_fma() {
         unsafe { gelu_avx2(v) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        // SAFETY: SSE4.1 is available.
+        unsafe { sse::gelu(v) };
         return;
     }
     #[cfg(target_arch = "aarch64")]
@@ -4079,15 +4387,21 @@ unsafe fn gelu_avx2(v: &mut [f32]) {
     }
 }
 
-/// Fused GELU + per-group INT8 quantization for one row on AVX2+FMA without
-/// writing intermediate GELU values back to `src`.
+/// Fused GELU + per-group INT8 quantization for `g0..g1` groups of one row on AVX2+FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn quantize_gelu_row_avx2(src: &[f32], k_pad: usize, q: &mut [i8], scales: &mut [f32]) {
+unsafe fn quantize_gelu_group_range_avx2(
+    src: &[f32],
+    _k_pad: usize,
+    q: &mut [i8],
+    scales: &mut [f32],
+    g0: usize,
+    g1: usize,
+    shift: bool,
+) {
     use std::arch::x86_64::*;
     const C: f32 = -1.595_769_2;
     let k = src.len();
-    let groups = k_pad / GROUP;
     let c_vec = _mm256_set1_ps(C);
     let k_vec = _mm256_set1_ps(0.044715);
     let one = _mm256_set1_ps(1.0);
@@ -4095,9 +4409,11 @@ unsafe fn quantize_gelu_row_avx2(src: &[f32], k_pad: usize, q: &mut [i8], scales
     let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
     let pos_127 = _mm256_set1_ps(qmax);
     let neg_127 = _mm256_set1_ps(-qmax);
+    let bias_vec = _mm256_set1_epi8(if shift { 64 } else { 0 });
     let sp = src.as_ptr();
     let qp = q.as_mut_ptr();
-    for (g, scale_slot) in scales.iter_mut().enumerate().take(groups) {
+    for (offset, scale_slot) in scales[g0..g1].iter_mut().enumerate() {
+        let g = g0 + offset;
         let lo = g * GROUP;
         if lo >= k {
             break;
@@ -4121,34 +4437,19 @@ unsafe fn quantize_gelu_row_avx2(src: &[f32], k_pad: usize, q: &mut [i8], scales
                 let v1 = gelu8(p.add(8));
                 let v2 = gelu8(p.add(16));
                 let v3 = gelu8(p.add(24));
-                let m01 = _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask));
-                let m23 = _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask));
-                let mv = _mm256_max_ps(m01, m23);
-                let hi128 = _mm256_extractf128_ps(mv, 1);
-                let lo128 = _mm256_castps256_ps128(mv);
-                let m128 = _mm_max_ps(lo128, hi128);
-                let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-                let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
-                let max_abs = _mm_cvtss_f32(m32);
-                if !(max_abs > 0.0 && max_abs.is_finite()) {
-                    *scale_slot = 0.0;
-                    _mm256_storeu_si256(qp.add(lo) as *mut __m256i, _mm256_setzero_si256());
-                    continue;
-                }
-                *scale_slot = max_abs / qmax;
-                let vinv = _mm256_set1_ps(qmax / max_abs);
-                let cvt = |v: __m256| {
-                    let s = _mm256_mul_ps(v, vinv);
-                    _mm256_cvtps_epi32(_mm256_max_ps(_mm256_min_ps(s, pos_127), neg_127))
-                };
-                let i0 = cvt(v0);
-                let i1 = cvt(v1);
-                let i2 = cvt(v2);
-                let i3 = cvt(v3);
-                let s01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
-                let s23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
-                let b0123 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(s01, s23));
-                _mm256_storeu_si256(qp.add(lo) as *mut __m256i, b0123);
+                store_quantized_group_avx2(
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                    qmax,
+                    abs_mask,
+                    pos_127,
+                    neg_127,
+                    bias_vec,
+                    scale_slot,
+                    qp.add(lo),
+                );
             }
             continue;
         }
@@ -4161,19 +4462,30 @@ unsafe fn quantize_gelu_row_avx2(src: &[f32], k_pad: usize, q: &mut [i8], scales
             *slot = y;
             max_abs = max_abs.max(y.abs());
         }
-        let dst_full = &mut q[lo..lo + GROUP];
-        if !(max_abs > 0.0 && max_abs.is_finite()) {
-            *scale_slot = 0.0;
-            dst_full.fill(0);
-            continue;
-        }
-        *scale_slot = max_abs / qmax;
-        let inv = qmax / max_abs;
-        for (dst, &val) in dst_full[..hi - lo].iter_mut().zip(&tmp[..hi - lo]) {
-            *dst = (val * inv).round_ties_even().clamp(-qmax, qmax) as i8;
-        }
-        dst_full[hi - lo..].fill(0);
+        store_quantized_tail(
+            &tmp[..hi - lo],
+            max_abs,
+            qmax,
+            shift,
+            scale_slot,
+            &mut q[lo..lo + GROUP],
+        );
     }
+}
+
+/// Fused GELU + per-group INT8 quantization for one row on AVX2+FMA without
+/// writing intermediate GELU values back to `src`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn quantize_gelu_row_avx2(
+    src: &[f32],
+    k_pad: usize,
+    q: &mut [i8],
+    scales: &mut [f32],
+    shift: bool,
+) {
+    let groups = k_pad / GROUP;
+    unsafe { quantize_gelu_group_range_avx2(src, k_pad, q, scales, 0, groups, shift) };
 }
 
 /// Fused GELU + per-group INT8 quantization for one row on AArch64 NEON.
@@ -4285,6 +4597,7 @@ unsafe fn quantize_layer_norm_row_avx2(
     k_pad: usize,
     q: &mut [i8],
     scales: &mut [f32],
+    shift: bool,
 ) {
     use std::arch::x86_64::*;
     let e = w.len();
@@ -4342,6 +4655,7 @@ unsafe fn quantize_layer_norm_row_avx2(
         let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
         let pos_127 = _mm256_set1_ps(qmax);
         let neg_127 = _mm256_set1_ps(-qmax);
+        let bias_vec = _mm256_set1_epi8(if shift { 64 } else { 0 });
         let groups = k_pad / GROUP;
         for (g, scale_slot) in scales.iter_mut().enumerate().take(groups) {
             let lo = g * GROUP;
@@ -4362,34 +4676,19 @@ unsafe fn quantize_layer_norm_row_avx2(
                 let y1 = norm8(lo + 8);
                 let y2 = norm8(lo + 16);
                 let y3 = norm8(lo + 24);
-                let m01 = _mm256_max_ps(_mm256_and_ps(y0, abs_mask), _mm256_and_ps(y1, abs_mask));
-                let m23 = _mm256_max_ps(_mm256_and_ps(y2, abs_mask), _mm256_and_ps(y3, abs_mask));
-                let mv = _mm256_max_ps(m01, m23);
-                let hi128 = _mm256_extractf128_ps(mv, 1);
-                let lo128 = _mm256_castps256_ps128(mv);
-                let m128 = _mm_max_ps(lo128, hi128);
-                let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-                let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
-                let max_abs = _mm_cvtss_f32(m32);
-                if !(max_abs > 0.0 && max_abs.is_finite()) {
-                    *scale_slot = 0.0;
-                    _mm256_storeu_si256(qp.add(lo) as *mut __m256i, _mm256_setzero_si256());
-                    continue;
-                }
-                *scale_slot = max_abs / qmax;
-                let qinv = _mm256_set1_ps(qmax / max_abs);
-                let cvt = |v: __m256| {
-                    let s = _mm256_mul_ps(v, qinv);
-                    _mm256_cvtps_epi32(_mm256_max_ps(_mm256_min_ps(s, pos_127), neg_127))
-                };
-                let i0 = cvt(y0);
-                let i1 = cvt(y1);
-                let i2 = cvt(y2);
-                let i3 = cvt(y3);
-                let s01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
-                let s23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
-                let b0123 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(s01, s23));
-                _mm256_storeu_si256(qp.add(lo) as *mut __m256i, b0123);
+                store_quantized_group_avx2(
+                    y0,
+                    y1,
+                    y2,
+                    y3,
+                    qmax,
+                    abs_mask,
+                    pos_127,
+                    neg_127,
+                    bias_vec,
+                    scale_slot,
+                    qp.add(lo),
+                );
                 continue;
             }
             let mut tmp = [0f32; GROUP];
@@ -4399,18 +4698,14 @@ unsafe fn quantize_layer_norm_row_avx2(
                 *slot = y;
                 max_abs = max_abs.max(y.abs());
             }
-            let dst_full = &mut q[lo..lo + GROUP];
-            if !(max_abs > 0.0 && max_abs.is_finite()) {
-                *scale_slot = 0.0;
-                dst_full.fill(0);
-                continue;
-            }
-            *scale_slot = max_abs / qmax;
-            let qinv = qmax / max_abs;
-            for (dst, &val) in dst_full[..hi - lo].iter_mut().zip(&tmp[..hi - lo]) {
-                *dst = (val * qinv).round_ties_even().clamp(-qmax, qmax) as i8;
-            }
-            dst_full[hi - lo..].fill(0);
+            store_quantized_tail(
+                &tmp[..hi - lo],
+                max_abs,
+                qmax,
+                shift,
+                scale_slot,
+                &mut q[lo..lo + GROUP],
+            );
         }
     }
 }
@@ -4559,9 +4854,14 @@ pub(crate) fn argmax_with_max_f32(logits: &[f32]) -> (usize, f32) {
         return (0, f32::NEG_INFINITY);
     };
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if has_avx2_fma() {
         // SAFETY: AVX2 is available.
         return unsafe { argmax_with_max_avx2(logits) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        // SAFETY: SSE4.1 is available.
+        return unsafe { sse::argmax_with_max(logits) };
     }
     let mut best = 0usize;
     let mut best_val = first;
@@ -4631,9 +4931,14 @@ unsafe fn argmax_with_max_avx2(logits: &[f32]) -> (usize, f32) {
 /// Returns `ln(sum(exp(logits - mx)))` given a precomputed `mx = max(logits)`.
 pub(crate) fn log_sum_exp_with_max_f32(logits: &[f32], mx: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if has_avx2_fma() {
         // SAFETY: AVX2+FMA is available.
         return unsafe { log_sum_exp_with_max_avx2(logits, mx) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        // SAFETY: SSE4.1 is available.
+        return unsafe { sse::log_sum_exp_with_max(logits, mx) };
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -4715,8 +5020,13 @@ unsafe fn log_sum_exp_with_max_neon(logits: &[f32], mx: f32) -> f32 {
 /// Returns `(max(logits), ln(sum(exp(logits - max))))`.
 pub(crate) fn log_normalizer_f32(logits: &[f32]) -> (f32, f32) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if has_avx2_fma() {
         return unsafe { log_normalizer_avx2(logits) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        // SAFETY: SSE4.1 is available.
+        return unsafe { sse::log_normalizer(logits) };
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -4852,6 +5162,12 @@ fn layer_norm_dispatch(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
         unsafe { layer_norm_avx2(x, w, b, eps, out) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_sse2() {
+        // SAFETY: SSE4.1 is available.
+        unsafe { sse::layer_norm(x, w, b, eps, out) };
         return;
     }
     #[cfg(target_arch = "aarch64")]
@@ -5047,7 +5363,7 @@ unsafe fn layer_norm_avx2(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [
 /// In-place `gate[i] = silu(gate[i]) * up[i]` where `silu(x) = x / (1 + exp(-x))`.
 fn swiglu_row_f32(gate: &mut [f32], up: &[f32]) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if has_avx2_fma() {
         unsafe { swiglu_row_avx2(gate, up) };
         return;
     }
@@ -5326,6 +5642,53 @@ pub(crate) struct Attention<'a> {
 }
 
 impl Attention<'_> {
+    /// Returns true when every head can be quantized directly from YMM
+    /// registers without touching an intermediate float row buffer.
+    #[inline]
+    pub fn can_quantize_head64_direct(&self, k_pad: usize) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            has_avx2_fma()
+                && self.n_kv_head == self.nh
+                && self.hd == 64
+                && k_pad == self.e
+                && self.e == self.nh * 64
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = k_pad;
+            false
+        }
+    }
+
+    /// Computes all heads of batch row `i` and quantizes directly into `(qp, sp)`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub unsafe fn row_quantized(
+        &self,
+        i: usize,
+        anc_i: &[usize],
+        row_scores: &mut [f32],
+        qp: *mut i8,
+        sp: *mut f32,
+        rel: usize,
+        k_pad: usize,
+        groups: usize,
+        shift: bool,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            attention_row64_quantized_avx2(
+                self, i, anc_i, row_scores, qp, sp, rel, k_pad, groups, shift,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (i, anc_i, row_scores, qp, sp, rel, k_pad, groups, shift);
+            unreachable!();
+        }
+    }
+
     /// Writes the attention output of batch row `i` to `att_row`. The row
     /// attends to the cached tokens and the batch rows `anc_i`; `row_scores`
     /// holds at least `past + anc_i.len()` scores.
@@ -5407,7 +5770,7 @@ fn attention_row_f32(
     row_scores: &mut [f32],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if has_avx2_fma() {
         unsafe { attention_row_avx2(a, i, anc_i, att_row, row_scores) };
         return;
     }
@@ -5465,6 +5828,181 @@ fn attention_row_f32(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn attention_head64_avx2(
+    a: &Attention,
+    i: usize,
+    hh: usize,
+    anc_i: &[usize],
+    row_scores: &mut [f32],
+) -> [std::arch::x86_64::__m256; 8] {
+    use std::arch::x86_64::*;
+    let Attention {
+        qkv,
+        kc,
+        vc,
+        past,
+        e,
+        scale,
+        ..
+    } = *a;
+    let n_ctx = past + anc_i.len();
+    let q_base = i * 3 * e;
+    let off = hh * 64;
+    let qkv_p = qkv.as_ptr();
+    let kc_p = kc.as_ptr();
+    let vc_p = vc.as_ptr();
+    let sp = row_scores.as_mut_ptr();
+    unsafe {
+        let vscale = _mm256_set1_ps(scale);
+        let qp = qkv_p.add(q_base + off);
+        let q0 = _mm256_mul_ps(_mm256_loadu_ps(qp), vscale);
+        let q1 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(8)), vscale);
+        let q2 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(16)), vscale);
+        let q3 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(24)), vscale);
+        let q4 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(32)), vscale);
+        let q5 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(40)), vscale);
+        let q6 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(48)), vscale);
+        let q7 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(56)), vscale);
+        let mut mx = f32::NEG_INFINITY;
+        let dot64 = |kp: *const f32| -> f32 {
+            let mut a0 = _mm256_mul_ps(q0, _mm256_loadu_ps(kp));
+            let mut a1 = _mm256_mul_ps(q1, _mm256_loadu_ps(kp.add(8)));
+            let mut a2 = _mm256_mul_ps(q2, _mm256_loadu_ps(kp.add(16)));
+            let mut a3 = _mm256_mul_ps(q3, _mm256_loadu_ps(kp.add(24)));
+            a0 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(kp.add(32)), a0);
+            a1 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(kp.add(40)), a1);
+            a2 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(kp.add(48)), a2);
+            a3 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(kp.add(56)), a3);
+            hsum256_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)))
+        };
+        for j in 0..past {
+            let s = dot64(kc_p.add(j * e + off));
+            *sp.add(j) = s;
+            mx = mx.max(s);
+        }
+        for (t, &anc) in anc_i.iter().enumerate() {
+            let s = dot64(qkv_p.add(anc * 3 * e + e + off));
+            *sp.add(past + t) = s;
+            mx = mx.max(s);
+        }
+        let vmx = _mm256_set1_ps(mx);
+        let mut sum_vec = _mm256_setzero_ps();
+        let mut j = 0;
+        while j + 8 <= n_ctx {
+            let ev = exp_ps_avx2(_mm256_sub_ps(_mm256_loadu_ps(sp.add(j)), vmx));
+            _mm256_storeu_ps(sp.add(j), ev);
+            sum_vec = _mm256_add_ps(sum_vec, ev);
+            j += 8;
+        }
+        let mut sum = hsum256_ps(sum_vec);
+        while j < n_ctx {
+            let ev = (*sp.add(j) - mx).exp();
+            *sp.add(j) = ev;
+            sum += ev;
+            j += 1;
+        }
+        let vinv = _mm256_set1_ps(sum.recip());
+        let mut o0 = _mm256_setzero_ps();
+        let mut o1 = _mm256_setzero_ps();
+        let mut o2 = _mm256_setzero_ps();
+        let mut o3 = _mm256_setzero_ps();
+        let mut o4 = _mm256_setzero_ps();
+        let mut o5 = _mm256_setzero_ps();
+        let mut o6 = _mm256_setzero_ps();
+        let mut o7 = _mm256_setzero_ps();
+        for j in 0..past {
+            let wv = _mm256_set1_ps(*sp.add(j));
+            let vp = vc_p.add(j * e + off);
+            o0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp), o0);
+            o1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(8)), o1);
+            o2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(16)), o2);
+            o3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(24)), o3);
+            o4 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(32)), o4);
+            o5 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(40)), o5);
+            o6 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(48)), o6);
+            o7 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(56)), o7);
+        }
+        for (t, &anc) in anc_i.iter().enumerate() {
+            let wv = _mm256_set1_ps(*sp.add(past + t));
+            let vp = qkv_p.add(anc * 3 * e + 2 * e + off);
+            o0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp), o0);
+            o1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(8)), o1);
+            o2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(16)), o2);
+            o3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(24)), o3);
+            o4 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(32)), o4);
+            o5 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(40)), o5);
+            o6 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(48)), o6);
+            o7 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(56)), o7);
+        }
+        [
+            _mm256_mul_ps(o0, vinv),
+            _mm256_mul_ps(o1, vinv),
+            _mm256_mul_ps(o2, vinv),
+            _mm256_mul_ps(o3, vinv),
+            _mm256_mul_ps(o4, vinv),
+            _mm256_mul_ps(o5, vinv),
+            _mm256_mul_ps(o6, vinv),
+            _mm256_mul_ps(o7, vinv),
+        ]
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attention_row64_quantized_avx2(
+    a: &Attention,
+    i: usize,
+    anc_i: &[usize],
+    row_scores: &mut [f32],
+    qp: *mut i8,
+    sp_out: *mut f32,
+    rel: usize,
+    k_pad: usize,
+    groups: usize,
+    shift: bool,
+) {
+    use std::arch::x86_64::*;
+    let n_ctx = a.past.checked_add(anc_i.len()).expect("attention ctx overflow");
+    assert_eq!(a.e, a.nh * 64);
+    assert!(row_scores.len() >= n_ctx && a.kc.len() >= a.past * a.e && a.vc.len() >= a.past * a.e);
+    assert!(a.qkv.len() >= (i + 1) * 3 * a.e);
+    for &anc in anc_i {
+        assert!(a.qkv.len() >= (anc + 1) * 3 * a.e);
+    }
+    let qmax = f32::from(activation_qmax());
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let pos_qmax = _mm256_set1_ps(qmax);
+    let neg_qmax = _mm256_set1_ps(-qmax);
+    let bias_vec = _mm256_set1_epi8(if shift { 64 } else { 0 });
+    let q_row = unsafe { qp.add(rel * k_pad) };
+    let s_row = unsafe { sp_out.add(rel * groups) };
+    for hh in 0..a.nh {
+        unsafe {
+            let [o0, o1, o2, o3, o4, o5, o6, o7] = attention_head64_avx2(a, i, hh, anc_i, row_scores);
+            let q_dst = q_row.add(hh * 64);
+            let s_dst = s_row.add(hh * 2);
+            store_quantized_group_avx2(o0, o1, o2, o3, qmax, abs_mask, pos_qmax, neg_qmax, bias_vec, s_dst, q_dst);
+            store_quantized_group_avx2(
+                o4,
+                o5,
+                o6,
+                o7,
+                qmax,
+                abs_mask,
+                pos_qmax,
+                neg_qmax,
+                bias_vec,
+                s_dst.add(1),
+                q_dst.add(GROUP),
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn attention_row_avx2(
     a: &Attention,
     i: usize,
@@ -5495,105 +6033,22 @@ unsafe fn attention_row_avx2(
         assert!(qkv.len() >= (anc + 1) * 3 * e);
     }
     let q_base = i * 3 * e;
-    let qkv_p = qkv.as_ptr();
-    let kc_p = kc.as_ptr();
-    let vc_p = vc.as_ptr();
     let sp = row_scores.as_mut_ptr();
     let att_p = att_row.as_mut_ptr();
     if hd == 64 {
-        unsafe {
-            let vscale = _mm256_set1_ps(scale);
-            for hh in 0..nh {
-                let off = hh * 64;
-                let qp = qkv_p.add(q_base + off);
-                let q0 = _mm256_mul_ps(_mm256_loadu_ps(qp), vscale);
-                let q1 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(8)), vscale);
-                let q2 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(16)), vscale);
-                let q3 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(24)), vscale);
-                let q4 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(32)), vscale);
-                let q5 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(40)), vscale);
-                let q6 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(48)), vscale);
-                let q7 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(56)), vscale);
-                let mut mx = f32::NEG_INFINITY;
-                let dot64 = |kp: *const f32| -> f32 {
-                    let mut a0 = _mm256_mul_ps(q0, _mm256_loadu_ps(kp));
-                    let mut a1 = _mm256_mul_ps(q1, _mm256_loadu_ps(kp.add(8)));
-                    let mut a2 = _mm256_mul_ps(q2, _mm256_loadu_ps(kp.add(16)));
-                    let mut a3 = _mm256_mul_ps(q3, _mm256_loadu_ps(kp.add(24)));
-                    a0 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(kp.add(32)), a0);
-                    a1 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(kp.add(40)), a1);
-                    a2 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(kp.add(48)), a2);
-                    a3 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(kp.add(56)), a3);
-                    hsum256_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)))
-                };
-                for j in 0..past {
-                    let s = dot64(kc_p.add(j * e + off));
-                    *sp.add(j) = s;
-                    mx = mx.max(s);
-                }
-                for (t, &anc) in anc_i.iter().enumerate() {
-                    let s = dot64(qkv_p.add(anc * 3 * e + e + off));
-                    *sp.add(past + t) = s;
-                    mx = mx.max(s);
-                }
-                let vmx = _mm256_set1_ps(mx);
-                let mut sum_vec = _mm256_setzero_ps();
-                let mut j = 0;
-                while j + 8 <= n_ctx {
-                    let ev = exp_ps_avx2(_mm256_sub_ps(_mm256_loadu_ps(sp.add(j)), vmx));
-                    _mm256_storeu_ps(sp.add(j), ev);
-                    sum_vec = _mm256_add_ps(sum_vec, ev);
-                    j += 8;
-                }
-                let mut sum = hsum256_ps(sum_vec);
-                while j < n_ctx {
-                    let ev = (*sp.add(j) - mx).exp();
-                    *sp.add(j) = ev;
-                    sum += ev;
-                    j += 1;
-                }
-                let vinv = _mm256_set1_ps(sum.recip());
-                let mut o0 = _mm256_setzero_ps();
-                let mut o1 = _mm256_setzero_ps();
-                let mut o2 = _mm256_setzero_ps();
-                let mut o3 = _mm256_setzero_ps();
-                let mut o4 = _mm256_setzero_ps();
-                let mut o5 = _mm256_setzero_ps();
-                let mut o6 = _mm256_setzero_ps();
-                let mut o7 = _mm256_setzero_ps();
-                for j in 0..past {
-                    let wv = _mm256_set1_ps(*sp.add(j));
-                    let vp = vc_p.add(j * e + off);
-                    o0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp), o0);
-                    o1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(8)), o1);
-                    o2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(16)), o2);
-                    o3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(24)), o3);
-                    o4 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(32)), o4);
-                    o5 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(40)), o5);
-                    o6 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(48)), o6);
-                    o7 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(56)), o7);
-                }
-                for (t, &anc) in anc_i.iter().enumerate() {
-                    let wv = _mm256_set1_ps(*sp.add(past + t));
-                    let vp = qkv_p.add(anc * 3 * e + 2 * e + off);
-                    o0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp), o0);
-                    o1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(8)), o1);
-                    o2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(16)), o2);
-                    o3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(24)), o3);
-                    o4 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(32)), o4);
-                    o5 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(40)), o5);
-                    o6 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(48)), o6);
-                    o7 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(vp.add(56)), o7);
-                }
-                let op = att_p.add(off);
-                _mm256_storeu_ps(op, _mm256_mul_ps(o0, vinv));
-                _mm256_storeu_ps(op.add(8), _mm256_mul_ps(o1, vinv));
-                _mm256_storeu_ps(op.add(16), _mm256_mul_ps(o2, vinv));
-                _mm256_storeu_ps(op.add(24), _mm256_mul_ps(o3, vinv));
-                _mm256_storeu_ps(op.add(32), _mm256_mul_ps(o4, vinv));
-                _mm256_storeu_ps(op.add(40), _mm256_mul_ps(o5, vinv));
-                _mm256_storeu_ps(op.add(48), _mm256_mul_ps(o6, vinv));
-                _mm256_storeu_ps(op.add(56), _mm256_mul_ps(o7, vinv));
+        for hh in 0..nh {
+            unsafe {
+                let [o0, o1, o2, o3, o4, o5, o6, o7] =
+                    attention_head64_avx2(a, i, hh, anc_i, row_scores);
+                let op = att_p.add(hh * 64);
+                _mm256_storeu_ps(op, o0);
+                _mm256_storeu_ps(op.add(8), o1);
+                _mm256_storeu_ps(op.add(16), o2);
+                _mm256_storeu_ps(op.add(24), o3);
+                _mm256_storeu_ps(op.add(32), o4);
+                _mm256_storeu_ps(op.add(40), o5);
+                _mm256_storeu_ps(op.add(48), o6);
+                _mm256_storeu_ps(op.add(56), o7);
             }
         }
         return;
@@ -5804,6 +6259,343 @@ unsafe fn attention_row_neon(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn store_reg_pair_avx2(
+    f0: std::arch::x86_64::__m256,
+    f1: std::arch::x86_64::__m256,
+    sc0: std::arch::x86_64::__m256,
+    sc1: std::arch::x86_64::__m256,
+    b0: std::arch::x86_64::__m256,
+    b1: std::arch::x86_64::__m256,
+    yp: *mut f32,
+    accumulate: bool,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut v0 = _mm256_fmadd_ps(f0, sc0, b0);
+        let mut v1 = _mm256_fmadd_ps(f1, sc1, b1);
+        if accumulate {
+            v0 = _mm256_add_ps(_mm256_loadu_ps(yp), v0);
+            v1 = _mm256_add_ps(_mm256_loadu_ps(yp.add(8)), v1);
+        }
+        _mm256_storeu_ps(yp, v0);
+        _mm256_storeu_ps(yp.add(8), v1);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn micro_q8_avx2_1x16_shifted_reg(
+    a: &QuantizedRows,
+    strip: *const i8,
+    sums: *const i16,
+    scales: *const f32,
+    bp: *const f32,
+    y: *mut f32,
+    i: usize,
+    j: usize,
+    n: usize,
+    accumulate: bool,
+    g_start: usize,
+    g_end: usize,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut f0 = _mm256_setzero_ps();
+        let mut f1 = _mm256_setzero_ps();
+        let xq0 = a.q.as_ptr().add(i * a.k_pad);
+        let xs0 = a.scales.as_ptr().add(i * a.groups);
+        for g in g_start..g_end {
+            let ws = sums.add(g * 16);
+            let bias0 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.cast())));
+            let bias1 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.add(8).cast())));
+            let mut i0 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
+            let mut i1 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
+            std::arch::asm!(
+                ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+                r"vmovdqu ymm2, [{weights} + 16 * \off]",
+                r"vmovdqu ymm3, [{weights} + 16 * \off + 32]",
+                r"vpbroadcastd ymm4, dword ptr [{x0} + \off]",
+                "vpmaddubsw ymm5, ymm4, ymm2",
+                "vpmaddubsw ymm6, ymm4, ymm3",
+                "vpmaddwd ymm5, ymm5, {ones}",
+                "vpmaddwd ymm6, ymm6, {ones}",
+                "vpaddd ymm0, ymm0, ymm5",
+                "vpaddd ymm1, ymm1, ymm6",
+                ".endr",
+                weights = in(reg) strip.add(g * GROUP * 16),
+                x0 = in(reg) xq0.add(g * GROUP),
+                ones = in(ymm_reg) ones,
+                inout("ymm0") i0,
+                inout("ymm1") i1,
+                out("ymm2") _,
+                out("ymm3") _,
+                out("ymm4") _,
+                out("ymm5") _,
+                out("ymm6") _,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+            let sx = _mm256_set1_ps(*xs0.add(g));
+            f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0), sx, f0);
+            f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i1), sx, f1);
+        }
+        if j + 16 <= n {
+            let sc0 = _mm256_loadu_ps(scales.add(j));
+            let sc1 = _mm256_loadu_ps(scales.add(j + 8));
+            let (b0, b1) = if bp.is_null() {
+                (_mm256_setzero_ps(), _mm256_setzero_ps())
+            } else {
+                (_mm256_loadu_ps(bp.add(j)), _mm256_loadu_ps(bp.add(j + 8)))
+            };
+            store_reg_pair_avx2(f0, f1, sc0, sc1, b0, b1, y.add(i * n + j), accumulate);
+        } else {
+            let mut tile = [[0f32; 16]; 1];
+            _mm256_storeu_ps(tile[0].as_mut_ptr(), f0);
+            _mm256_storeu_ps(tile[0].as_mut_ptr().add(8), f1);
+            store_tile(&tile, scales, bp, y, i, j, n, accumulate);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn micro_q8_avx2_2x16_shifted_reg(
+    a: &QuantizedRows,
+    strip: *const i8,
+    sums: *const i16,
+    scales: *const f32,
+    bp: *const f32,
+    y: *mut f32,
+    i: usize,
+    j: usize,
+    n: usize,
+    accumulate: bool,
+    g_start: usize,
+    g_end: usize,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut f00 = _mm256_setzero_ps();
+        let mut f01 = _mm256_setzero_ps();
+        let mut f10 = _mm256_setzero_ps();
+        let mut f11 = _mm256_setzero_ps();
+        let xq0 = a.q.as_ptr().add(i * a.k_pad);
+        let xq1 = xq0.add(a.k_pad);
+        let xs0 = a.scales.as_ptr().add(i * a.groups);
+        let xs1 = xs0.add(a.groups);
+        for g in g_start..g_end {
+            let ws = sums.add(g * 16);
+            let bias0 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.cast())));
+            let bias1 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.add(8).cast())));
+            let mut i00 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
+            let mut i01 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
+            let mut i10 = i00;
+            let mut i11 = i01;
+            std::arch::asm!(
+                ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+                r"vmovdqu ymm4, [{weights} + 16 * \off]",
+                r"vmovdqu ymm5, [{weights} + 16 * \off + 32]",
+                r"vpbroadcastd ymm6, dword ptr [{x0} + \off]",
+                "vpmaddubsw ymm7, ymm6, ymm4",
+                "vpmaddubsw ymm8, ymm6, ymm5",
+                "vpmaddwd ymm7, ymm7, {ones}",
+                "vpmaddwd ymm8, ymm8, {ones}",
+                "vpaddd ymm0, ymm0, ymm7",
+                "vpaddd ymm1, ymm1, ymm8",
+                r"vpbroadcastd ymm6, dword ptr [{x1} + \off]",
+                "vpmaddubsw ymm7, ymm6, ymm4",
+                "vpmaddubsw ymm8, ymm6, ymm5",
+                "vpmaddwd ymm7, ymm7, {ones}",
+                "vpmaddwd ymm8, ymm8, {ones}",
+                "vpaddd ymm2, ymm2, ymm7",
+                "vpaddd ymm3, ymm3, ymm8",
+                ".endr",
+                weights = in(reg) strip.add(g * GROUP * 16),
+                x0 = in(reg) xq0.add(g * GROUP),
+                x1 = in(reg) xq1.add(g * GROUP),
+                ones = in(ymm_reg) ones,
+                inout("ymm0") i00,
+                inout("ymm1") i01,
+                inout("ymm2") i10,
+                inout("ymm3") i11,
+                out("ymm4") _,
+                out("ymm5") _,
+                out("ymm6") _,
+                out("ymm7") _,
+                out("ymm8") _,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+            let sx0 = _mm256_set1_ps(*xs0.add(g));
+            f00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i00), sx0, f00);
+            f01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i01), sx0, f01);
+            let sx1 = _mm256_set1_ps(*xs1.add(g));
+            f10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i10), sx1, f10);
+            f11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i11), sx1, f11);
+        }
+        if j + 16 <= n {
+            let sc0 = _mm256_loadu_ps(scales.add(j));
+            let sc1 = _mm256_loadu_ps(scales.add(j + 8));
+            let (b0, b1) = if bp.is_null() {
+                (_mm256_setzero_ps(), _mm256_setzero_ps())
+            } else {
+                (_mm256_loadu_ps(bp.add(j)), _mm256_loadu_ps(bp.add(j + 8)))
+            };
+            let yp0 = y.add(i * n + j);
+            store_reg_pair_avx2(f00, f01, sc0, sc1, b0, b1, yp0, accumulate);
+            store_reg_pair_avx2(f10, f11, sc0, sc1, b0, b1, yp0.add(n), accumulate);
+        } else {
+            let mut tile = [[0f32; 16]; 2];
+            _mm256_storeu_ps(tile[0].as_mut_ptr(), f00);
+            _mm256_storeu_ps(tile[0].as_mut_ptr().add(8), f01);
+            _mm256_storeu_ps(tile[1].as_mut_ptr(), f10);
+            _mm256_storeu_ps(tile[1].as_mut_ptr().add(8), f11);
+            store_tile(&tile, scales, bp, y, i, j, n, accumulate);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(align(32))]
+struct AlignedI16x16([i16; 16]);
+
+#[cfg(target_arch = "x86_64")]
+static ONES_I16: AlignedI16x16 = AlignedI16x16([1; 16]);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn micro_q8_avx2_3x16_shifted_reg(
+    a: &QuantizedRows,
+    strip: *const i8,
+    sums: *const i16,
+    scales: *const f32,
+    bp: *const f32,
+    y: *mut f32,
+    i: usize,
+    j: usize,
+    n: usize,
+    accumulate: bool,
+    g_start: usize,
+    g_end: usize,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut f00 = _mm256_setzero_ps();
+        let mut f01 = _mm256_setzero_ps();
+        let mut f10 = _mm256_setzero_ps();
+        let mut f11 = _mm256_setzero_ps();
+        let mut f20 = _mm256_setzero_ps();
+        let mut f21 = _mm256_setzero_ps();
+        let xq0 = a.q.as_ptr().add(i * a.k_pad);
+        let xq1 = xq0.add(a.k_pad);
+        let xq2 = xq1.add(a.k_pad);
+        let xs0 = a.scales.as_ptr().add(i * a.groups);
+        let xs1 = xs0.add(a.groups);
+        let xs2 = xs1.add(a.groups);
+        let ones_ptr = ONES_I16.0.as_ptr();
+        for g in g_start..g_end {
+            let ws = sums.add(g * 16);
+            let bias0 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.cast())));
+            let bias1 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.add(8).cast())));
+            let mut i00 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
+            let mut i01 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
+            let mut i10 = i00;
+            let mut i11 = i01;
+            let mut i20 = i00;
+            let mut i21 = i01;
+            // Keeps total live YMM usage at 10 (asm) + 6 (f00..f21) = 16 registers
+            // so the group loop executes with zero stack spills.
+            std::arch::asm!(
+                ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+                r"vmovdqu ymm6, [{weights} + 16 * \off]",
+                r"vmovdqu ymm7, [{weights} + 16 * \off + 32]",
+                r"vpbroadcastd ymm8, dword ptr [{x0} + \off]",
+                "vpmaddubsw ymm9, ymm8, ymm6",
+                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                "vpaddd ymm0, ymm0, ymm9",
+                "vpmaddubsw ymm9, ymm8, ymm7",
+                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                "vpaddd ymm1, ymm1, ymm9",
+                r"vpbroadcastd ymm8, dword ptr [{x1} + \off]",
+                "vpmaddubsw ymm9, ymm8, ymm6",
+                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                "vpaddd ymm2, ymm2, ymm9",
+                "vpmaddubsw ymm9, ymm8, ymm7",
+                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                "vpaddd ymm3, ymm3, ymm9",
+                r"vpbroadcastd ymm8, dword ptr [{x2} + \off]",
+                "vpmaddubsw ymm9, ymm8, ymm6",
+                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                "vpaddd ymm4, ymm4, ymm9",
+                "vpmaddubsw ymm9, ymm8, ymm7",
+                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                "vpaddd ymm5, ymm5, ymm9",
+                ".endr",
+                weights = in(reg) strip.add(g * GROUP * 16),
+                x0 = in(reg) xq0.add(g * GROUP),
+                x1 = in(reg) xq1.add(g * GROUP),
+                x2 = in(reg) xq2.add(g * GROUP),
+                ones = in(reg) ones_ptr,
+                inout("ymm0") i00,
+                inout("ymm1") i01,
+                inout("ymm2") i10,
+                inout("ymm3") i11,
+                inout("ymm4") i20,
+                inout("ymm5") i21,
+                out("ymm6") _,
+                out("ymm7") _,
+                out("ymm8") _,
+                out("ymm9") _,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+            let sx0 = _mm256_set1_ps(*xs0.add(g));
+            f00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i00), sx0, f00);
+            f01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i01), sx0, f01);
+            let sx1 = _mm256_set1_ps(*xs1.add(g));
+            f10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i10), sx1, f10);
+            f11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i11), sx1, f11);
+            let sx2 = _mm256_set1_ps(*xs2.add(g));
+            f20 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i20), sx2, f20);
+            f21 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i21), sx2, f21);
+        }
+        if j + 16 <= n {
+            let sc0 = _mm256_loadu_ps(scales.add(j));
+            let sc1 = _mm256_loadu_ps(scales.add(j + 8));
+            let (b0, b1) = if bp.is_null() {
+                (_mm256_setzero_ps(), _mm256_setzero_ps())
+            } else {
+                (_mm256_loadu_ps(bp.add(j)), _mm256_loadu_ps(bp.add(j + 8)))
+            };
+            let yp0 = y.add(i * n + j);
+            store_reg_pair_avx2(f00, f01, sc0, sc1, b0, b1, yp0, accumulate);
+            store_reg_pair_avx2(f10, f11, sc0, sc1, b0, b1, yp0.add(n), accumulate);
+            store_reg_pair_avx2(f20, f21, sc0, sc1, b0, b1, yp0.add(2 * n), accumulate);
+        } else {
+            let mut tile = [[0f32; 16]; 3];
+            _mm256_storeu_ps(tile[0].as_mut_ptr(), f00);
+            _mm256_storeu_ps(tile[0].as_mut_ptr().add(8), f01);
+            _mm256_storeu_ps(tile[1].as_mut_ptr(), f10);
+            _mm256_storeu_ps(tile[1].as_mut_ptr().add(8), f11);
+            _mm256_storeu_ps(tile[2].as_mut_ptr(), f20);
+            _mm256_storeu_ps(tile[2].as_mut_ptr().add(8), f21);
+            store_tile(&tile, scales, bp, y, i, j, n, accumulate);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5825,6 +6617,9 @@ mod tests {
         if has_avx2_fma() {
             all.push(("avx2", matmul_q8_avx2));
         }
+        // The 128-bit builds for this level, at least SSE2.
+        #[cfg(target_arch = "x86_64")]
+        all.push(("sse", sse::matmul_q8));
         #[cfg(target_arch = "aarch64")]
         {
             all.push(("neon", matmul_q8_neon));
@@ -6011,6 +6806,73 @@ mod tests {
                             (got - want).abs() < tolerance,
                             "{name} bias {m}x{k}x{n} {i},{j}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_shifted_kernels_match_generic() {
+        for m in 2..=15 {
+            for (k, n) in [(64, 37), (128, 64), (768, 48), (3072, 32)] {
+                let (x, w, b) = test_matrix(m, k, n);
+                let q = Q8Matrix::from_f32(&w, k, n);
+                let mut a = QuantizedRows::default();
+                a.quantize(&x, m, k);
+                a.qmax = 63;
+                for v in &mut a.q {
+                    *v /= 2;
+                }
+                for accumulate in [false, true] {
+                    for use_bias in [false, true] {
+                        let bias = use_bias.then_some(b.as_slice());
+                        let mut expected = vec![1.5f32; m * n];
+                        let mut actual = expected.clone();
+                        unsafe {
+                            matmul_q8_generic(
+                                &Product {
+                                    act: &a,
+                                    w: &q,
+                                    bias,
+                                    rows: m,
+                                    accumulate,
+                                },
+                                expected.as_mut_ptr(),
+                                0..q.n_blocks,
+                            );
+                        }
+                        for v in &mut a.q {
+                            *v = v.wrapping_add(64);
+                        }
+                        a.shifted = true;
+                        unsafe {
+                            matmul_q8_avx2(
+                                &Product {
+                                    act: &a,
+                                    w: &q,
+                                    bias,
+                                    rows: m,
+                                    accumulate,
+                                },
+                                actual.as_mut_ptr(),
+                                0..q.n_blocks,
+                            );
+                        }
+                        a.shifted = false;
+                        for v in &mut a.q {
+                            *v = v.wrapping_sub(64);
+                        }
+                        for idx in 0..m * n {
+                            let diff = (actual[idx] - expected[idx]).abs();
+                            let tol = 1e-4 * (1.0 + expected[idx].abs());
+                            assert!(
+                                diff <= tol,
+                                "m={m} k={k} n={n} acc={accumulate} bias={use_bias} idx={idx}: got {} vs want {}",
+                                actual[idx],
+                                expected[idx]
+                            );
+                        }
                     }
                 }
             }

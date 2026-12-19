@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::converter::extras::Origin;
 use crate::converter::{Conversion, Converter, Word};
@@ -127,7 +128,17 @@ impl Converter {
         &self,
         evaluate: impl FnOnce(&mut dyn FnMut(&str) -> i32) -> T,
     ) -> T {
-        let mut history = self.learning_enabled().then(|| self.history());
+        self.score_typos_bounded(|score| evaluate(&mut |text| score(text, i32::MAX)))
+    }
+
+    /// Like [`score_typos`], but each call supplies an exclusive `upper_bound`:
+    /// any variant with cost `>= upper_bound` may return any value `>= upper_bound`.
+    pub(crate) fn score_typos_bounded<T>(
+        &self,
+        evaluate: impl FnOnce(&mut dyn FnMut(&str, i32) -> i32) -> T,
+    ) -> T {
+        let mut history =
+            (self.learning_enabled() && self.history_active.load(Relaxed)).then(|| self.history());
         if let Some(h) = history.as_mut() {
             h.reload_if_stale();
         }
@@ -136,20 +147,39 @@ impl Converter {
         // The first text scored (what was typed) is the base the variants
         // share a prefix with.
         let mut base: Option<CostPrefix> = None;
+        let mut suffix_ready = false;
         let mut keys = Vec::new();
         with_viterbi_scratch(|scratch| {
             let mut lat = std::mem::take(&mut scratch.cost_lattice);
-            let res = evaluate(&mut |text| {
+            let mut suffix = std::mem::take(&mut scratch.suffix);
+            suffix.reset();
+            let res = evaluate(&mut |text, upper_bound| {
                 if let Some(h) = history.as_ref() {
                     self.learned_extras_into(text, h, &mut extras, &mut hits);
                 } else {
                     extras.clear();
                 }
+                // The first lattice still holds all its nodes until the
+                // second call. Avoid a reverse sweep for standalone costs.
+                if let Some(base) = &base
+                    && !suffix_ready
+                {
+                    suffix.record(&self.dict, base, &mut lat);
+                    suffix_ready = true;
+                }
                 let reuse = match &mut base {
-                    Some(base) => match base.shared_len(text, &extras, &mut keys) {
-                        0 => CostReuse::None,
-                        shared => CostReuse::From(base, shared),
-                    },
+                    Some(base) => {
+                        let shared = base.shared_len(text, &extras, &mut keys);
+                        if let Some(cost) =
+                            suffix.score(&self.dict, base, text, shared, &extras, upper_bound)
+                        {
+                            return cost;
+                        }
+                        match shared {
+                            0 => CostReuse::None,
+                            shared => CostReuse::From(base, shared),
+                        }
+                    }
                     None => {
                         let record = base.insert(CostPrefix::default());
                         record.reset(text, &extras);
@@ -159,6 +189,7 @@ impl Converter {
                 self.build_and_score_cost_lattice(text, &extras, &mut lat, scratch, reuse)
             });
             scratch.cost_lattice = lat;
+            scratch.suffix = suffix;
             res
         })
     }
@@ -589,6 +620,7 @@ impl Converter {
             lid = e.lid;
             rid = e.rid;
         }
+        self.history_active.store(true, Relaxed);
         self.history().learn(reading, surface, lid, rid);
     }
 
@@ -602,7 +634,7 @@ impl Converter {
             }
         };
         // Learned surfaces for this exact reading come first (most recent first).
-        if self.learning_enabled() {
+        if self.learning_enabled() && self.history_active.load(Relaxed) {
             for e in self.history().lookup(reading) {
                 add(e.surface.clone(), &mut out);
             }

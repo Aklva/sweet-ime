@@ -129,6 +129,113 @@ fn external_words_skip_system_words_and_private_mode() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn edited_kana_costs_match_independent_lattices() {
+    let Some(conv) = converter() else { return };
+    for original in ["きょうはあめです", "かかかか", "カタカナ", "あ", "ｶﾀｶﾅ"]
+    {
+        let mut variants = Vec::new();
+        for start in (0..=original.len()).step_by(3) {
+            for end in (start..=original.len()).step_by(3) {
+                for edit in ["", "い", "しょう", "ん", "ー", "k", "。"] {
+                    variants.push(format!(
+                        "{}{}{}",
+                        &original[..start],
+                        edit,
+                        &original[end..]
+                    ));
+                }
+            }
+        }
+        let costs = conv.score_typos(|cost| {
+            cost(original);
+            variants.iter().map(|v| cost(v)).collect::<Vec<_>>()
+        });
+        for (variant, actual) in variants.iter().zip(costs) {
+            assert_eq!(actual, conv.typo_cost(variant), "{original} -> {variant}");
+        }
+    }
+}
+
+#[test]
+fn cached_kana_search_keeps_the_cheapest_word_for_every_pos_pair() {
+    use std::collections::BTreeMap;
+    let Some(conv) = converter() else { return };
+    for prefix in [
+        "きょ", "しょ", "かい", "とう", "はん", "めい", "きゃ", "んん", "あー", "かカ",
+    ] {
+        for third in ('ぁ'..='ゖ').chain(['ん', 'タ', 'ー', 'ｱ', '。']) {
+            let text = format!("{prefix}{third}する");
+            for skip in [0, 3, 6, 9] {
+                let mut full = BTreeMap::new();
+                let mut cached = BTreeMap::new();
+                let mut add = |len, l, r, c: i16| {
+                    let entry = full.entry((len, l, r)).or_insert(c);
+                    *entry = (*entry).min(c);
+                };
+                conv.dict.common_prefix_costs_after(&text, skip, &mut add);
+                conv.dict.typo_prefix_costs(&text, skip, |len, l, r, c| {
+                    let entry = cached.entry((len, l, r)).or_insert(c);
+                    *entry = (*entry).min(c);
+                });
+                assert_eq!(full, cached, "{text} skipping {skip}");
+            }
+        }
+    }
+}
+
+#[test]
+fn suffix_reuse_preserves_learned_costs_across_insertions_and_deletions() {
+    let Some(conv) = converter() else { return };
+    let unk = conv.dict.unknown_id();
+    let mut history = crate::UserHistory::new();
+    for (reading, surface) in [
+        ("あめ", "飴"),
+        ("はあ", "葉亜"),
+        ("きょう", "京"),
+        ("めです", "目です"),
+    ] {
+        history.learn(reading, surface, unk, unk);
+    }
+    let conv = conv.with_history(history);
+    let inputs = [
+        "きょうはあめです",
+        "きょうもあめです",
+        "きょうあめです",
+        "あめです",
+        "きょうはあめ",
+        "きょうはゆきです",
+        "きょうはあめだよ",
+        "きょうはあめあめです",
+    ];
+    for base in inputs {
+        let costs = conv.score_typos(|cost| {
+            cost(base);
+            inputs.map(cost)
+        });
+        for (text, actual) in inputs.into_iter().zip(costs) {
+            assert_eq!(actual, conv.typo_cost(text), "{base} -> {text}");
+        }
+    }
+}
+
+#[test]
+fn cached_predictions_keep_context_and_learning_separate() {
+    let Some(conv) = converter() else { return };
+    let expected = conv.predict("きょ", 5);
+    assert!(!expected.is_empty());
+    assert_eq!(conv.predict("きょ", 5), expected);
+    conv.learn("きょう", "今日の特別な候補");
+    assert_eq!(conv.predict("きょ", 5)[0], "今日の特別な候補");
+    conv.apply_options(&crate::Options {
+        private_mode: true,
+        ..crate::Options::default()
+    });
+    assert_eq!(conv.predict("きょ", 5), expected);
+    conv.release_memory();
+    assert!(conv.completions.lock().unwrap().is_empty());
+}
+
 /// Typo variants scored from the typed text's saved prefix cost the
 /// same as when each is scored on its own.
 #[test]

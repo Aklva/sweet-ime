@@ -265,7 +265,31 @@ impl AsRef<[u8]> for Bytes {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Cursor {
+    addr: usize,
+    output: Output,
+}
+
+struct KanaPair {
+    cursor: Cursor,
+    // After E3 81 or E3 82, the last byte identifies the hiragana.
+    third: [(u64, Cursor); 2],
+    costs: Box<[(u16, u16, i16)]>,
+}
+
+struct KanaStart {
+    first: Cursor,
+    second: Box<[std::sync::OnceLock<Option<KanaPair>>]>,
+    costs: Box<[(u16, u16, i16)]>,
+}
+
 pub struct Dictionary {
+    kana_starts: Box<[std::sync::OnceLock<Option<KanaStart>>]>,
+    row_min_conn: Box<[std::sync::atomic::AtomicI32]>,
+    global_min_conn: i32,
+    global_max_conn: i32,
+    global_min_cost: i32,
     id: u64,
     map: Arc<Mmap>,
     fst: fst::Map<Bytes>,
@@ -284,6 +308,144 @@ pub struct Dictionary {
     feat_base: usize,
     /// Relative byte offsets from `feat_base` for each feature record (`dim + 1` entries).
     feat_offs: Box<[u32]>,
+}
+
+fn min_i16_slice(slice: &[i16]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support checked above.
+        return unsafe { min_i16_avx2(slice) };
+    }
+    let mut m = i16::MAX;
+    for &v in slice {
+        if v < m {
+            m = v;
+        }
+    }
+    i32::from(m)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn min_i16_avx2(slice: &[i16]) -> i32 {
+    use std::arch::x86_64::*;
+    let mut v0 = _mm256_set1_epi16(i16::MAX);
+    let mut v1 = _mm256_set1_epi16(i16::MAX);
+    let mut i = 0;
+    let n = slice.len();
+    let ptr = slice.as_ptr();
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n` keeps both unaligned 256-bit loads within `slice`.
+        let a = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let b = unsafe { _mm256_loadu_si256(ptr.add(i + 16) as *const __m256i) };
+        v0 = _mm256_min_epi16(v0, a);
+        v1 = _mm256_min_epi16(v1, b);
+        i += 32;
+    }
+    v0 = _mm256_min_epi16(v0, v1);
+    let mut buf = [0i16; 16];
+    // SAFETY: `buf` is 16 x `i16` = 32 bytes.
+    unsafe { _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, v0) };
+    let mut m = buf.into_iter().min().unwrap_or(i16::MAX);
+    for &x in &slice[i..] {
+        if x < m {
+            m = x;
+        }
+    }
+    i32::from(m)
+}
+
+fn min_max_i16_le_bytes(bytes: &[u8]) -> (i32, i32) {
+    if bytes.is_empty() {
+        return (0, 0);
+    }
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support checked above and `bytes` is only read via unaligned 256-bit loads.
+        return unsafe { min_max_i16_avx2_bytes(bytes) };
+    }
+    let mut mn = i16::MAX;
+    let mut mx = i16::MIN;
+    for chunk in bytes.chunks_exact(2) {
+        let v = i16::from_le_bytes([chunk[0], chunk[1]]);
+        if v < mn {
+            mn = v;
+        }
+        if v > mx {
+            mx = v;
+        }
+    }
+    (i32::from(mn), i32::from(mx))
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+unsafe fn min_max_i16_avx2_bytes(bytes: &[u8]) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let mut vmin0 = _mm256_set1_epi16(i16::MAX);
+    let mut vmin1 = _mm256_set1_epi16(i16::MAX);
+    let mut vmax0 = _mm256_set1_epi16(i16::MIN);
+    let mut vmax1 = _mm256_set1_epi16(i16::MIN);
+    let mut i = 0;
+    let n = bytes.len();
+    let ptr = bytes.as_ptr();
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n` keeps both unaligned 256-bit loads within `bytes`.
+        let a = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let b = unsafe { _mm256_loadu_si256(ptr.add(i + 32) as *const __m256i) };
+        vmin0 = _mm256_min_epi16(vmin0, a);
+        vmin1 = _mm256_min_epi16(vmin1, b);
+        vmax0 = _mm256_max_epi16(vmax0, a);
+        vmax1 = _mm256_max_epi16(vmax1, b);
+        i += 64;
+    }
+    vmin0 = _mm256_min_epi16(vmin0, vmin1);
+    vmax0 = _mm256_max_epi16(vmax0, vmax1);
+    let mut bmin = [0i16; 16];
+    let mut bmax = [0i16; 16];
+    // SAFETY: both buffers are 16 x `i16` = 32 bytes.
+    unsafe {
+        _mm256_storeu_si256(bmin.as_mut_ptr() as *mut __m256i, vmin0);
+        _mm256_storeu_si256(bmax.as_mut_ptr() as *mut __m256i, vmax0);
+    }
+    let mut mn = bmin.into_iter().min().unwrap_or(i16::MAX);
+    let mut mx = bmax.into_iter().max().unwrap_or(i16::MIN);
+    while i + 2 <= n {
+        let v = i16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        if v < mn {
+            mn = v;
+        }
+        if v > mx {
+            mx = v;
+        }
+        i += 2;
+    }
+    (i32::from(mn), i32::from(mx))
+}
+
+fn scan_min_entry_cost(bytes: &[u8], count: usize) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    let mut m0 = i16::MAX;
+    let mut m1 = i16::MAX;
+    let mut m2 = i16::MAX;
+    let mut m3 = i16::MAX;
+    let mut o = 0usize;
+    let fast_end = (count & !3) * ENTRY_LEN;
+    while o < fast_end {
+        m0 = m0.min(rd_u16(bytes, o + 4) as i16);
+        m1 = m1.min(rd_u16(bytes, o + ENTRY_LEN + 4) as i16);
+        m2 = m2.min(rd_u16(bytes, o + ENTRY_LEN * 2 + 4) as i16);
+        m3 = m3.min(rd_u16(bytes, o + ENTRY_LEN * 3 + 4) as i16);
+        o += ENTRY_LEN * 4;
+    }
+    let mut m = m0.min(m1).min(m2).min(m3);
+    while o < count * ENTRY_LEN {
+        m = m.min(rd_u16(bytes, o + 4) as i16);
+        o += ENTRY_LEN;
+    }
+    i32::from(m)
 }
 
 fn rd_u64(b: &[u8], o: usize) -> u64 {
@@ -500,6 +662,45 @@ impl Dictionary {
             }
         }
         drop(validation);
+        let ent_bytes_len = ent_count * ENTRY_LEN;
+        let ent_tmp = (ent_bytes_len > 0)
+            .then(|| {
+                // SAFETY: read-only checked range on `file`; temporary view is dropped immediately
+                // so unaccessed entry pages do not stay resident in the process working set.
+                unsafe {
+                    memmap2::MmapOptions::new()
+                        .offset(ent_off as u64)
+                        .len(ent_bytes_len)
+                        .map(&file)
+                        .ok()
+                }
+            })
+            .flatten();
+        let global_min_cost = scan_min_entry_cost(
+            ent_tmp.as_deref().unwrap_or(&b[ent_off..ent_end]),
+            ent_count,
+        );
+        drop(ent_tmp);
+        let conn_bytes_len = if lexicon { 0 } else { dim * dim * 2 };
+        let (global_min_conn, global_max_conn) = if conn_bytes_len == 0 {
+            (0, 0)
+        } else {
+            // SAFETY: same checked connection matrix section on `file`, dropped after scan.
+            let conn_tmp = unsafe {
+                memmap2::MmapOptions::new()
+                    .offset(conn_off as u64)
+                    .len(conn_bytes_len)
+                    .map(&file)
+                    .ok()
+            };
+            let mm = min_max_i16_le_bytes(
+                conn_tmp
+                    .as_deref()
+                    .unwrap_or(&b[conn_off..conn_off + conn_bytes_len]),
+            );
+            drop(conn_tmp);
+            mm
+        };
         let fst = fst::Map::new(Bytes(map.clone(), fst_off, fst_len))
             .map_err(|e| invalid(&e.to_string()))?;
         let mut pos_meta = Vec::with_capacity(dim);
@@ -529,6 +730,17 @@ impl Dictionary {
             Box::new([])
         };
         Ok(Self {
+            kana_starts: (0..=0x56).map(|_| std::sync::OnceLock::new()).collect(),
+            row_min_conn: if lexicon {
+                Box::new([])
+            } else {
+                (0..dim)
+                    .map(|_| std::sync::atomic::AtomicI32::new(i32::MIN))
+                    .collect()
+            },
+            global_min_conn,
+            global_max_conn,
+            global_min_cost,
             id: NEXT_DICT_ID.fetch_add(1, Ordering::Relaxed),
             map,
             fst,
@@ -607,6 +819,82 @@ impl Dictionary {
         self.map
             .get(o..o + 2)
             .map_or(0, |b| i16::from_le_bytes([b[0], b[1]]) as i32)
+    }
+
+    /// Contiguous connection-cost table (`dim * dim` entries in row-major order)
+    /// on little-endian platforms when properly aligned.
+    #[inline]
+    pub(crate) fn connection_table_le(&self) -> Option<(&[i16], usize)> {
+        #[cfg(target_endian = "little")]
+        if !self.lexicon && self.dim > 0 {
+            let total = self.dim * self.dim;
+            let bytes = self.map.get(self.conn_off..self.conn_off + total * 2)?;
+            if (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<i16>()) {
+                // SAFETY: length is `total * 2` bytes, pointer is aligned to `i16`,
+                // and target endianness matches the little-endian dictionary layout.
+                return Some((
+                    unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i16, total) },
+                    self.dim,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Minimum connection cost in row `rid`, computed lazily and cached.
+    #[inline]
+    pub(crate) fn row_min_connection(&self, rid: u16) -> i32 {
+        let Some(slot) = self.row_min_conn.get(usize::from(rid)) else {
+            return 0;
+        };
+        let cached = slot.load(Ordering::Relaxed);
+        if cached != i32::MIN {
+            return cached;
+        }
+        let m = if let Some(row) = self.connection_row_le(rid) {
+            min_i16_slice(row)
+        } else {
+            let mut m = i32::MAX;
+            for l in 0..self.dim {
+                m = m.min(self.connection(rid, l as u16));
+            }
+            m
+        };
+        slot.store(m, Ordering::Relaxed);
+        m
+    }
+
+    /// Global minimum across the connection matrix.
+    #[inline]
+    pub(crate) fn global_min_connection(&self) -> i32 {
+        self.global_min_conn
+    }
+
+    /// Global maximum across the connection matrix.
+    #[inline]
+    pub(crate) fn global_max_connection(&self) -> i32 {
+        self.global_max_conn
+    }
+
+    /// Global minimum entry word cost in the dictionary.
+    #[inline]
+    pub(crate) fn global_min_cost(&self) -> i32 {
+        self.global_min_cost
+    }
+
+    /// Decodes the UTF-8 surface string for entry `ent_idx`.
+    #[inline]
+    pub(crate) fn completion_surface(&self, ent_idx: u32) -> Option<&str> {
+        let idx = ent_idx as usize;
+        if idx >= self.ent_count {
+            return None;
+        }
+        let b: &[u8] = &self.map;
+        let o = self.ent_off + idx * ENTRY_LEN;
+        let slen = rd_u16(b, o + 6) as usize;
+        let soff = rd_u32(b, o + 8) as usize;
+        let end = soff.checked_add(slen)?;
+        std::str::from_utf8(b[self.str_off..self.str_end].get(soff..end)?).ok()
     }
 
     /// Contiguous connection-cost row for `rid` on little-endian platforms when
@@ -712,6 +1000,43 @@ impl Dictionary {
             .flat_map(|v| self.entries(v))
     }
 
+    /// Records the FST cursor after every 3-byte kana step along `text`
+    /// while transitions exist.
+    pub(crate) fn prefix_cursors(&self, text: &str, out: &mut Vec<Cursor>) {
+        let fst = self.fst.as_fst();
+        let mut node = fst.root();
+        let mut output = Output::zero();
+        for chunk in text.as_bytes().chunks_exact(3) {
+            for &byte in chunk {
+                let Some(ti) = node.find_input(byte) else {
+                    return;
+                };
+                let t = node.transition(ti);
+                output = output.cat(t.out);
+                node = fst.node(t.addr);
+            }
+            out.push(Cursor {
+                addr: node.addr(),
+                output,
+            });
+        }
+    }
+
+    /// Resumes `common_prefix_costs_after` from a precomputed FST `cursor`
+    /// at byte `offset` in `text`.
+    #[inline]
+    pub(crate) fn prefix_costs_from_cursor_bounded(
+        &self,
+        text: &str,
+        skip: usize,
+        cursor: Cursor,
+        offset: usize,
+        max_w: impl FnMut(usize) -> i32,
+        f: impl FnMut(usize, u16, u16, i16),
+    ) {
+        self.prefix_costs_from_bounded(text, skip, Some((cursor, offset)), max_w, f);
+    }
+
     /// Calls `f(reading_len_bytes, lid, rid, cost)` for every word whose
     /// reading is a prefix of `text` and longer than `skip` bytes, without
     /// decoding surface strings. Returns how many bytes of `text` the search
@@ -720,13 +1045,183 @@ impl Dictionary {
         &self,
         text: &str,
         skip: usize,
+        f: impl FnMut(usize, u16, u16, i16),
+    ) -> usize {
+        self.prefix_costs_from_bounded(text, skip, None, |_| i32::MAX, f)
+    }
+
+    /// For Viterbi cost only, homophones with identical POS ids are
+    /// interchangeable. Cache the cheapest ones and the FST cursor after
+    /// the first two hiragana, shared by many edits of the same input.
+    #[cfg(test)]
+    pub(crate) fn typo_prefix_costs(
+        &self,
+        text: &str,
+        skip: usize,
+        f: impl FnMut(usize, u16, u16, i16),
+    ) {
+        self.typo_prefix_costs_bounded(text, skip, |_| i32::MAX, f);
+    }
+
+    /// Like [`common_prefix_costs_after`] for kana typo variants, skipping
+    /// homophones whose entry cost is already `>= max_w(len)`.
+    pub(crate) fn typo_prefix_costs_bounded(
+        &self,
+        text: &str,
+        skip: usize,
+        mut max_w: impl FnMut(usize) -> i32,
+        mut f: impl FnMut(usize, u16, u16, i16),
+    ) {
+        let fst = self.fst.as_fst();
+        let advance = |cursor: Cursor, bytes: &[u8]| {
+            let mut node = fst.node(cursor.addr);
+            let mut output = cursor.output;
+            for &b in bytes {
+                let t = node.transition(node.find_input(b)?);
+                output = output.cat(t.out);
+                node = fst.node(t.addr);
+            }
+            Some(Cursor {
+                addr: node.addr(),
+                output,
+            })
+        };
+        let cheapest = |cursor: Cursor| {
+            let node = fst.node(cursor.addr);
+            let mut costs = Vec::new();
+            if node.is_final() {
+                let packed = cursor.output.cat(node.final_output()).value();
+                self.visit_costs_bounded(0, packed, i32::MAX, &mut |_, l, r, c| {
+                    costs.push((l, r, c));
+                });
+                costs.sort_unstable();
+                costs.dedup_by_key(|e| (e.0, e.1));
+                costs.sort_unstable_by_key(|e| e.2);
+            }
+            costs.into_boxed_slice()
+        };
+        let mut chars = text.chars();
+        let Some(cell) = chars
+            .next()
+            .and_then(|ch| self.kana_starts.get((ch as usize).wrapping_sub(0x3040)))
+        else {
+            self.prefix_costs_from_bounded(text, skip, None, max_w, f);
+            return;
+        };
+        let Some(start) = cell.get_or_init(|| {
+            let first = advance(
+                Cursor {
+                    addr: fst.root().addr(),
+                    output: Output::zero(),
+                },
+                &text.as_bytes()[..3],
+            )?;
+            let costs = cheapest(first);
+            Some(KanaStart {
+                first,
+                second: (0..=0x56).map(|_| std::sync::OnceLock::new()).collect(),
+                costs,
+            })
+        }) else {
+            return;
+        };
+        if skip < 3 {
+            let limit = max_w(3);
+            for &(l, r, c) in &start.costs {
+                if i32::from(c) >= limit {
+                    break;
+                }
+                f(3, l, r, c);
+            }
+        }
+        let Some(second) = chars.next() else {
+            return;
+        };
+        let Some(cell) = start.second.get((second as usize).wrapping_sub(0x3040)) else {
+            self.prefix_costs_from_bounded(text, skip.max(3), Some((start.first, 3)), max_w, f);
+            return;
+        };
+        let Some(pair) = cell.get_or_init(|| {
+            let cursor = advance(start.first, &text.as_bytes()[3..6])?;
+            let third = [0x81, 0x82].map(|second_byte| {
+                let Some(next) = advance(cursor, &[0xe3, second_byte]) else {
+                    return (0, cursor);
+                };
+                let mut mask = 0;
+                for t in fst.node(next.addr).transitions() {
+                    mask |= 1u64 << (t.inp & 63);
+                }
+                (mask, next)
+            });
+            Some(KanaPair {
+                cursor,
+                third,
+                costs: cheapest(cursor),
+            })
+        }) else {
+            return;
+        };
+        if skip < 6 {
+            let limit = max_w(6);
+            for &(l, r, c) in &pair.costs {
+                if i32::from(c) >= limit {
+                    break;
+                }
+                f(6, l, r, c);
+            }
+        }
+        let Some(ch) = chars.next() else {
+            return;
+        };
+        let start = if ('ぁ'..='ゖ').contains(&ch) {
+            let (mask, next) = pair.third[usize::from(text.as_bytes()[7] == 0x82)];
+            if (mask >> (ch as u32 & 63)) & 1 == 0 {
+                return;
+            }
+            (next, 8)
+        } else {
+            (pair.cursor, 6)
+        };
+        self.prefix_costs_from_bounded(text, skip.max(6), Some(start), max_w, f);
+    }
+
+    #[inline]
+    fn visit_costs_bounded(
+        &self,
+        len: usize,
+        packed: u64,
+        max_w: i32,
+        f: &mut impl FnMut(usize, u16, u16, i16),
+    ) {
+        let b: &[u8] = &self.map;
+        for idx in self.entry_range(packed).into_iter().flatten() {
+            let o = self.ent_off + idx * ENTRY_LEN;
+            let cost = rd_u16(b, o + 4) as i16;
+            if i32::from(cost) >= max_w {
+                break;
+            }
+            let lid = rd_u16(b, o);
+            let rid = rd_u16(b, o + 2);
+            if usize::from(lid) < self.dim && usize::from(rid) < self.dim {
+                f(len, lid, rid, cost);
+            }
+        }
+    }
+
+    fn prefix_costs_from_bounded(
+        &self,
+        text: &str,
+        skip: usize,
+        start: Option<(Cursor, usize)>,
+        mut max_w: impl FnMut(usize) -> i32,
         mut f: impl FnMut(usize, u16, u16, i16),
     ) -> usize {
         let fst = self.fst.as_fst();
-        let mut node = fst.root();
-        let mut out = Output::zero();
-        let b: &[u8] = &self.map;
-        for (i, &byte) in text.as_bytes().iter().enumerate() {
+        let (mut node, mut out, offset) = match start {
+            Some((s, offset)) => (fst.node(s.addr), s.output, offset),
+            None => (fst.root(), Output::zero(), 0),
+        };
+        for (i, &byte) in text.as_bytes().iter().enumerate().skip(offset) {
             let Some(ti) = node.find_input(byte) else {
                 return i;
             };
@@ -734,16 +1229,9 @@ impl Dictionary {
             out = out.cat(t.out);
             node = fst.node(t.addr);
             if node.is_final() && i + 1 > skip && text.is_char_boundary(i + 1) {
-                let packed = out.cat(node.final_output()).value();
                 let len = i + 1;
-                for idx in self.entry_range(packed).into_iter().flatten() {
-                    let o = self.ent_off + idx * ENTRY_LEN;
-                    let lid = rd_u16(b, o);
-                    let rid = rd_u16(b, o + 2);
-                    if usize::from(lid) < self.dim && usize::from(rid) < self.dim {
-                        f(len, lid, rid, rd_u16(b, o + 4) as i16);
-                    }
-                }
+                let limit = max_w(len);
+                self.visit_costs_bounded(len, out.cat(node.final_output()).value(), limit, &mut f);
             }
         }
         text.len()
@@ -1026,59 +1514,160 @@ impl Dictionary {
 /// `visit` receives `(extra_chars, entry)`; returning `false` skips remaining
 /// (higher-cost) homophones of the current reading.
 impl Dictionary {
-    pub(crate) fn for_each_completion_lazy<'s>(
+    /// Visits completion entries strictly extending `prefix` in FST order,
+    /// passing `(ent_idx, extra_chars, lid, rid, cost, &get_surface)`.
+    /// Deferring surface slice lookup and UTF-8 validation until `get_surface()`.
+    /// Returning `false` skips remaining higher-cost homophones of the current reading,
+    /// while `cost >= cutoff` breaks out early.
+    pub(crate) fn for_each_completion_bounded<'s>(
         &'s self,
         prefix: &str,
         limit: usize,
-        mut visit: impl FnMut(usize, LazyEntry<'s>) -> bool,
+        cutoff: &std::cell::Cell<i32>,
+        base_bias: i32,
+        extra_step: i32,
+        mut visit: impl FnMut(u32, usize, u16, u16, i16, &dyn Fn() -> Option<&'s str>) -> bool,
     ) {
-        use fst::{IntoStreamer, Streamer};
-        if limit == 0 {
-            return;
-        }
-        let mut upper = Vec::with_capacity(prefix.len() + 1);
-        upper.extend_from_slice(prefix.as_bytes());
-        upper.push(0xff);
-        let mut stream = self.fst.range().gt(prefix).lt(upper).into_stream();
         let b: &'s [u8] = &self.map;
         let str_bytes = &b[self.str_off..self.str_end];
-        let mut n = 0;
-        while let Some((k, v)) = stream.next() {
-            // Dictionary keys are valid UTF-8; counting non-continuation bytes
-            // matches `chars().count()` without re-validating every key.
-            let extra_chars = k.get(prefix.len()..).map_or(0, |tail| {
-                tail.iter().filter(|&&byte| (byte & 0xc0) != 0x80).count()
-            });
+        self.for_each_completion_packed(prefix, limit, |extra_chars, v| {
+            let floor = i64::from(base_bias) + (extra_chars as i64) * i64::from(extra_step);
             if let Some(range) = self.entry_range(v) {
                 for i in range {
+                    let cur_cutoff = cutoff.get();
                     let o = self.ent_off + i * ENTRY_LEN;
+                    let cost = rd_u16(b, o + 4) as i16;
+                    if cur_cutoff != i32::MAX && i64::from(cost) + floor >= i64::from(cur_cutoff) {
+                        break;
+                    }
                     let lid = rd_u16(b, o);
                     let rid = rd_u16(b, o + 2);
                     if usize::from(lid) >= self.dim || usize::from(rid) >= self.dim {
                         continue;
                     }
-                    let slen = rd_u16(b, o + 6) as usize;
-                    let soff = rd_u32(b, o + 8) as usize;
-                    let Some(end) = soff.checked_add(slen) else {
-                        continue;
+                    let get_surface = || {
+                        let slen = rd_u16(b, o + 6) as usize;
+                        let soff = rd_u32(b, o + 8) as usize;
+                        let end = soff.checked_add(slen)?;
+                        std::str::from_utf8(str_bytes.get(soff..end)?).ok()
                     };
-                    let Some(surface_bytes) = str_bytes.get(soff..end) else {
-                        continue;
-                    };
-                    let entry = LazyEntry {
-                        lid,
-                        rid,
-                        cost: rd_u16(b, o + 4) as i16,
-                        surface_bytes,
-                    };
-                    if !visit(extra_chars, entry) {
+                    if !visit(i as u32, extra_chars, lid, rid, cost, &get_surface) {
                         break;
                     }
                 }
             }
-            n += 1;
-            if n >= limit {
-                break;
+        });
+    }
+
+    fn for_each_completion_packed(
+        &self,
+        prefix: &str,
+        limit: usize,
+        mut on_packed: impl FnMut(usize, u64),
+    ) {
+        if limit == 0 {
+            return;
+        }
+        let fst = self.fst.as_fst();
+        let mut node = fst.root();
+        let mut out = Output::zero();
+        for &byte in prefix.as_bytes() {
+            let Some(i) = node.find_input(byte) else {
+                return;
+            };
+            let t = node.transition(i);
+            out = out.cat(t.out);
+            node = fst.node(t.addr);
+        }
+        if node.len() == 0 {
+            return;
+        }
+        const INLINE_DEPTH: usize = 32;
+        struct Frame<'f> {
+            node: fst::raw::Node<'f>,
+            next_idx: usize,
+            out: Output,
+            extra: usize,
+        }
+        struct Stack<'f> {
+            inline: [std::mem::MaybeUninit<Frame<'f>>; INLINE_DEPTH],
+            inline_len: usize,
+            overflow: Vec<Frame<'f>>,
+        }
+        impl<'f> Stack<'f> {
+            fn push(&mut self, frame: Frame<'f>) {
+                if self.overflow.is_empty() && self.inline_len < INLINE_DEPTH {
+                    self.inline[self.inline_len].write(frame);
+                    self.inline_len += 1;
+                } else {
+                    self.overflow.push(frame);
+                }
+            }
+            fn last_mut(&mut self) -> Option<&mut Frame<'f>> {
+                if !self.overflow.is_empty() {
+                    self.overflow.last_mut()
+                } else if self.inline_len > 0 {
+                    // SAFETY: `0..self.inline_len` are initialized via `push`.
+                    Some(unsafe { self.inline[self.inline_len - 1].assume_init_mut() })
+                } else {
+                    None
+                }
+            }
+            fn pop(&mut self) {
+                if !self.overflow.is_empty() {
+                    self.overflow.pop();
+                } else if self.inline_len > 0 {
+                    self.inline_len -= 1;
+                    // SAFETY: `inline_len` was previously initialized.
+                    unsafe { self.inline[self.inline_len].assume_init_drop() };
+                }
+            }
+        }
+        impl Drop for Stack<'_> {
+            fn drop(&mut self) {
+                while self.inline_len > 0 {
+                    self.inline_len -= 1;
+                    // SAFETY: `0..self.inline_len` were initialized via `push`.
+                    unsafe { self.inline[self.inline_len].assume_init_drop() };
+                }
+            }
+        }
+        let mut stack = Stack {
+            inline: [const { std::mem::MaybeUninit::uninit() }; INLINE_DEPTH],
+            inline_len: 0,
+            overflow: Vec::new(),
+        };
+        stack.push(Frame {
+            node,
+            next_idx: 0,
+            out,
+            extra: 0,
+        });
+        let mut n = 0usize;
+        while let Some(top) = stack.last_mut() {
+            if top.next_idx >= top.node.len() {
+                stack.pop();
+                continue;
+            }
+            let t = top.node.transition(top.next_idx);
+            top.next_idx += 1;
+            let next_out = top.out.cat(t.out);
+            let next_extra = top.extra + usize::from((t.inp & 0xc0) != 0x80);
+            let child = fst.node(t.addr);
+            if child.is_final() {
+                on_packed(next_extra, next_out.cat(child.final_output()).value());
+                n += 1;
+                if n >= limit {
+                    break;
+                }
+            }
+            if child.len() > 0 {
+                stack.push(Frame {
+                    node: child,
+                    next_idx: 0,
+                    out: next_out,
+                    extra: next_extra,
+                });
             }
         }
     }

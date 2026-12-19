@@ -1,5 +1,7 @@
 //! Additional lattice words from learning, the user dictionary, numbers, and English.
 
+use std::sync::atomic::Ordering::Relaxed;
+
 use super::{Converter, UserHistory, release_phrase};
 
 /// Where an extra lattice word came from.
@@ -144,7 +146,7 @@ pub(super) fn casual_phrases(
 impl Converter {
     /// User dictionary words that occur in `text`, as lattice extras.
     pub(super) fn user_extras(&self, text: &str, out: &mut Vec<Extra>) {
-        if self.private_mode() {
+        if self.private_mode() || !self.user_dict_active.load(Relaxed) {
             return;
         }
         let d = self.user_dict();
@@ -191,7 +193,7 @@ impl Converter {
     pub(super) fn external_extras(&self, text: &str, out: &mut Vec<Extra>) {
         // Like the user dictionary, external dictionaries may hold personal
         // words, so private mode leaves them out.
-        if self.private_mode() {
+        if self.private_mode() || !self.external_active.load(Relaxed) {
             return;
         }
         let external = self.external();
@@ -1120,7 +1122,7 @@ impl Converter {
     /// whether a listed word shows as its katakana loanword first.
     /// Learned words that occur in the reading, as lattice extras.
     fn learned_extras(&self, text: &str) -> Vec<Extra> {
-        if !self.learning_enabled() {
+        if !self.learning_enabled() || !self.history_active.load(Relaxed) {
             return Vec::new();
         }
         let mut h = self.history();
@@ -1148,7 +1150,8 @@ impl Converter {
         }
         // Lock the user dictionary at most once per conversion instead of on
         // every learned prefix hit.
-        let user_dict = (!self.private_mode()).then(|| self.user_dict());
+        let user_dict =
+            (!self.private_mode() && self.user_dict_active.load(Relaxed)).then(|| self.user_dict());
         let is_abbr = |reading: &str, surface: &str| {
             user_dict.as_ref().is_some_and(|u| {
                 u.lookup(reading)
