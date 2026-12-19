@@ -93,6 +93,9 @@ struct CachedNode {
     order: u64,
     surf_off: u32,
     surf_len: u16,
+    // Dictionary offsets are valid only while dict_id matches. Other
+    // surfaces (extras, unknowns and counter variants) live in surf_buf.
+    in_dictionary: bool,
     origin: Option<Origin>,
 }
 
@@ -138,7 +141,6 @@ pub(super) struct LivePrefixCache {
     new_end_head: Vec<u32>,
     new_end_next: Vec<u32>,
     cur_extras: Vec<CachedExtraKey>,
-    step_preds: Vec<(u16, i32, u32, u64)>,
 }
 
 impl LivePrefixCache {
@@ -209,6 +211,7 @@ impl LivePrefixCache {
             order,
             surf_off,
             surf_len,
+            in_dictionary: false,
             origin,
         });
         id
@@ -545,6 +548,7 @@ impl Converter {
                 order: 0,
                 surf_off: 0,
                 surf_len: 0,
+                in_dictionary: false,
                 origin: None,
             });
             cache.node_watermarks.push((1, 0));
@@ -562,6 +566,12 @@ impl Converter {
             cache.ordered_by_end = false;
         }
 
+        if safe == 0 {
+            let estimate = (added_chars * 16).min(1024);
+            cache.nodes.reserve(estimate);
+            cache.preds.reserve(estimate / 2);
+            cache.preds_offsets.reserve(len);
+        }
         cache.stops.resize(len, 0);
 
         let mut seen_counters: Vec<(usize, &'static str)> = Vec::new();
@@ -729,16 +739,22 @@ impl Converter {
                             }
                         }
                         let end = pos + l;
-                        cache.push_node(
-                            pos,
-                            end,
-                            e.lid,
-                            e.rid,
+                        // Only the winning path needs the spelling. Avoid
+                        // copying every homophone into the scratch buffer.
+                        cache.nodes.push(CachedNode {
+                            start: pos as u32,
+                            end: end as u32,
+                            lid: e.lid,
+                            rid: e.rid,
                             wcost,
-                            dict_order(pos, end, entry_idx),
-                            e.surface_bytes(),
-                            None,
-                        );
+                            best: i32::MAX,
+                            best_prev: NONE,
+                            order: dict_order(pos, end, entry_idx),
+                            surf_off: e.surface_offset,
+                            surf_len: e.surface_len() as u16,
+                            in_dictionary: true,
+                            origin: None,
+                        });
                         entry_idx += 1;
                         if emit_arabic_counters
                             && (6..=9).contains(&e.surface_len())
@@ -806,6 +822,7 @@ impl Converter {
                     order: extra_order(idx),
                     surf_off,
                     surf_len,
+                    in_dictionary: false,
                     origin: Some(origin),
                 });
                 if end < len {
@@ -853,7 +870,6 @@ impl Converter {
             let tag = first_tag + pos as u32;
             if pos > safe {
                 // Collect deduplicated predecessor frontier ending at `pos`.
-                cache.step_preds.clear();
                 let mut local = cache.new_end_head[pos];
                 while local != NONE {
                     let id = (new_nodes_start + local as usize) as u32;
@@ -861,20 +877,20 @@ impl Converter {
                     if prev.best != i32::MAX {
                         let entry = &mut outgoing[prev.rid as usize];
                         if entry.0 == tag {
-                            let pred = &mut cache.step_preds[entry.1 as usize];
+                            let pred = &mut cache.preds[entry.1 as usize];
                             if prev.best < pred.1 || (prev.best == pred.1 && prev.order > pred.3) {
                                 pred.1 = prev.best;
                                 pred.2 = id;
                                 pred.3 = prev.order;
                             }
                         } else {
-                            *entry = (tag, cache.step_preds.len() as u32);
-                            cache.step_preds.push((prev.rid, prev.best, id, prev.order));
+                            *entry = (tag, cache.preds.len() as u32);
+                            cache.preds.push((prev.rid, prev.best, id, prev.order));
                         }
                     }
                     local = cache.new_end_next[local as usize];
                 }
-                cache.preds.extend_from_slice(&cache.step_preds);
+
                 cache.preds_offsets.push(cache.preds.len() as u32);
             }
 
@@ -919,7 +935,28 @@ impl Converter {
                 local = cache.new_begin_next[local as usize];
             }
 
+            // Seed every successor from the cheapest predecessor. Its worst
+            // actual outgoing cost bounds all remaining winning transitions.
+            let mut ceiling = i32::MAX;
+            let mut seed = NONE;
+            if preds.len() >= 4
+                && successors.len() >= 3
+                && let Some(&(rid, cost, id, _)) = preds.iter().min_by_key(|p| p.1)
+                && let Some(row) = self.dict.connection_row_le(rid)
+            {
+                seed = id;
+                ceiling = i32::MIN;
+                for &lid in successors.iter() {
+                    let c = cost.saturating_add(i32::from(row[lid as usize]));
+                    incoming[lid as usize] = (tag, c, id);
+                    ceiling = ceiling.max(c);
+                }
+            }
+            let min_conn = self.dict.global_min_connection();
             for &(rid, cost, prev_id, prev_order) in preds {
+                if prev_id == seed || cost.saturating_add(min_conn) > ceiling {
+                    continue;
+                }
                 if let Some(row) = self.dict.connection_row_le(rid) {
                     for &lid in successors.iter() {
                         let c = cost.saturating_add(i32::from(row[lid as usize]));
@@ -1041,7 +1078,12 @@ impl Converter {
             let n = &cache.nodes[id as usize];
             let s = n.start as usize;
             let e = n.end as usize;
-            let surface_str = std::str::from_utf8(cache.node_surface(n)).unwrap_or(&text[s..e]);
+            let bytes = if n.in_dictionary {
+                self.dict.indexed_surface(n.surf_off, n.surf_len)
+            } else {
+                cache.node_surface(n)
+            };
+            let surface_str = std::str::from_utf8(bytes).unwrap_or(&text[s..e]);
             let word = Word {
                 reading: text[s..e].to_string(),
                 surface: surface_str.to_string(),

@@ -1385,10 +1385,20 @@ fn compact_group(entries: &[PackedEntry], strings: &[u8]) -> Box<[PackedEntry]> 
 /// A dictionary entry whose surface is UTF-8 validated on demand.
 #[derive(Clone, Copy)]
 pub(crate) struct LazyEntry<'a> {
+    pub surface_offset: u32,
     pub lid: u16,
     pub rid: u16,
     pub cost: i16,
     surface_bytes: &'a [u8],
+}
+
+impl Dictionary {
+    /// Offsets come from validated LazyEntry ranges in this same dictionary.
+    #[inline]
+    pub(crate) fn indexed_surface(&self, offset: u32, len: u16) -> &[u8] {
+        let start = self.str_off + offset as usize;
+        &self.map[start..start + len as usize]
+    }
 }
 
 impl<'a> LazyEntry<'a> {
@@ -1495,6 +1505,7 @@ impl Dictionary {
                         f(
                             len,
                             LazyEntry {
+                                surface_offset: soff as u32,
                                 lid,
                                 rid,
                                 cost: rd_u16(entry, 4) as i16,

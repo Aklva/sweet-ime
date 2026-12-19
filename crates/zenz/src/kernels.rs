@@ -6466,13 +6466,6 @@ unsafe fn micro_q8_avx2_2x16_shifted_reg(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[repr(align(32))]
-struct AlignedI16x16([i16; 16]);
-
-#[cfg(target_arch = "x86_64")]
-static ONES_I16: AlignedI16x16 = AlignedI16x16([1; 16]);
-
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -6504,7 +6497,6 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg(
         let xs0 = a.scales.as_ptr().add(i * a.groups);
         let xs1 = xs0.add(a.groups);
         let xs2 = xs1.add(a.groups);
-        let ones_ptr = ONES_I16.0.as_ptr();
         for g in g_start..g_end {
             let ws = sums.add(g * 16);
             let bias0 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.cast())));
@@ -6516,46 +6508,45 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg(
             let mut i11 = i01;
             let mut i20 = i00;
             let mut i21 = i01;
-            // Keeps total live YMM usage at 10 (asm) + 6 (f00..f21) = 16 registers
-            // so the group loop executes with zero stack spills.
+            // Fold one weight load into maddubs to keep the ones vector in
+            // ymm6 across all 48 maddwd instructions. This uses 10 YMM
+            // registers here and leaves six for the floating accumulators.
             std::arch::asm!(
                 ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
-                r"vmovdqu ymm6, [{weights} + 16 * \off]",
                 r"vmovdqu ymm7, [{weights} + 16 * \off + 32]",
                 r"vpbroadcastd ymm8, dword ptr [{x0} + \off]",
-                "vpmaddubsw ymm9, ymm8, ymm6",
-                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                r"vpmaddubsw ymm9, ymm8, ymmword ptr [{weights} + 16 * \off]",
+                "vpmaddwd ymm9, ymm9, ymm6",
                 "vpaddd ymm0, ymm0, ymm9",
                 "vpmaddubsw ymm9, ymm8, ymm7",
-                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                "vpmaddwd ymm9, ymm9, ymm6",
                 "vpaddd ymm1, ymm1, ymm9",
                 r"vpbroadcastd ymm8, dword ptr [{x1} + \off]",
-                "vpmaddubsw ymm9, ymm8, ymm6",
-                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                r"vpmaddubsw ymm9, ymm8, ymmword ptr [{weights} + 16 * \off]",
+                "vpmaddwd ymm9, ymm9, ymm6",
                 "vpaddd ymm2, ymm2, ymm9",
                 "vpmaddubsw ymm9, ymm8, ymm7",
-                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                "vpmaddwd ymm9, ymm9, ymm6",
                 "vpaddd ymm3, ymm3, ymm9",
                 r"vpbroadcastd ymm8, dword ptr [{x2} + \off]",
-                "vpmaddubsw ymm9, ymm8, ymm6",
-                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                r"vpmaddubsw ymm9, ymm8, ymmword ptr [{weights} + 16 * \off]",
+                "vpmaddwd ymm9, ymm9, ymm6",
                 "vpaddd ymm4, ymm4, ymm9",
                 "vpmaddubsw ymm9, ymm8, ymm7",
-                r"vpmaddwd ymm9, ymm9, ymmword ptr [{ones}]",
+                "vpmaddwd ymm9, ymm9, ymm6",
                 "vpaddd ymm5, ymm5, ymm9",
                 ".endr",
                 weights = in(reg) strip.add(g * GROUP * 16),
                 x0 = in(reg) xq0.add(g * GROUP),
                 x1 = in(reg) xq1.add(g * GROUP),
                 x2 = in(reg) xq2.add(g * GROUP),
-                ones = in(reg) ones_ptr,
+                in("ymm6") _mm256_set1_epi16(1),
                 inout("ymm0") i00,
                 inout("ymm1") i01,
                 inout("ymm2") i10,
                 inout("ymm3") i11,
                 inout("ymm4") i20,
                 inout("ymm5") i21,
-                out("ymm6") _,
                 out("ymm7") _,
                 out("ymm8") _,
                 out("ymm9") _,
