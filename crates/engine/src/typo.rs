@@ -241,15 +241,31 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
         let mut variant = Composer::new();
         // A digit can rewrite punctuation already emitted by the composer.
         let reuse_tail = b.iter().all(|ch| ch.is_ascii_alphabetic());
+        // An edit cannot remove letters already emitted in its prefix.
+        // Likewise a reused suffix must be free of unresolved letters.
+        let first_letter = orig_kana
+            .bytes()
+            .position(|c| c.is_ascii_alphabetic())
+            .unwrap_or(orig_kana.len());
+        let after_last_letter = orig_kana
+            .as_bytes()
+            .iter()
+            .rposition(u8::is_ascii_alphabetic)
+            .map_or(0, |i| i + 1);
         let capacity = (at.iter().filter(|&&active| active).count() * 12).min(512);
         let mut out: Vec<(EditSpec, String, Slip)> = Vec::with_capacity(capacity);
-        // Map FNV-1a hash of `kana` to its index in `out`, avoiding a second
+        // Map a word-at-a-time hash of `kana` to its index in `out`, avoiding a second
         // `String` allocation per unique variant.
         let mut seen: HashMap<u64, usize, BuildHasherDefault<IdentityHasher>> =
             HashMap::with_capacity_and_hasher(capacity, Default::default());
         let hash_str = |s: &str| -> u64 {
             let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for &b in s.as_bytes() {
+            let (blocks, rest) = s.as_bytes().as_chunks::<8>();
+            for block in blocks {
+                h ^= u64::from_le_bytes(*block);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            for &b in rest {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0100_0000_01b3);
             }
@@ -260,7 +276,12 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
                 return;
             }
             let tail = &b[tail_start..];
-            variant.clone_from(&prefixes[i - from]);
+            let prefix = &prefixes[i - from];
+            let start = prefix.kana().len();
+            if reuse_tail && start > first_letter {
+                return;
+            }
+            variant.clone_from(prefix);
             for &ch in edit {
                 variant.push_with(table, ch);
             }
@@ -269,6 +290,11 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
                 if reuse_tail {
                     let original = &prefixes[tail_start + offset - from];
                     if variant.pending() == original.pending() {
+                        if original.kana().len() < after_last_letter
+                            || has_unresolved_romaji(&variant.kana()[start..])
+                        {
+                            return;
+                        }
                         variant.append_resolved(&orig_kana[original.kana().len()..]);
                         reused = true;
                         break;
@@ -280,7 +306,7 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
                 variant.flush_with(table);
             }
             let kana = variant.kana();
-            if kana.is_empty() || kana == orig_kana || has_unresolved_romaji(kana) {
+            if kana.is_empty() || kana == orig_kana || (!reused && has_unresolved_romaji(kana)) {
                 return;
             }
             let mut edit_buf = ['\0'; 2];
