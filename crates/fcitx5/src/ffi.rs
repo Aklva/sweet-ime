@@ -176,6 +176,26 @@ pub unsafe extern "C" fn sweet_is_open(p: *mut SweetContext) -> bool {
     unsafe { with_ctx(p, false, |c| c.open) }
 }
 
+/// Enable desktop keys and restore this program's input mode on activation.
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_activate_desktop(p: *mut SweetContext, alphabet: bool) {
+    unsafe {
+        with_ctx(p, (), |c| {
+            c.desktop_keys = true;
+            c.session.restore_alphabet(alphabet);
+        })
+    }
+}
+
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_is_alphabet(p: *mut SweetContext) -> bool {
+    unsafe { with_ctx(p, false, |c| c.session.alphabet()) }
+}
+
 /// Whether fcitx5 should show the input mode popup ("あ"/"A") on a mode switch.
 ///
 /// # Safety

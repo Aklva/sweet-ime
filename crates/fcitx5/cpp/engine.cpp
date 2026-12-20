@@ -43,6 +43,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -287,6 +288,14 @@ public:
         }
         updateUI(ic, ctx);
         if (r & SWEET_RESULT_MODE_CHANGED) {
+            const auto &program = ic->program();
+            if (!program.empty()) {
+                if (sweet_is_alphabet(ctx)) {
+                    alphabetPrograms_.insert(program);
+                } else {
+                    alphabetPrograms_.erase(program);
+                }
+            }
             modeChanged(ic, ctx);
         }
     }
@@ -296,6 +305,9 @@ public:
         auto *input = state(ic);
         input->resetKeys();
         if (auto *ctx = input->ctx()) {
+            const auto &program = ic->program();
+            sweet_activate_desktop(ctx, program.empty() ? sweet_is_alphabet(ctx)
+                                                        : alphabetPrograms_.count(program) != 0);
             sweet_set_private(ctx, privateField(ic));
         }
         auto &status = ic->statusArea();
@@ -346,7 +358,7 @@ public:
 
     std::string subModeLabelImpl(const fcitx::InputMethodEntry &, fcitx::InputContext &ic) override {
         auto *ctx = state(&ic)->ctx();
-        return ctx && sweet_is_open(ctx) ? "あ" : "A";
+        return ctx && sweet_is_open(ctx) && !sweet_is_alphabet(ctx) ? "あ" : "A";
     }
 
     const fcitx::Configuration *getConfig() const override { return &config_; }
@@ -727,6 +739,8 @@ private:
     SweetKeyboardService keyboardService_{this};
     std::optional<std::tuple<bool, bool, bool>> lastKeyboardState_;
     std::optional<bool> lastKeyboardMode_;
+    // Clients can recreate the context on Enter. Never share their text.
+    std::unordered_set<std::string> alphabetPrograms_;
     SweetMenuAction romanAction_{
         "ローマ字", [this](fcitx::InputContext *ic) { setMode(ic, true); },
         [this](fcitx::InputContext *ic) { return isOpen(ic); }};
