@@ -248,7 +248,8 @@ public:
         const fcitx::Key key = event.rawKey();
         const auto states = key.states();
         uint32_t mods = event.isRelease() ? SWEET_MOD_RELEASE : 0;
-        if (states.test(fcitx::KeyState::Super)) {
+        if (states.test(fcitx::KeyState::Super) || states.test(fcitx::KeyState::Super2) ||
+            states.test(fcitx::KeyState::Mod5)) { // AltGr on XKB layouts
             mods |= SWEET_MOD_SUPER;
         }
         if (states.test(fcitx::KeyState::Shift)) {
