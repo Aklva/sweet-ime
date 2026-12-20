@@ -691,6 +691,21 @@ impl Composer {
         Self::default()
     }
 
+    pub(crate) fn continues_with(&self, ch: char) -> bool {
+        if self.pending().is_empty() {
+            return false;
+        }
+        let next = format!("{}{ch}", self.pending());
+        with_active(|table| {
+            // The generated nl -> ん + l rule starts a new syllable.
+            // A user override or a longer prefix still takes precedence.
+            table.prefixes.contains(next.as_str())
+                || table.exact.get(next.as_str()).is_some_and(|(out, carry)| {
+                    !(next == "nl" && &**out == "ん" && &**carry == "l")
+                })
+        })
+    }
+
     pub fn push(&mut self, ch: char) {
         with_active(|t| self.push_with(t, ch));
     }
