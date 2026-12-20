@@ -46,8 +46,12 @@ fn type_text(s: &mut Session, text: &str) {
             press(
                 s,
                 Chord {
-                    shift: c.is_ascii_uppercase(),
-                    ..Chord::key(c.to_ascii_uppercase() as u16)
+                    shift: c.is_ascii_uppercase() || c == '!',
+                    ..Chord::key(if c == '!' {
+                        0x31
+                    } else {
+                        c.to_ascii_uppercase() as u16
+                    })
                 },
                 Some(c)
             ),
@@ -135,4 +139,110 @@ fn mixed_live_text_preserves_case_spaces_and_symbols() {
     assert!(s.preedit().text.contains("Linux :qa"));
     assert!(ctrl(&mut s, b'J'));
     assert!(s.take_commit().contains("Linux :qa"));
+}
+
+#[test]
+fn cancel_walks_the_focused_list_once_then_restores_the_reading() {
+    for selected in [0, 2, 9, 12] {
+        let mut s = session();
+        s.options.live_conversion = true;
+        type_text(&mut s, "kan");
+        s.handle(converter(), Key::Space);
+        let cv = s.conv.as_mut().unwrap();
+        let seg = &mut cv.segs[0];
+        seg.cands = (0..12).map(|n| format!("候補{n}")).collect();
+        seg.selected = selected;
+        seg.expanded = true;
+        cv.window = selected != 0;
+        if selected < 12 {
+            for want in (0..selected).rev() {
+                assert!(ctrl(&mut s, b'G'));
+                assert_eq!(s.preedit().text, format!("候補{want}"));
+            }
+        } else {
+            seg.cands.clear();
+        }
+        assert!(ctrl(&mut s, b'G'));
+        assert!(!s.is_converting());
+        assert_eq!(s.preedit().text, "かn");
+        type_text(&mut s, "a");
+        assert_eq!(s.preedit().text, "かな");
+        assert!(ctrl(&mut s, b'G'));
+        assert!(!s.is_active());
+        assert!(!ctrl(&mut s, b'G'));
+    }
+}
+
+#[test]
+fn live_cancel_rejects_late_results_until_the_next_reading() {
+    let mut s = session();
+    s.options.live_conversion = true;
+    type_text(&mut s, "nihongo");
+    assert!(s.comp.live.is_some());
+    s.apply_live("にほんご", "日本語");
+    assert_eq!(s.preedit().text, "日本語");
+    assert!(ctrl(&mut s, b'G'));
+    assert_eq!(s.preedit().text, "にほんご");
+    assert!(!s.apply_live("にほんご", "日本語"));
+    assert!(ctrl(&mut s, b'G'));
+    assert!(!s.is_active());
+    type_text(&mut s, "nihongo");
+    assert!(s.comp.live.is_some());
+    s.handle(converter(), Key::Left);
+    assert!(ctrl(&mut s, b'G'));
+    assert!(!s.is_active());
+    type_text(&mut s, "k");
+    assert!(ctrl(&mut s, b'G'));
+    assert!(!s.is_active());
+}
+
+#[test]
+fn q_uses_the_same_action_as_f7() {
+    let mut s = session();
+    type_text(&mut s, "qa");
+    assert_eq!(s.preedit().text, "くぁ");
+    for step in [true, false] {
+        s.options.stepwise_transliteration = step;
+        for _ in 0..3 {
+            assert_eq!(
+                s.desktop_input(&Keymap::default(), Chord::key(0x51), || Some('q')),
+                s.desktop_input(&Keymap::default(), Chord::key(0x76), || None)
+            );
+            type_text(&mut s, "q");
+        }
+        assert!(ctrl(&mut s, b'G'));
+        assert_eq!(s.preedit().text, "くぁ");
+        assert!(ctrl(&mut s, b'G'));
+        type_text(&mut s, "qa");
+    }
+}
+
+#[test]
+fn bindings_win_in_the_actual_state() {
+    use crate::keymap::KeymapPreset;
+    let mut s = session();
+    type_text(&mut s, "ka");
+    for converting in [false, true] {
+        if converting {
+            s.handle(converter(), Key::Space);
+        }
+        for &preset in KeymapPreset::ALL {
+            let expected = match preset {
+                KeymapPreset::SweetDefault if converting => Input::CancelConversion,
+                KeymapPreset::SweetDefault => Input::Standard(Action::Key(Key::Escape)),
+                KeymapPreset::MsIme if converting => Input::Standard(Action::Key(Key::Escape)),
+                _ => Input::Standard(Action::Key(Key::Delete)),
+            };
+            assert_eq!(
+                s.desktop_input(&preset.keymap(), Chord::ctrl(0x47), || None),
+                Some(expected)
+            );
+        }
+        for vk in [0x47, 0x4A] {
+            assert_eq!(
+                s.desktop_input(&Keymap::default(), Chord::ctrl_shift(vk), || None),
+                None
+            );
+        }
+    }
 }

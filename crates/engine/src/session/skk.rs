@@ -80,12 +80,28 @@ impl Session {
                 Some(Input::Consume)
             };
         }
+        if !self.alphabet && active && chord == Chord::ctrl(0x47) {
+            let Some(cv) = &self.conv else {
+                return key(Key::Escape);
+            };
+            if cv
+                .segs
+                .get(cv.focus)
+                .is_some_and(|s| s.selected > 0 && s.selected < s.cands.len())
+            {
+                return key(Key::Up);
+            }
+            return Some(Input::CancelConversion);
+        }
         if chord.ctrl || chord.alt {
             return None;
         }
         let c = character()?;
         if self.alphabet {
             return (active && (c.is_ascii_graphic() || c == ' ')).then_some(Input::Insert(c));
+        }
+        if active && !chord.shift && c == 'q' {
+            return key(Key::ToKatakana);
         }
         if !chord.shift && c == 'l' && !self.comp.composer.continues_with('l') {
             return Some(Input::Alphabet(true));
@@ -115,6 +131,8 @@ impl Session {
                 self.comp.raw.clear();
             }
             Input::CancelConversion => {
+                // Skip Escape's window-only step and retain the original
+                // composer, including pending n and the insertion point.
                 self.conv = None;
                 self.comp.live_off = true;
             }
