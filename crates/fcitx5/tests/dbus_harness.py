@@ -248,7 +248,12 @@ base_config = settings.read_text(encoding="utf-8") if settings.exists() else ""
 
 def write_options(body: str):
     prefix = f"{base_config.rstrip()}\n\n" if base_config.strip() else ""
+    previous = settings.stat().st_mtime_ns if settings.exists() else None
     settings.write_text(f"{prefix}[options]\n{body}\n", encoding="utf-8")
+    # SettingsWatch compares modification times. Consecutive undo settings
+    # can be written in the same clock tick on WSL.
+    if settings.stat().st_mtime_ns == previous:
+        os.utime(settings, ns=(previous, previous + 1_000_000_000))
 
 
 for enabled in (True, False, True):
