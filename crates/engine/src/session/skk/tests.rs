@@ -1,3 +1,4 @@
+use super::super::{SegState, SegmentSource};
 use super::*;
 use crate::{Converter, Dictionary, dict};
 
@@ -214,6 +215,97 @@ fn q_uses_the_same_action_as_f7() {
         assert_eq!(s.preedit().text, "くぁ");
         assert!(ctrl(&mut s, b'G'));
         type_text(&mut s, "qa");
+    }
+}
+
+#[test]
+fn focused_q_matches_repeated_f7_and_keeps_other_segments() {
+    for stepwise in [false, true] {
+        for finish in [Key::Enter, Key::Escape] {
+            let run = |vk: u16, c| {
+                let mut s = session();
+                s.options.live_conversion = true;
+                s.options.stepwise_transliteration = stepwise;
+                type_text(&mut s, "nihongo");
+                assert!(s.comp.live.is_some());
+                assert!(press(&mut s, Chord::key(vk), c));
+                assert!(ctrl(&mut s, b'G'));
+                type_text(&mut s, "kana");
+                s.handle(converter(), Key::Space);
+                let cv = s.conv.as_mut().unwrap();
+                cv.segs = ["にほんご", "かな"]
+                    .into_iter()
+                    .map(|reading| SegState {
+                        reading: reading.into(),
+                        cands: vec![reading.into()],
+                        expanded: true,
+                        selected: 0,
+                        source: SegmentSource::Conversion,
+                        cloud: 0..0,
+                    })
+                    .collect();
+                cv.focus = 1;
+                let mut states = Vec::new();
+                for _ in 0..3 {
+                    assert!(press(&mut s, Chord::key(vk), c));
+                    let cv = s.conv.as_ref().unwrap();
+                    assert_eq!(cv.focus, 1);
+                    assert!(s.preedit().text.starts_with("にほんご"));
+                    states.push((
+                        s.preedit(),
+                        s.candidates(),
+                        cv.segs[1].cands.clone(),
+                        cv.segs[1].selected,
+                    ));
+                }
+                assert!(s.handle(converter(), finish));
+                (states, s.preedit(), s.take_commit())
+            };
+            assert_eq!(run(0x51, Some('q')), run(0x76, None));
+        }
+    }
+}
+
+#[test]
+fn explicit_chords_override_desktop_commands_even_after_remapping_f7() {
+    use crate::keymap::{Binding, When};
+    let mut s = session();
+    type_text(&mut s, "ka");
+    let mut map = Keymap::default();
+    map.bindings.retain(|b| b.chord != Chord::key(0x76));
+    assert_eq!(
+        s.desktop_input(&map, Chord::key(0x51), || Some('q')),
+        Some(Input::Standard(Action::Key(Key::ToKatakana)))
+    );
+    for chord in [
+        Chord::ctrl(0x47),
+        Chord::ctrl(0x4A),
+        Chord::key(0x51),
+        Chord::key(0x4C),
+    ] {
+        let action = Action::Key(Key::Left);
+        map.bindings.push(Binding {
+            chord,
+            action,
+            when: When::Composing,
+        });
+        assert_eq!(
+            s.desktop_input(&map, chord, || panic!("mapped key translated")),
+            Some(Input::Standard(action))
+        );
+    }
+}
+
+#[test]
+fn ending_mixed_text_does_not_reset_alphabet_mode() {
+    for key in [Key::Enter, Key::Escape, Key::Backspace] {
+        let mut s = session();
+        type_text(&mut s, "al");
+        assert!(s.handle(converter(), key));
+        assert_eq!(s.take_commit(), if key == Key::Enter { "あ" } else { "" });
+        assert!(!s.is_active());
+        assert!(s.alphabet());
+        assert!(!press(&mut s, Chord::key(0x41), Some('a')));
     }
 }
 
