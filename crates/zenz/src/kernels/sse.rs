@@ -1,6 +1,6 @@
 //! 128-bit kernels for x86-64 CPUs without AVX2, down to the SSE2 every
-//! x86-64 CPU has. The integer matmul has three builds: SSE2 (`pmaddwd` on
-//! widened bytes), SSSE3 / SSE4.1 (`pmaddubsw`), and the latter in VEX
+//! x86-64 CPU has. Integer matmul uses SSE2 (`pmaddwd` on widened bytes),
+//! SSSE3 (signed inputs), SSE4.1 (biased inputs), and the latter in VEX
 //! encoding for CPUs with AVX such as Sandy Bridge and Ivy Bridge. The
 //! float helpers need only SSE2. All follow the portable code's arithmetic
 //! (no fused multiply-add), so the integer matmul gives the same results bit
@@ -24,15 +24,51 @@ const SHIFTED: u8 = 2;
 /// registers: eight sums, four weight vectors and the temporaries.
 const ROWS: usize = 2;
 
+// SSE4.1 equivalent of the AVX2 lane bounds. No AVX instructions
+// are required to initialize the mask on an older processor.
+#[target_feature(enable = "sse4.1,ssse3")]
+pub(super) unsafe fn pairable_group(group: &[i8; GROUP * 16]) -> bool {
+    let zero = _mm_setzero_si128();
+    let one = _mm_set1_epi8(1);
+    let mut high = zero;
+    for pair in group.as_chunks::<128>().0 {
+        for i in [0, 16, 32, 48] {
+            // SAFETY: both 16-byte reads fit within this 128-byte pair.
+            let a = unsafe { _mm_loadu_si128(pair.as_ptr().add(i).cast()) };
+            let b = unsafe { _mm_loadu_si128(pair.as_ptr().add(i + 64).cast()) };
+            let pos = _mm_add_epi16(
+                _mm_maddubs_epi16(one, _mm_max_epi8(a, zero)),
+                _mm_maddubs_epi16(one, _mm_max_epi8(b, zero)),
+            );
+            let neg = _mm_add_epi16(
+                _mm_maddubs_epi16(one, _mm_min_epi8(a, zero)),
+                _mm_maddubs_epi16(one, _mm_min_epi8(b, zero)),
+            );
+            high = _mm_max_epi16(high, _mm_max_epi16(pos, _mm_sub_epi16(zero, neg)));
+        }
+    }
+    _mm_movemask_epi8(_mm_cmpgt_epi16(high, _mm_set1_epi16(i16::MAX / 127))) == 0
+}
+
 /// Integer matmul over the 16-column weight strips `blocks`.
 pub(super) unsafe fn matmul_q8(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
     if super::has_avx() {
         unsafe { matmul_q8_avx(p, y, blocks) };
     } else if super::has_sse41() {
         unsafe { matmul_q8_sse(p, y, blocks) };
+    } else if super::simd_level() == super::SimdLevel::Ssse3 {
+        unsafe { matmul_q8_ssse3(p, y, blocks) };
     } else {
         unsafe { matmul_q8_sse2(p, y, blocks) };
     }
+}
+
+/// Sign transfer needs only SSSE3. Keep the signed, full-range inputs
+/// previously used by the SSE2 fallback on Merom and similar CPUs.
+#[target_feature(enable = "ssse3")]
+unsafe fn matmul_q8_ssse3(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
+    debug_assert!(!p.act.shifted);
+    unsafe { matmul_q8_mode::<SIGNED, false>(p, y, blocks) };
 }
 
 /// The kernel in legacy SSE encoding.
@@ -83,16 +119,25 @@ unsafe fn matmul_q8_mode<const MODE: u8, const WIDE: bool>(
     for jb in blocks {
         let strip = unsafe { qp.add(jb * w.k_pad * 16) };
         let sums = unsafe { wsp.add(jb * 16 * a.groups) };
+        let pair = if MODE != SIGNED && m >= ROWS {
+            w.pair_mask(jb, |group| unsafe { pairable_group(group) })
+        } else {
+            [0; 4]
+        };
         let j = jb * 16;
         let mut i = 0;
         while i + ROWS <= m {
             unsafe {
-                micro_q8::<ROWS, MODE, WIDE>(a, strip, sums, sp, bp, y, i, j, w.n, accumulate)
+                micro_q8::<ROWS, MODE, WIDE>(
+                    &pair, a, strip, sums, sp, bp, y, i, j, w.n, accumulate,
+                )
             };
             i += ROWS;
         }
         while i < m {
-            unsafe { micro_q8::<1, MODE, WIDE>(a, strip, sums, sp, bp, y, i, j, w.n, accumulate) };
+            unsafe {
+                micro_q8::<1, MODE, WIDE>(&pair, a, strip, sums, sp, bp, y, i, j, w.n, accumulate)
+            };
             i += 1;
         }
     }
@@ -117,9 +162,14 @@ unsafe fn matmul_q8_sse2(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::R
             unsafe { micro_q8_sse2::<4>(a, strip, sp, bp, y, i, j, w.n, accumulate) };
             i += 4;
         }
-        while i < m {
-            unsafe { micro_q8_sse2::<1>(a, strip, sp, bp, y, i, j, w.n, accumulate) };
-            i += 1;
+        // Reuse each widened weight vector across the final rows too.
+        unsafe {
+            match m - i {
+                3 => micro_q8_sse2::<3>(a, strip, sp, bp, y, i, j, w.n, accumulate),
+                2 => micro_q8_sse2::<2>(a, strip, sp, bp, y, i, j, w.n, accumulate),
+                1 => micro_q8_sse2::<1>(a, strip, sp, bp, y, i, j, w.n, accumulate),
+                _ => {}
+            }
         }
     }
 }
@@ -246,6 +296,7 @@ struct Tile<const R: usize>([[f32; 16]; R]);
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8<const R: usize, const MODE: u8, const WIDE: bool>(
+    pair: &super::PairMask,
     a: &QuantizedRows,
     strip: *const i8,
     sums: *const i16,
@@ -312,14 +363,39 @@ unsafe fn micro_q8<const R: usize, const MODE: u8, const WIDE: bool>(
                 }};
             }
             const { assert!(GROUP == 32) };
-            step!(0, 0x00);
-            step!(1, 0x55);
-            step!(2, 0xAA);
-            step!(3, 0xFF);
-            step!(4, 0x00);
-            step!(5, 0x55);
-            step!(6, 0xAA);
-            step!(7, 0xFF);
+            if MODE != SIGNED && g < 128 && pair[g / 32] & (1 << (g % 32)) != 0 {
+                // Each exact i16 sum needs only one widening multiply-add.
+                macro_rules! paired {
+                    ($t:literal, $lo:literal, $hi:literal) => {{
+                        for c in 0..4 {
+                            let w0 = _mm_loadu_si128(wg.add($t * 4 + c));
+                            let w1 = _mm_loadu_si128(wg.add($t * 4 + 4 + c));
+                            for (acc, x) in acc.iter_mut().zip(&x) {
+                                let lo = _mm_shuffle_epi32::<$lo>(x[$t / 4]);
+                                let hi = _mm_shuffle_epi32::<$hi>(x[$t / 4]);
+                                let sums = _mm_add_epi16(
+                                    _mm_maddubs_epi16(lo, w0),
+                                    _mm_maddubs_epi16(hi, w1),
+                                );
+                                acc[c] = _mm_add_epi32(acc[c], _mm_madd_epi16(sums, ones));
+                            }
+                        }
+                    }};
+                }
+                paired!(0, 0x00, 0x55);
+                paired!(2, 0xAA, 0xFF);
+                paired!(4, 0x00, 0x55);
+                paired!(6, 0xAA, 0xFF);
+            } else {
+                step!(0, 0x00);
+                step!(1, 0x55);
+                step!(2, 0xAA);
+                step!(3, 0xFF);
+                step!(4, 0x00);
+                step!(5, 0x55);
+                step!(6, 0xAA);
+                step!(7, 0xFF);
+            }
             for (r, (row, acc)) in tile.0.iter_mut().zip(&acc).enumerate() {
                 let tp = row.as_mut_ptr();
                 if WIDE {
@@ -381,14 +457,19 @@ fn hmax(v: __m128) -> f32 {
 /// Quantizes rows of `x` (`[m, k]`) to int8 groups of [`GROUP`] like the
 /// portable `quantize_rows`, with the same round-half-to-even.
 #[target_feature(enable = "sse2")]
-pub(super) unsafe fn quantize_rows(
+pub(super) unsafe fn quantize_rows<const GELU: bool>(
     x: &[f32],
     m: usize,
     k: usize,
     k_pad: usize,
     q: &mut [i8],
     scales: &mut [f32],
+    shift: bool,
 ) {
+    // Fused callers supply whole groups. Other callers can have a short tail.
+    debug_assert!(!GELU || k.is_multiple_of(GROUP));
+    let bias: i8 = if shift { 64 } else { 0 };
+    let offset = _mm_set1_epi8(bias);
     let groups = k_pad / GROUP;
     let qmax = f32::from(activation_qmax());
     let abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff));
@@ -407,20 +488,23 @@ pub(super) unsafe fn quantize_rows(
                 let max_abs = src.iter().fold(0f32, |a, v| a.max(v.abs()));
                 if !(max_abs > 0.0 && max_abs.is_finite()) {
                     scales[i * groups + g] = 0.0;
-                    dst.fill(0);
+                    dst.fill(bias);
                     continue;
                 }
                 scales[i * groups + g] = max_abs / qmax;
                 let inv = qmax / max_abs;
                 for (d, &v) in dst.iter_mut().zip(src) {
-                    *d = (v * inv).round_ties_even().clamp(-qmax, qmax) as i8;
+                    *d = ((v * inv).round_ties_even().clamp(-qmax, qmax) as i8).wrapping_add(bias);
                 }
-                dst[hi - lo..].fill(0);
+                dst[hi - lo..].fill(bias);
                 continue;
             }
             unsafe {
                 let sp = x.as_ptr().add(i * k + lo);
-                let v: [__m128; 8] = std::array::from_fn(|c| _mm_loadu_ps(sp.add(c * 4)));
+                let v: [__m128; 8] = std::array::from_fn(|c| {
+                    let x = _mm_loadu_ps(sp.add(c * 4));
+                    if GELU { gelu4(x) } else { x }
+                });
                 let mut mv = _mm_and_ps(v[0], abs_mask);
                 for &vc in &v[1..] {
                     mv = _mm_max_ps(mv, _mm_and_ps(vc, abs_mask));
@@ -428,7 +512,7 @@ pub(super) unsafe fn quantize_rows(
                 let max_abs = hmax(mv);
                 if !(max_abs > 0.0 && max_abs.is_finite()) {
                     scales[i * groups + g] = 0.0;
-                    dst.fill(0);
+                    dst.fill(bias);
                     continue;
                 }
                 scales[i * groups + g] = max_abs / qmax;
@@ -442,7 +526,10 @@ pub(super) unsafe fn quantize_rows(
                     let c = half * 4;
                     let s01 = _mm_packs_epi32(cvt(v[c]), cvt(v[c + 1]));
                     let s23 = _mm_packs_epi32(cvt(v[c + 2]), cvt(v[c + 3]));
-                    _mm_storeu_si128(dp.add(half), _mm_packs_epi16(s01, s23));
+                    _mm_storeu_si128(
+                        dp.add(half),
+                        _mm_add_epi8(_mm_packs_epi16(s01, s23), offset),
+                    );
                 }
             }
         }
@@ -538,22 +625,27 @@ fn exp_ps(x: __m128) -> __m128 {
     _mm_mul_ps(p, pow2k)
 }
 
+#[inline]
+#[target_feature(enable = "sse2")]
+fn gelu4(x: __m128) -> __m128 {
+    let c = _mm_set1_ps(-1.595_769_2);
+    let k = _mm_set1_ps(0.044715);
+    let inner = _mm_add_ps(x, _mm_mul_ps(k, _mm_mul_ps(_mm_mul_ps(x, x), x)));
+    let e = exp_ps(_mm_mul_ps(c, inner));
+    _mm_div_ps(x, _mm_add_ps(_mm_set1_ps(1.0), e))
+}
+
 /// In-place GPT-2 GELU, as `gelu_f32`.
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn gelu(v: &mut [f32]) {
     const C: f32 = -1.595_769_2;
-    let c = _mm_set1_ps(C);
-    let k = _mm_set1_ps(0.044715);
-    let one = _mm_set1_ps(1.0);
     let len = v.len();
     let ptr = v.as_mut_ptr();
     let mut i = 0;
     unsafe {
         while i + 4 <= len {
             let x = _mm_loadu_ps(ptr.add(i));
-            let inner = _mm_add_ps(x, _mm_mul_ps(k, _mm_mul_ps(_mm_mul_ps(x, x), x)));
-            let e = exp_ps(_mm_mul_ps(c, inner));
-            _mm_storeu_ps(ptr.add(i), _mm_div_ps(x, _mm_add_ps(one, e)));
+            _mm_storeu_ps(ptr.add(i), gelu4(x));
             i += 4;
         }
         while i < len {
@@ -700,13 +792,14 @@ mod tests {
     /// Every build this CPU can run.
     fn kernels() -> Vec<(&'static str, Kernel)> {
         let mut all: Vec<(&'static str, Kernel)> = vec![("sse2", matmul_q8_sse2)];
-        if std::arch::is_x86_feature_detected!("ssse3")
-            && std::arch::is_x86_feature_detected!("sse4.1")
-        {
-            all.push(("sse4.1", matmul_q8_sse));
-        }
-        if std::arch::is_x86_feature_detected!("avx") {
-            all.push(("avx", matmul_q8_avx));
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            all.push(("ssse3", matmul_q8_ssse3));
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                all.push(("sse4.1", matmul_q8_sse));
+                if std::arch::is_x86_feature_detected!("avx") {
+                    all.push(("avx", matmul_q8_avx));
+                }
+            }
         }
         all
     }
@@ -777,14 +870,54 @@ mod tests {
                             act: &shifted,
                             ..product
                         };
-                        // The SSE2 build never sees shifted rows.
-                        for (name, kernel) in kernels().into_iter().skip(1) {
+                        // Only the SSE4.1 and AVX kernels take biased bytes.
+                        for (name, kernel) in kernels().into_iter().skip(2) {
                             let mut got = vec![0.5f32; m * n];
                             unsafe { kernel(&product, got.as_mut_ptr(), 0..q.n_blocks) };
                             assert_eq!(got, want, "{name} {m}x{k}x{n} shifted");
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_gelu_matches_separate_steps_across_worker_boundaries() {
+        for (m, k, threads) in [(1, 32, 8), (1, 3072, 7), (5, 768, 3)] {
+            let mut x = values(m * k, 31);
+            x[..GROUP].fill(0.0);
+            let mut separate = x.clone();
+            let mut expected = vec![0i8; m * k];
+            let mut scales = vec![0.0; m * k / GROUP];
+            unsafe {
+                gelu(&mut separate);
+                quantize_rows::<false>(&separate, m, k, k, &mut expected, &mut scales, false);
+            }
+            for shift in [false, true] {
+                if shift {
+                    super::super::shift_i8_slice(&mut expected);
+                }
+                let mut actual = vec![1i8; m * k];
+                let mut got = vec![1.0; m * k / GROUP];
+                for tid in 0..threads {
+                    let first = tid * got.len() / threads;
+                    let end = (tid + 1) * got.len() / threads;
+                    let range = first * GROUP..end * GROUP;
+                    unsafe {
+                        quantize_rows::<true>(
+                            &x[range.clone()],
+                            1,
+                            range.len(),
+                            range.len(),
+                            &mut actual[range],
+                            &mut got[first..end],
+                            shift,
+                        );
+                    }
+                }
+                assert_eq!(expected, actual);
+                assert_eq!(scales, got);
             }
         }
     }
@@ -815,7 +948,7 @@ mod tests {
                     }
                 }
             }
-            unsafe { quantize_rows(&x, m, k, k_pad, &mut got_q, &mut got_s) };
+            unsafe { quantize_rows::<false>(&x, m, k, k_pad, &mut got_q, &mut got_s, false) };
             assert_eq!(got_q, want_q, "k={k}");
             assert_eq!(got_s, want_s, "k={k}");
         }

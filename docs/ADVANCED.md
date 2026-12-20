@@ -7,7 +7,7 @@
 - **辞書エンジン**: Mozc OSS 辞書＋SudachiDict 語彙のラティス探索（Viterbi / N-best、平均 約 0.13 ms）。
 - **オンデバイス AI 変換（`zenz` / `sweet-zenz`）**: Rust ネイティブの GPT-2 推論。INT8（Q8）量子化行列積、AVX2+FMA / SSE4.1 / SSE2 / NEON カーネル、プレフィックス KV キャッシュ、読みガード付きニューラル生成ハイブリッドを採用し、ライブ変換中はバックグラウンドで動作します。
 - **GGUF 互換**: F32/F16/BF16、Q8_0、Q4/Q5 系、Q4_K/Q5_K/Q6_K、IQ4_XS を読み込めます。GPT-2 の FFN 幅は `gpt2.feed_forward_length` に従うため、Wanda などで 2560 に枝刈りしたモデルも扱えます。IQ4_XS と Q8_0 は F32 展開や `.q8` キャッシュを介さずネイティブの量子化ブロックのまま推論でき、その他の量子化形式は読み込み後に既存の INT8（Q8）推論形式へ変換されます。
-- **推奨 CPU**: 64bit CPU（`x86_64` / `aarch64`）全般で動作しますが、ライブ変換を低遅延で使うには 4 コア以上・**AVX2 + FMA**（Intel Haswell / AMD Excavator 以降）または **ARM64 NEON** 対応 CPU を推奨します。AVX2 のない x86_64 CPU では、SSSE3・SSE4.1 の 128 ビットのカーネルを使い、AVX がある CPU（Sandy Bridge・Ivy Bridge など）では同じカーネルを VEX 形式で動かします。GPT-2 の Q8 推論は AVX2 のおよそ 1.6 倍の時間で、SIMD を使わない場合より 10 倍ほど速くなります。SSE4.1 もない CPU では、すべての x86_64 CPU にある SSE2 のカーネルを使い、AVX2 のおよそ 2.4 倍の時間で動きます。GGUF の Q8_0・IQ4_XS のネイティブ推論は、AVX2 がないと SIMD を使いません。環境変数 `SWEET_ZENZ_SIMD`（`generic`・`sse2`・`sse`・`avx`・`avx2`・`avxvnni`・`avx512`）で、使う命令セットを CPU の上限より下げて試せます。
+- **推奨 CPU**: 64bit CPU（`x86_64` / `aarch64`）全般で動作しますが、ライブ変換を低遅延で使うには 4 コア以上・**AVX2 + FMA**（Intel Haswell / AMD Excavator 以降）または **ARM64 NEON** 対応 CPU を推奨します。x86_64 の GPT-2 Q8 行列積では、CPU に応じて SSE2、SSSE3、SSE4.1、AVX、AVX2 + FMA、AVX-VNNI、AVX-512BW、AVX-512 VNNI を自動選択します。AVX-512 対応 CPU でも、処理する行が少ない場合は 256 ビットの命令を使います。GGUF の Q8_0・IQ4_XS のネイティブ推論は、AVX2 がないと SIMD を使いません。環境変数 `SWEET_ZENZ_SIMD`（`generic`・`sse2`・`ssse3`・`sse41`（`sse`）・`avx`・`avx2`・`avx512bw`・`avxvnni`・`avx512`）で、使う命令セットを CPU の上限より下げて試せます。
 - **メモリ・ストレージ目安**: 辞書のみ空き約 100 MB、`xsmall` はメモリ約 250 MB / ストレージ約 200 MB、`sweet-zenz-v1.2-small` はメモリ空き 512 MB 以上 / ストレージ約 500 MB。
 
 ### 変換精度・速度ベンチマーク

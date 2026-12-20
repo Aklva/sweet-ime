@@ -259,7 +259,7 @@ pub const GROUP: usize = 32;
 /// zero-padded to a multiple of [`GROUP`].
 pub struct Q8Matrix {
     #[cfg(target_arch = "x86_64")]
-    pairable: OnceLock<Vec<OnceLock<PairMask>>>,
+    pairable: OnceLock<Vec<OnceLock<u32>>>,
     k: usize,
     n: usize,
     n_blocks: usize,
@@ -493,8 +493,8 @@ impl Q8Matrix {
     }
 }
 
-/// The x86 instruction sets the kernels use, from oldest to newest. Each
-/// level includes the ones before it.
+/// Preference order for x86 kernels. AVX-VNNI and AVX-512 are independent
+/// features, so a requested cap must also be checked against CPUID.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SimdLevel {
@@ -503,12 +503,15 @@ pub(crate) enum SimdLevel {
     Generic,
     /// SSE2, which every x86-64 CPU has (x86-64-v1).
     Sse2,
+    /// SSSE3 without SSE4.1. Keep SSE2's full signed activation range.
+    Ssse3,
     /// SSSE3 and SSE4.1, for CPUs without AVX such as Nehalem.
     Sse41,
     /// The SSE4.1 kernels in VEX encoding, with 256-bit float steps, for
     /// CPUs with AVX but not AVX2 such as Sandy Bridge and Ivy Bridge.
     Avx,
     Avx2Fma,
+    Avx512Bw,
     AvxVnni,
     Avx512Vnni,
 }
@@ -525,12 +528,16 @@ impl SimdLevel {
         }
         if avx2_fma && has!("avxvnni") {
             Self::AvxVnni
+        } else if cfg!(target_arch = "x86_64") && avx2_fma && has!("avx512f") && has!("avx512bw") {
+            Self::Avx512Bw
         } else if avx2_fma {
             Self::Avx2Fma
         } else if has!("ssse3") && has!("sse4.1") && has!("avx") {
             Self::Avx
         } else if has!("ssse3") && has!("sse4.1") {
             Self::Sse41
+        } else if cfg!(target_arch = "x86_64") && has!("ssse3") {
+            Self::Ssse3
         } else if has!("sse2") {
             Self::Sse2
         } else {
@@ -542,9 +549,11 @@ impl SimdLevel {
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "generic" | "scalar" => Self::Generic,
             "sse2" => Self::Sse2,
-            "sse" | "sse4.1" | "sse41" | "ssse3" => Self::Sse41,
+            "ssse3" => Self::Ssse3,
+            "sse" | "sse4.1" | "sse41" => Self::Sse41,
             "avx" => Self::Avx,
             "avx2" => Self::Avx2Fma,
+            "avx512bw" | "avx512-bw" => Self::Avx512Bw,
             "avxvnni" | "avx-vnni" => Self::AvxVnni,
             "avx512" | "avx512vnni" | "avx512-vnni" => Self::Avx512Vnni,
             _ => return None,
@@ -553,7 +562,7 @@ impl SimdLevel {
 }
 
 /// The newest instruction set this CPU has. `SWEET_ZENZ_SIMD` (`generic`,
-/// `sse2`, `sse`, `avx`, `avx2`, `avxvnni`, `avx512`) can lower it, to measure or test the
+/// `sse2`, `ssse3`, `sse`, `avx`, `avx2`, `avx512bw`, `avxvnni`, `avx512`) can lower it to test the
 /// kernels older CPUs use; it never raises it above what the CPU has.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
@@ -564,7 +573,19 @@ pub(crate) fn simd_level() -> SimdLevel {
         std::env::var("SWEET_ZENZ_SIMD")
             .ok()
             .and_then(|name| SimdLevel::from_name(&name))
-            .map_or(detected, |cap| cap.min(detected))
+            .map_or(detected, |cap| match cap.min(detected) {
+                SimdLevel::AvxVnni if !std::arch::is_x86_feature_detected!("avxvnni") => {
+                    SimdLevel::Avx2Fma
+                }
+                SimdLevel::Avx512Bw
+                    if !cfg!(target_arch = "x86_64")
+                        || !std::arch::is_x86_feature_detected!("avx512f")
+                        || !std::arch::is_x86_feature_detected!("avx512bw") =>
+                {
+                    SimdLevel::Avx2Fma
+                }
+                level => level,
+            })
     })
 }
 
@@ -577,7 +598,7 @@ pub(crate) fn has_avx512vnni() -> bool {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn has_avxvnni() -> bool {
-    simd_level() >= SimdLevel::AvxVnni
+    simd_level() >= SimdLevel::AvxVnni && std::arch::is_x86_feature_detected!("avxvnni")
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1455,24 +1476,26 @@ pub(crate) unsafe fn quantize_gelu_groups_team(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() && k == groups * GROUP {
+    if has_sse2() && k == k_pad && k == groups * GROUP {
+        // With no row padding the entire worker interval is contiguous.
+        // Even a single row can be shared between the workers.
         let total = active * groups;
-        let mut item = tid * total / threads;
-        let end_item = (tid + 1) * total / threads;
-        while item < end_item {
-            let r = item / groups;
-            let g0 = item % groups;
-            let take = (end_item - item).min(groups - g0);
-            // Workers can own different groups in the same row. Borrow
-            // only this worker's interval, including for the mutable outputs.
-            unsafe {
-                let len = take * GROUP;
-                let src = std::slice::from_raw_parts(fp.add(r * k + g0 * GROUP), len);
-                let qc = std::slice::from_raw_parts_mut(qp.add(r * k_pad + g0 * GROUP), len);
-                let sc = std::slice::from_raw_parts_mut(sp.add(r * groups + g0), take);
-                quantize_gelu_group_range_avx2(src, len, qc, sc, 0, take, shift);
+        let first = tid * total / threads;
+        let count = (tid + 1) * total / threads - first;
+        if count == 0 {
+            return;
+        }
+        // SAFETY: intervals are disjoint and start on group boundaries.
+        unsafe {
+            let len = count * GROUP;
+            let src = std::slice::from_raw_parts(fp.add(first * GROUP), len);
+            let qc = std::slice::from_raw_parts_mut(qp.add(first * GROUP), len);
+            let sc = std::slice::from_raw_parts_mut(sp.add(first), count);
+            if has_avx2_fma() {
+                quantize_gelu_group_range_avx2(src, len, qc, sc, 0, count, shift);
+            } else {
+                sse::quantize_rows::<true>(src, 1, len, len, qc, sc, shift);
             }
-            item += take;
         }
         return;
     }
@@ -1551,11 +1574,8 @@ fn quantize_dispatch_maybe_shift(
     }
     #[cfg(target_arch = "x86_64")]
     if has_sse2() {
-        // SAFETY: SSE4.1 is available.
-        unsafe { sse::quantize_rows(x, m, k, k_pad, q, scales) };
-        if shift {
-            shift_i8_slice(&mut q[..m * k_pad]);
-        }
+        // SAFETY: SSE2 is available.
+        unsafe { sse::quantize_rows::<false>(x, m, k, k_pad, q, scales, shift) };
         return;
     }
     #[cfg(target_arch = "aarch64")]
@@ -2102,6 +2122,10 @@ pub fn q8_kernel() -> &'static str {
     if has_avx512vnni() {
         return "avx512-vnni";
     }
+    #[cfg(target_arch = "x86_64")]
+    if simd_level() == SimdLevel::Avx512Bw {
+        return "avx512-bw";
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if has_avxvnni() {
         return "avx-vnni";
@@ -2117,6 +2141,10 @@ pub fn q8_kernel() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     if has_sse41() {
         return "sse4.1";
+    }
+    #[cfg(target_arch = "x86_64")]
+    if simd_level() == SimdLevel::Ssse3 {
+        return "ssse3";
     }
     #[cfg(target_arch = "x86_64")]
     if has_sse2() {
@@ -2137,6 +2165,12 @@ unsafe fn matmul_q8_blocks(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops:
     #[cfg(target_arch = "x86_64")]
     if has_avx512vnni() {
         unsafe { matmul_q8_avx512vnni(p, y, blocks) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    // Keep the AVX2 split-K reduction order for very wide matrices.
+    if simd_level() == SimdLevel::Avx512Bw && p.act.shifted && p.rows >= 4 && p.act.groups <= 128 {
+        unsafe { matmul_q8_avx512bw(p, y, blocks) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2232,13 +2266,128 @@ unsafe fn matmul_q8_generic(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops
     }
 }
 
-/// AVX-512 VNNI (`vpdpbusd`) kernel on x86_64 CPUs with `avx512vnni + avx512vl
-/// + avx512bw` (Intel Ice Lake+/Alder Lake+/Core Ultra, AMD Zen 4/5). Uses
-///   256-bit vectors to avoid 512-bit frequency throttling while exploiting all 32
-///   YMM registers so both integer and float accumulators stay register-resident.
+/// Skylake-X has AVX-512BW but no VNNI. Shifted seven-bit activations
+/// bound each maddubs pair to i16, exactly as in the AVX2 kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw")]
+unsafe fn matmul_q8_avx512bw(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
+    debug_assert!(p.act.shifted && p.act.qmax <= 63);
+    unsafe { wide_batch::<false>(p, y, blocks) };
+}
+
+// Inlined into the corresponding target-feature wrapper. A packed chunk
+// spans exactly one ZMM register. Eight rows share each 64-byte load.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn wide_batch<const VNNI: bool>(
+    p: &Product<Q8Matrix>,
+    y: *mut f32,
+    blocks: std::ops::Range<usize>,
+) {
+    for jb in blocks {
+        let mut i = 0;
+        while i < p.rows {
+            macro_rules! tile {
+                ($rows:literal) => {{
+                    unsafe {
+                        wide_tile::<$rows, VNNI>(p, y, i, jb);
+                    }
+                    i += $rows;
+                }};
+            }
+            match p.rows - i {
+                1 => tile!(1),
+                2 => tile!(2),
+                3 => tile!(3),
+                4 => tile!(4),
+                5 => tile!(5),
+                6 => tile!(6),
+                7 => tile!(7),
+                _ => tile!(8),
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn wide_tile<const R: usize, const VNNI: bool>(
+    p: &Product<Q8Matrix>,
+    y: *mut f32,
+    i: usize,
+    jb: usize,
+) {
+    use std::arch::x86_64::*;
+    let (a, w, bp, _, accumulate) = p.parts();
+    let j = jb * 16;
+    unsafe {
+        let strip = w.q().as_ptr().add(j * w.k_pad);
+        let sums = w.w_sum().as_ptr().add(j * a.groups);
+        let mut floats = [_mm512_setzero_ps(); R];
+        for g in 0..a.groups {
+            let ws = _mm512_cvtepi16_epi32(_mm256_loadu_si256(sums.add(g * 16).cast()));
+            let offset = if VNNI {
+                _mm512_slli_epi32::<7>(ws)
+            } else {
+                _mm512_slli_epi32::<6>(ws)
+            };
+            let mut acc = [_mm512_sub_epi32(_mm512_setzero_si512(), offset); R];
+            for k in (g * GROUP..(g + 1) * GROUP).step_by(4) {
+                let weights = _mm512_loadu_si512(strip.add(16 * k).cast());
+                for (r, lane) in acc.iter_mut().enumerate() {
+                    let word =
+                        a.q.as_ptr()
+                            .add((i + r) * a.k_pad + k)
+                            .cast::<i32>()
+                            .read_unaligned();
+                    if VNNI {
+                        let x = _mm512_set1_epi32(word ^ (0x80808080u32 as i32));
+                        *lane = _mm512_dpbusd_epi32(*lane, x, weights);
+                    } else {
+                        let pairs = _mm512_maddubs_epi16(_mm512_set1_epi32(word), weights);
+                        *lane =
+                            _mm512_add_epi32(*lane, _mm512_madd_epi16(pairs, _mm512_set1_epi16(1)));
+                    }
+                }
+            }
+            for r in 0..R {
+                let sx = _mm512_set1_ps(*a.scales.get_unchecked((i + r) * a.groups + g));
+                floats[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc[r]), sx, floats[r]);
+            }
+        }
+        if j + 16 <= w.n {
+            let scale = _mm512_loadu_ps(w.scales().as_ptr().add(j));
+            let bias = if bp.is_null() {
+                _mm512_setzero_ps()
+            } else {
+                _mm512_loadu_ps(bp.add(j))
+            };
+            for (r, f) in floats.into_iter().enumerate() {
+                let out = y.add((i + r) * w.n + j);
+                let mut result = _mm512_fmadd_ps(f, scale, bias);
+                if accumulate {
+                    result = _mm512_add_ps(_mm512_loadu_ps(out), result);
+                }
+                _mm512_storeu_ps(out, result);
+            }
+        } else {
+            // Preserve the existing separate multiply/add for the short strip.
+            let mut tile = [[0f32; 16]; R];
+            for (r, f) in floats.into_iter().enumerate() {
+                _mm512_storeu_ps(tile[r].as_mut_ptr(), f);
+            }
+            store_tile(&tile, w.scales().as_ptr(), bp, y, i, j, w.n, accumulate);
+        }
+    }
+}
+
+/// Keep the two-strip 256-bit path for short, bandwidth-bound requests.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn matmul_q8_avx512vnni(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::Range<usize>) {
+    if p.rows >= 4 {
+        return unsafe { wide_batch::<true>(p, y, blocks) };
+    }
     let (a, w, bp, m, accumulate) = p.parts();
     let std::ops::Range { start: b0, end: b1 } = blocks;
     let qp = w.q().as_ptr();
@@ -2269,20 +2418,13 @@ unsafe fn matmul_q8_avx512vnni(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::
         let strip = unsafe { qp.add(jb * w.k_pad * 16) };
         let ws = unsafe { wsp.add(jb * w_groups * 16) };
         let j = jb * 16;
-        let mut i = 0;
-        while i < m {
-            let rows = (m - i).min(6);
-            unsafe {
-                match rows {
-                    1 => micro_q8_vnni::<1>(a, strip, ws, sp, bp, y, i, j, w.n, accumulate),
-                    2 => micro_q8_vnni::<2>(a, strip, ws, sp, bp, y, i, j, w.n, accumulate),
-                    3 => micro_q8_vnni::<3>(a, strip, ws, sp, bp, y, i, j, w.n, accumulate),
-                    4 => micro_q8_vnni::<4>(a, strip, ws, sp, bp, y, i, j, w.n, accumulate),
-                    5 => micro_q8_vnni::<5>(a, strip, ws, sp, bp, y, i, j, w.n, accumulate),
-                    _ => micro_q8_vnni::<6>(a, strip, ws, sp, bp, y, i, j, w.n, accumulate),
-                }
+        // The one-row and wide batches have already returned.
+        unsafe {
+            match m {
+                2 => micro_q8_vnni::<2>(a, strip, ws, sp, bp, y, 0, j, w.n, accumulate),
+                3 => micro_q8_vnni::<3>(a, strip, ws, sp, bp, y, 0, j, w.n, accumulate),
+                _ => {}
             }
-            i += rows;
         }
     }
 }
@@ -2838,7 +2980,18 @@ unsafe fn micro_q8_avxvnni<const R: usize>(
         let xq = a.q.as_ptr().add(i * a.k_pad);
         let xs = a.scales.as_ptr().add(i * a.groups);
         for g in 0..a.groups {
-            let mut iacc = [[_mm256_setzero_si256(); 2]; R];
+            let ws0 = _mm256_slli_epi32(
+                _mm256_cvtepi16_epi32(_mm_loadu_si128(wsum.add(g * 16) as *const __m128i)),
+                7,
+            );
+            let ws1 = _mm256_slli_epi32(
+                _mm256_cvtepi16_epi32(_mm_loadu_si128(wsum.add(g * 16 + 8) as *const __m128i)),
+                7,
+            );
+            // Seed the integer sums once with the correction for the
+            // unsigned input. This saves two subtracts per row and group.
+            let zero = _mm256_setzero_si256();
+            let mut iacc = [[_mm256_sub_epi32(zero, ws0), _mm256_sub_epi32(zero, ws1)]; R];
             for kk4 in g * GROUP / 4..(g + 1) * GROUP / 4 {
                 let wp = strip.add(kk4 * 64);
                 let w0 = _mm256_loadu_si256(wp as *const __m256i);
@@ -2851,24 +3004,12 @@ unsafe fn micro_q8_avxvnni<const R: usize>(
                     acc_row[1] = _mm256_dpbusd_avx_epi32(acc_row[1], xv, w1);
                 }
             }
-            let ws0 = _mm256_slli_epi32(
-                _mm256_cvtepi16_epi32(_mm_loadu_si128(wsum.add(g * 16) as *const __m128i)),
-                7,
-            );
-            let ws1 = _mm256_slli_epi32(
-                _mm256_cvtepi16_epi32(_mm_loadu_si128(wsum.add(g * 16 + 8) as *const __m128i)),
-                7,
-            );
             for r in 0..R {
                 let sx = _mm256_set1_ps(*xs.add(r * a.groups + g));
                 let tp = tile.0[r].as_mut_ptr();
-                let f0 = _mm256_fmadd_ps(
-                    _mm256_cvtepi32_ps(_mm256_sub_epi32(iacc[r][0], ws0)),
-                    sx,
-                    _mm256_load_ps(tp),
-                );
+                let f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc[r][0]), sx, _mm256_load_ps(tp));
                 let f1 = _mm256_fmadd_ps(
-                    _mm256_cvtepi32_ps(_mm256_sub_epi32(iacc[r][1], ws1)),
+                    _mm256_cvtepi32_ps(iacc[r][1]),
                     sx,
                     _mm256_load_ps(tp.add(8)),
                 );
@@ -2991,24 +3132,35 @@ unsafe fn pairable_group(group: &[i8; GROUP * 16]) -> bool {
 
 #[cfg(target_arch = "x86_64")]
 impl Q8Matrix {
-    // Only the <=128 group kernel consumes these masks. Compute each
-    // strip on its owning worker, once, without a serial scan of the model.
-    #[target_feature(enable = "avx2")]
-    unsafe fn pair_mask(&self, jb: usize) -> &PairMask {
-        let flags = self
-            .pairable
-            .get_or_init(|| (0..self.n_blocks).map(|_| OnceLock::new()).collect());
-        flags[jb].get_or_init(|| {
-            let len = self.k_pad * 16;
-            let strip = &self.q()[jb * len..][..len];
-            let mut bits = [0u32; 4];
-            for (g, group) in strip.as_chunks::<{ GROUP * 16 }>().0.iter().enumerate() {
-                if unsafe { pairable_group(group) } {
-                    bits[g / 32] |= 1 << (g % 32);
+    // Cache only the words this shape needs (one per 32 groups). A
+    // 768-wide matrix uses a single word per strip, a 3072-wide one three.
+    #[inline]
+    fn pair_mask(&self, jb: usize, check: impl Fn(&[i8; GROUP * 16]) -> bool) -> PairMask {
+        let len = self.k_pad * 16;
+        let groups = self.k_pad / GROUP;
+        let words = groups.div_ceil(32);
+        let mut mask = [0; 4];
+        if words > mask.len() {
+            return mask;
+        }
+        let flags = self.pairable.get_or_init(|| {
+            (0..self.n_blocks * words)
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        let strip = &self.q()[jb * len..][..len];
+        for (word, chunk) in strip.as_chunks::<{ GROUP * 16 }>().0.chunks(32).enumerate() {
+            mask[word] = *flags[jb * words + word].get_or_init(|| {
+                let mut bits = 0;
+                for (g, group) in chunk.iter().enumerate() {
+                    if check(group) {
+                        bits |= 1 << g;
+                    }
                 }
-            }
-            bits
-        })
+                bits
+            });
+        }
+        mask
     }
 }
 
@@ -3139,8 +3291,8 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
         let mut i = 0;
         #[cfg(target_arch = "x86_64")]
         if SHIFTED && a.qmax <= 63 {
-            let pair = if m >= 3 && a.groups <= 128 {
-                unsafe { w.pair_mask(jb) }
+            let pair = if m >= 2 && a.groups <= 128 {
+                &w.pair_mask(jb, |group| unsafe { pairable_group(group) })
             } else {
                 &[0; 4]
             };
@@ -3152,12 +3304,14 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
             while i < m {
                 let rem = m - i;
                 unsafe {
-                    if rem == 4 || (rem > 4 && (rem % 3 == 1)) && rem <= 7 {
+                    // Two paired tiles also cover a four-row tail. Use the
+                    // original four-row tile when no group can pair.
+                    if rem == 4 && *pair == [0; 4] {
                         micro_q8_avx2::<4, true>(
                             a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
                         );
                         i += 4;
-                    } else if rem >= 3 {
+                    } else if rem >= 3 && rem != 4 {
                         micro_q8_avx2_3x16_shifted_reg::<false>(
                             pair,
                             a,
@@ -3175,9 +3329,9 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
                             std::ptr::null_mut(),
                         );
                         i += 3;
-                    } else if rem == 2 {
+                    } else if rem >= 2 {
                         micro_q8_avx2_2x16_shifted_reg(
-                            a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                            pair, a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
                         );
                         i += 2;
                     } else {
@@ -6573,6 +6727,7 @@ unsafe fn micro_q8_avx2_1x16_shifted_reg(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_2x16_shifted_reg(
+    pair: &PairMask,
     a: &QuantizedRows,
     strip: *const i8,
     sums: *const i16,
@@ -6606,40 +6761,68 @@ unsafe fn micro_q8_avx2_2x16_shifted_reg(
             let mut i01 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
             let mut i10 = i00;
             let mut i11 = i01;
-            std::arch::asm!(
-                ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
-                r"vmovdqu ymm4, [{weights} + 16 * \off]",
-                r"vmovdqu ymm5, [{weights} + 16 * \off + 32]",
-                r"vpbroadcastd ymm6, dword ptr [{x0} + \off]",
-                "vpmaddubsw ymm7, ymm6, ymm4",
-                "vpmaddubsw ymm8, ymm6, ymm5",
-                "vpmaddwd ymm7, ymm7, {ones}",
-                "vpmaddwd ymm8, ymm8, {ones}",
-                "vpaddd ymm0, ymm0, ymm7",
-                "vpaddd ymm1, ymm1, ymm8",
-                r"vpbroadcastd ymm6, dword ptr [{x1} + \off]",
-                "vpmaddubsw ymm7, ymm6, ymm4",
-                "vpmaddubsw ymm8, ymm6, ymm5",
-                "vpmaddwd ymm7, ymm7, {ones}",
-                "vpmaddwd ymm8, ymm8, {ones}",
-                "vpaddd ymm2, ymm2, ymm7",
-                "vpaddd ymm3, ymm3, ymm8",
-                ".endr",
-                weights = in(reg) strip.add(g * GROUP * 16),
-                x0 = in(reg) xq0.add(g * GROUP),
-                x1 = in(reg) xq1.add(g * GROUP),
-                ones = in(ymm_reg) ones,
-                inout("ymm0") i00,
-                inout("ymm1") i01,
-                inout("ymm2") i10,
-                inout("ymm3") i11,
-                out("ymm4") _,
-                out("ymm5") _,
-                out("ymm6") _,
-                out("ymm7") _,
-                out("ymm8") _,
-                options(pure, readonly, nostack, preserves_flags),
-            );
+            if g < 128 && pair[g / 32] & (1 << (g % 32)) != 0 {
+                for offset in (0..GROUP).step_by(8) {
+                    let k = g * GROUP + offset;
+                    let wp = strip.add(k * 16);
+                    let wa = _mm256_loadu_si256(wp.cast());
+                    let wb = _mm256_loadu_si256(wp.add(32).cast());
+                    let wc = _mm256_loadu_si256(wp.add(64).cast());
+                    let wd = _mm256_loadu_si256(wp.add(96).cast());
+                    let step = |x: *const i8, lo: &mut __m256i, hi: &mut __m256i| {
+                        let x0 = _mm256_set1_epi32(x.add(k).cast::<i32>().read_unaligned());
+                        let x1 = _mm256_set1_epi32(x.add(k + 4).cast::<i32>().read_unaligned());
+                        let dot = |w0, w1| {
+                            _mm256_madd_epi16(
+                                _mm256_add_epi16(
+                                    _mm256_maddubs_epi16(x0, w0),
+                                    _mm256_maddubs_epi16(x1, w1),
+                                ),
+                                ones,
+                            )
+                        };
+                        *lo = _mm256_add_epi32(*lo, dot(wa, wc));
+                        *hi = _mm256_add_epi32(*hi, dot(wb, wd));
+                    };
+                    step(xq0, &mut i00, &mut i01);
+                    step(xq1, &mut i10, &mut i11);
+                }
+            } else {
+                std::arch::asm!(
+                    ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+                    r"vmovdqu ymm4, [{weights} + 16 * \off]",
+                    r"vmovdqu ymm5, [{weights} + 16 * \off + 32]",
+                    r"vpbroadcastd ymm6, dword ptr [{x0} + \off]",
+                    "vpmaddubsw ymm7, ymm6, ymm4",
+                    "vpmaddubsw ymm8, ymm6, ymm5",
+                    "vpmaddwd ymm7, ymm7, {ones}",
+                    "vpmaddwd ymm8, ymm8, {ones}",
+                    "vpaddd ymm0, ymm0, ymm7",
+                    "vpaddd ymm1, ymm1, ymm8",
+                    r"vpbroadcastd ymm6, dword ptr [{x1} + \off]",
+                    "vpmaddubsw ymm7, ymm6, ymm4",
+                    "vpmaddubsw ymm8, ymm6, ymm5",
+                    "vpmaddwd ymm7, ymm7, {ones}",
+                    "vpmaddwd ymm8, ymm8, {ones}",
+                    "vpaddd ymm2, ymm2, ymm7",
+                    "vpaddd ymm3, ymm3, ymm8",
+                    ".endr",
+                    weights = in(reg) strip.add(g * GROUP * 16),
+                    x0 = in(reg) xq0.add(g * GROUP),
+                    x1 = in(reg) xq1.add(g * GROUP),
+                    ones = in(ymm_reg) ones,
+                    inout("ymm0") i00,
+                    inout("ymm1") i01,
+                    inout("ymm2") i10,
+                    inout("ymm3") i11,
+                    out("ymm4") _,
+                    out("ymm5") _,
+                    out("ymm6") _,
+                    out("ymm7") _,
+                    out("ymm8") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            }
             let sx0 = _mm256_set1_ps(*xs0.add(g));
             f00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i00), sx0, f00);
             f01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i01), sx0, f01);
@@ -7171,10 +7354,126 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn paired_dot_checks_each_lane_and_preserves_extreme_products() {
-        if !has_avx2_fma() {
+    fn gelu_worker_splits_match_individual_rows() {
+        for (active, k) in [(1, GROUP), (1, 3072), (5, 3 * GROUP), (5, 77)] {
+            let groups = k.div_ceil(GROUP);
+            let padded = groups * GROUP;
+            let (mut src, _, _) = test_matrix(active, k, 1);
+            src[..GROUP].fill(0.0);
+            for shift in [false, true] {
+                if shift && activation_qmax() > 63 {
+                    continue;
+                }
+                let mut reference = src.clone();
+                let mut expected = vec![0; active * padded];
+                let mut scales = vec![0.0; active * groups];
+                // SAFETY: the buffers cover all rows, including padding.
+                unsafe {
+                    quantize_gelu_team(
+                        reference.as_mut_ptr(),
+                        k,
+                        padded,
+                        groups,
+                        expected.as_mut_ptr(),
+                        scales.as_mut_ptr(),
+                        0,
+                        active,
+                        shift,
+                    );
+                }
+                for threads in [1, 4, 7] {
+                    let mut input = src.clone();
+                    let mut got = vec![0; active * padded];
+                    let mut actual_scales = vec![f32::NAN; active * groups];
+                    for tid in 0..threads {
+                        // SAFETY: each worker gets its own disjoint part of these buffers.
+                        unsafe {
+                            quantize_gelu_groups_team(
+                                input.as_mut_ptr(),
+                                k,
+                                padded,
+                                groups,
+                                got.as_mut_ptr(),
+                                actual_scales.as_mut_ptr(),
+                                active,
+                                shift,
+                                tid,
+                                threads,
+                            );
+                        }
+                    }
+                    assert_eq!(got, expected);
+                    assert_eq!(actual_scales, scales);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn wide_projections_match_avx2_bit_for_bit() {
+        use std::arch::is_x86_feature_detected as has;
+        if !(has_avx2_fma() && has!("avx512f") && has!("avx512bw")) {
             return;
         }
+        // Exercise every tail after a full tile, with nonzero initial
+        // outputs, a partial group and an incomplete final weight strip.
+        for m in 4..=16 {
+            let (k, n) = (99, 37);
+            let (x, weights, b) = test_matrix(m, k, n);
+            let w = Q8Matrix::from_f32(&weights, k, n);
+            let mut a = QuantizedRows::default();
+            a.quantize(&x, m, k);
+            for narrow in [false, true] {
+                if narrow {
+                    for v in &mut a.q {
+                        *v = (*v).clamp(-63, 63) + 64;
+                    }
+                    a.shifted = true;
+                    a.qmax = 63;
+                } else if !has_avx512vnni() {
+                    continue;
+                }
+                for (bias, accumulate) in [(None, false), (Some(b.as_slice()), true)] {
+                    let product = Product {
+                        act: &a,
+                        w: &w,
+                        bias,
+                        rows: m,
+                        accumulate,
+                    };
+                    let mut want = vec![0.125; m * n];
+                    let mut got = want.clone();
+                    // SAFETY: both kernels have the required features and
+                    // both buffers cover all rows and output columns.
+                    unsafe {
+                        matmul_q8_avx2(&product, want.as_mut_ptr(), 0..w.n_blocks);
+                        if narrow {
+                            matmul_q8_avx512bw(&product, got.as_mut_ptr(), 0..w.n_blocks);
+                        } else {
+                            matmul_q8_avx512vnni(&product, got.as_mut_ptr(), 0..w.n_blocks);
+                        }
+                    }
+                    assert_eq!(want, got, "rows={m}, narrow={narrow}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn paired_dot_checks_each_lane_and_preserves_extreme_products() {
+        if !has_sse41() {
+            return;
+        }
+        let check = |group: &[i8; GROUP * 16]| {
+            // SAFETY: the SSE4.1 level requires both SSE4.1 and SSSE3.
+            let ok = unsafe { sse::pairable_group(group) };
+            if has_avx2_fma() {
+                assert_eq!(ok, unsafe { pairable_group(group) });
+            }
+            ok
+        };
         // One unsafe lane must veto the whole group, including when all
         // other lanes are zero. Exercise both halves of every weight load.
         for sign in [-1i8, 1] {
@@ -7185,9 +7484,9 @@ mod tests {
                     group[i] = sign * 127;
                     group[i + 1] = sign * 127;
                     group[i + 64] = sign * 4;
-                    assert!(unsafe { pairable_group(&group) });
+                    assert!(check(&group));
                     group[i + 65] = sign;
-                    assert!(!unsafe { pairable_group(&group) });
+                    assert!(!check(&group));
                 }
             }
         }
@@ -7206,9 +7505,8 @@ mod tests {
         }
         let w = Q8Matrix::from_f32(&weights, k, n);
         for jb in 0..w.n_blocks {
-            // SAFETY: the feature check covers this whole test.
-            let mask = unsafe { w.pair_mask(jb) };
-            assert_eq!(*mask, [0x55555555, 0x55555555, 0x55555555, 1]);
+            let mask = w.pair_mask(jb, check);
+            assert_eq!(mask, [0x55555555, 0x55555555, 0x55555555, 1]);
         }
         let mut a = QuantizedRows::default();
         a.quantize(&vec![0.0; m * k], m, k);
@@ -7235,21 +7533,23 @@ mod tests {
         }
         shift_i8_slice(&mut a.q);
         a.shifted = true;
-        // SAFETY: same shapes, AVX2 checked above.
-        unsafe {
-            matmul_q8_avx2(
-                &Product {
-                    act: &a,
-                    w: &w,
-                    bias: None,
-                    rows: m,
-                    accumulate: false,
-                },
-                actual.as_mut_ptr(),
-                0..w.n_blocks,
-            );
+        for rows in [2, m] {
+            let product = Product {
+                act: &a,
+                w: &w,
+                bias: None,
+                rows,
+                accumulate: false,
+            };
+            // SAFETY: same buffers, with at most m rows and features checked above.
+            unsafe { sse::matmul_q8(&product, actual.as_mut_ptr(), 0..w.n_blocks) };
+            assert_eq!(expected[..rows * n], actual[..rows * n]);
+            if has_avx2_fma() {
+                actual.fill(f32::NAN);
+                unsafe { matmul_q8_avx2(&product, actual.as_mut_ptr(), 0..w.n_blocks) };
+                assert_eq!(expected[..rows * n], actual[..rows * n]);
+            }
         }
-        assert_eq!(expected, actual);
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
