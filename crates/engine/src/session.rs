@@ -11,6 +11,7 @@ use crate::width;
 mod conversion;
 mod live;
 pub(crate) mod options;
+pub mod skk;
 mod url;
 
 use conversion::{Converting, SegState, SegmentSource};
@@ -586,6 +587,7 @@ const ENDINGS: &[&str] = &[
 ];
 
 pub struct Session {
+    alphabet: bool,
     comp: Composing,
     conv: Option<Converting>,
     commit: String,
@@ -672,6 +674,7 @@ impl Default for Session {
 impl Session {
     pub fn new() -> Self {
         Self {
+            alphabet: false,
             comp: Composing::default(),
             conv: None,
             commit: String::new(),
