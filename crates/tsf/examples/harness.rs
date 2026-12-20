@@ -2032,14 +2032,31 @@ fn main() -> Result<()> {
             let mut rules = default_rules();
             rules.push(Rule::new("ca", "か", ""));
             rules.push(Rule::new("cq", "ち", "y"));
+            rules.push(Rule::new("cl", "ち", "y"));
             sweet_engine::paths::save_romaji_rules(&rules).expect("write romaji.tsv");
             focus.OnKillThreadFocus()?;
             focus.OnSetThreadFocus()?;
             check("romaji table row", reading("camera"), "かめら", &mut fails);
             check(
                 "romaji table next input",
-                reading("cqa"),
+                reading("cla"),
                 "ちや",
+                &mut fails,
+            );
+            // Unlike l, q must invoke standard F7 even if it would
+            // complete a custom rule. Compare the same pending consonant.
+            h.clear();
+            h.type_str("c");
+            assert!(h.key(0x76));
+            h.type_str("a");
+            h.key(0x1B);
+            let after_f7 = h.text();
+            h.key(0x1B);
+            h.key(0x1B);
+            check(
+                "q overrides custom cq like F7",
+                reading("cqa"),
+                &after_f7,
                 &mut fails,
             );
             check(
