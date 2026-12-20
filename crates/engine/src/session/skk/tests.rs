@@ -95,3 +95,44 @@ fn l_only_continues_pending_rules() {
         assert_eq!(s.alphabet(), alphabet);
     }
 }
+#[test]
+fn mixed_text_survives_midword_edits_and_conversion() {
+    let mut s = session();
+    type_text(&mut s, "watashihalLinux");
+    assert!(ctrl(&mut s, b'J'));
+    type_text(&mut s, "wotsukau");
+    assert!(s.handle(converter(), Key::Enter));
+    assert_eq!(s.take_commit(), "わたしはLinuxをつかう");
+    type_text(&mut s, "ai");
+    s.handle(converter(), Key::Left);
+    type_text(&mut s, "lLinux 2!");
+    s.handle(converter(), Key::Left);
+    s.handle(converter(), Key::Delete);
+    assert_eq!(s.preedit().caret, "あLinux 2".len());
+    assert!(ctrl(&mut s, b'J'));
+    s.handle(converter(), Key::Space);
+    assert!(s.preedit().text.contains("Linux 2"));
+    type_text(&mut s, "l");
+    assert_eq!(s.preedit().text, "あLinux 2い");
+    assert_eq!(s.preedit().caret, "あLinux 2".len());
+    s.handle(converter(), Key::Right);
+    s.handle(converter(), Key::Left);
+    s.handle(converter(), Key::Backspace);
+    s.handle(converter(), Key::Backspace);
+    assert!(ctrl(&mut s, b'J'));
+    type_text(&mut s, "a");
+    assert_eq!(s.preedit().text, "あLinuxあい");
+}
+
+#[test]
+fn mixed_live_text_preserves_case_spaces_and_symbols() {
+    let mut s = session();
+    s.options.live_conversion = true;
+    type_text(&mut s, "nihongolLinux :qa");
+    assert!(ctrl(&mut s, b'J'));
+    type_text(&mut s, "wo");
+    assert!(s.comp.live.is_some());
+    assert!(s.preedit().text.contains("Linux :qa"));
+    assert!(ctrl(&mut s, b'J'));
+    assert!(s.take_commit().contains("Linux :qa"));
+}

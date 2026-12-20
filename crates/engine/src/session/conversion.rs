@@ -125,13 +125,11 @@ impl Session {
         v
     }
 
-    /// Converts a reading with emoji shortcodes in it (ほげ:hugs:ふが): each
-    /// shortcode is a segment of its own with the emoji first, and the text
-    /// between them is converted as usual.
-    fn shortcode_segments(
+    /// Convert the text between fixed spans (emoji shortcodes or literal ASCII).
+    pub(super) fn convert_around_spans(
         conv: &dyn ConverterApi,
         kana: &str,
-        spans: &[(usize, usize, &'static str)],
+        spans: &[(usize, usize, &str)],
         mut left: String,
     ) -> Vec<SegState> {
         let mut segs = Vec::new();
@@ -147,20 +145,24 @@ impl Session {
             }
         };
         let mut done = 0;
-        for &(start, end, emoji) in spans {
+        for &(start, end, surface) in spans {
             if done < start {
                 convert(&kana[done..start], &mut left, &mut segs);
             }
             let reading = &kana[start..end];
             segs.push(SegState {
                 reading: reading.to_owned(),
-                cands: vec![emoji.to_owned(), reading.to_owned()],
+                cands: if surface == reading {
+                    vec![reading.to_owned()]
+                } else {
+                    vec![surface.to_owned(), reading.to_owned()]
+                },
                 expanded: false,
                 selected: 0,
                 source: SegmentSource::Conversion,
                 cloud: 0..0,
             });
-            left.push_str(emoji);
+            left.push_str(surface);
             done = end;
         }
         if done < kana.len() {
@@ -191,14 +193,15 @@ impl Session {
                 return;
             }
         }
-        let shortcodes = if self.options.emoji {
+        let spans = if self.comp.mixed {
+            Composing::literal_spans(&kana)
+        } else if self.options.emoji {
             special::emoji_shortcode_spans(&kana)
         } else {
             Vec::new()
         };
-        if !shortcodes.is_empty() {
-            let segs =
-                Self::shortcode_segments(conv, &kana, &shortcodes, self.left_context.clone());
+        if !spans.is_empty() {
+            let segs = Self::convert_around_spans(conv, &kana, &spans, self.left_context.clone());
             self.conv = Some(Converting {
                 segs,
                 focus: 0,
@@ -587,7 +590,7 @@ impl Session {
                 for s in &segs {
                     left.push_str(&s.cands[s.selected]);
                 }
-                segs.extend(Self::shortcode_segments(conv, &rest, &spans, left));
+                segs.extend(Self::convert_around_spans(conv, &rest, &spans, left));
             }
             let focus = focus.min(segs.len().saturating_sub(1));
             if let Some(s) = segs.get_mut(focus)
@@ -776,6 +779,7 @@ impl Composing {
 
         let mut kept = Composing {
             private: self.private,
+            mixed: self.mixed,
             raw: raw_for_span(&self.raw, reading, 0, start).to_owned(),
             ..Default::default()
         };

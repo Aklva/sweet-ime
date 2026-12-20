@@ -14,6 +14,26 @@ pub enum Input {
     CancelConversion,
 }
 
+impl super::Composing {
+    // Derive runs from the edited reading so movement and deletion cannot
+    // leave stale byte offsets behind.
+    pub(super) fn literal_spans(text: &str) -> Vec<(usize, usize, &str)> {
+        let mut spans = Vec::new();
+        let mut start = None;
+        for (i, c) in text.char_indices() {
+            if c.is_ascii() {
+                start.get_or_insert(i);
+            } else if let Some(from) = start.take() {
+                spans.push((from, i, &text[from..i]));
+            }
+        }
+        if let Some(from) = start {
+            spans.push((from, text.len(), &text[from..]));
+        }
+        spans
+    }
+}
+
 impl Session {
     pub fn alphabet(&self) -> bool {
         self.alphabet
@@ -90,6 +110,7 @@ impl Session {
             }
             Input::Insert(c) => {
                 self.conv = None;
+                self.comp.mixed = true;
                 self.comp.before.push(c);
                 self.comp.raw.clear();
             }
