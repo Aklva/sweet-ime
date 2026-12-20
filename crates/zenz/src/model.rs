@@ -702,10 +702,16 @@ impl Model {
                 })
                 .collect();
 
-            // All projections use at least `rows` rows. For AVX2 packed Q8
-            // batches (`rows >= 2`), fold the +64 bias during quantization once
-            // per activation instead of once per 16 output columns.
-            let shift = rows >= 2
+            // Even when only the final logits are requested, earlier layers
+            // project the full prompt. AVX2 can consume shifted rows in both
+            // the batched layers and the single-row tail of the final layer.
+            // Keep short prompts on the paired 1x32 output kernel until
+            // four 3-row tiles amortize the single-row tail cost.
+            #[cfg(target_arch = "x86_64")]
+            let shift_tail = t >= 12 && crate::kernels::has_avx2_fma();
+            #[cfg(not(target_arch = "x86_64"))]
+            let shift_tail = false;
+            let shift = (rows >= 2 || shift_tail)
                 && crate::kernels::activation_qmax() == 63
                 && matches!(self.wte_t_w, WeightMatrix::Q8(_))
                 && self.weight_layers.iter().all(|l| {

@@ -2896,9 +2896,9 @@ unsafe fn matmul_q8_avx2(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::R
     let (a, w, bp, m, accumulate) = p.parts();
     let std::ops::Range { start: b0, end: b1 } = blocks;
     #[cfg(target_arch = "x86_64")]
-    if m == 1 {
-        // Single-row kernels apply the activation sign to the weights.
-        debug_assert!(!a.shifted, "single-row AVX2 matmul needs unshifted rows");
+    // The 1x32 kernel applies activation signs to weights. A shifted
+    // single-row tail uses the batch kernel's 1x16 offset correction.
+    if m == 1 && !a.shifted {
         let qp = w.q().as_ptr();
         let sp = w.scales().as_ptr();
         let mut jb = b0;
@@ -6999,7 +6999,7 @@ mod tests {
         if !has_avx2_fma() {
             return;
         }
-        for m in (2..=15).chain([25, 49]) {
+        for m in (1..=15).chain([25, 49]) {
             for (k, n) in [(64, 37), (128, 64), (768, 48), (2051, 17), (3072, 32)] {
                 let (x, w, b) = test_matrix(m, k, n);
                 let q = Q8Matrix::from_f32(&w, k, n);

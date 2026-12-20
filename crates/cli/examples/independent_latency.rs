@@ -39,20 +39,29 @@ fn main() -> anyhow::Result<()> {
     report("single best", ns);
     if let Some(p) = std::env::var_os("SWEET_ZENZ") {
         let z = Zenz::load(p)?;
-        for count in [1, 5, 15, 30] {
+        for (count, all) in [
+            (1, true),
+            (5, true),
+            (15, true),
+            (30, true),
+            (5, false),
+            (15, false),
+            (30, false),
+        ] {
+            let mode = if all { "all" } else { "last" };
             let mut ns = Vec::new();
             for i in 0..50 {
                 let ids: Vec<_> = (300 + i..300 + i + count).collect();
                 let mut kv = z.model.new_cache();
                 z.release_memory();
                 let t = Instant::now();
-                let logits = black_box(z.model.forward(&ids, &mut kv, true));
+                let logits = black_box(z.model.forward(&ids, &mut kv, all));
                 ns.push(t.elapsed().as_nanos());
                 if dump && i == 0 {
-                    eprintln!("T={count} {logits:?}");
+                    eprintln!("T={count} {mode} {logits:?}");
                 }
             }
-            report(&format!("forward {count}"), ns);
+            report(&format!("forward {count} {mode}"), ns);
         }
         let mut ns = Vec::new();
         for &r in &readings {
