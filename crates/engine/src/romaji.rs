@@ -744,7 +744,7 @@ impl Composer {
             // A user override or a longer prefix still takes precedence.
             table.prefixes.contains(next.as_str())
                 || table.exact.get(next.as_str()).is_some_and(|(out, carry)| {
-                    !(next == "nl" && &**out == "ん" && &**carry == "l")
+                    !(next == "nl" && out.as_ref() == "ん" && carry.as_ref() == "l")
                 })
         })
     }

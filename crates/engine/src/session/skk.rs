@@ -68,6 +68,10 @@ impl Session {
             }
             if self.alphabet
                 && !active
+                && !chord.ctrl
+                && !chord.shift
+                && !chord.alt
+                && matches!(chord.vk, 0x08 | 0x0D | 0x2E)
                 && matches!(
                     action,
                     Action::Key(Key::Backspace | Key::Delete | Key::Enter)
@@ -148,6 +152,9 @@ impl Session {
         self.last_commit = None;
         self.note_restriction();
         self.refresh(conv);
+        if input == Input::CancelConversion {
+            self.comp.suggestions.clear();
+        }
         true
     }
 }
