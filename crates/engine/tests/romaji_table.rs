@@ -31,6 +31,8 @@ fn user_table_applies_to_composers_until_reset() {
     let mut rules = romaji::default_rules();
     rules.push(Rule::new("t'i", "てぃ", ""));
     rules.push(Rule::new("ca", "カ", ""));
+    rules.push(Rule::new("klo", "くろ", ""));
+    rules.push(Rule::new("nl", "ぬ", ""));
     romaji::set_rules(Some(&rules));
 
     assert_eq!(romaji::to_hiragana("pa-t'i-"), "ぱーてぃー");
@@ -38,6 +40,26 @@ fn user_table_applies_to_composers_until_reset() {
     c.push_str("ca");
     assert_eq!(c.preedit(), "カ");
 
+    // Desktop l honors both an unfinished prefix and an override of
+    // the built-in n + consonant carry rule.
+    use sweet_engine::{
+        Converter, Dictionary, Key, Keymap, Session, keymap::Action, keymap::Chord,
+        session::skk::Input,
+    };
+    if let Ok(dict) = Dictionary::open(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/system.dict"
+    )) {
+        let conv = Converter::new(dict);
+        for pending in ['k', 'n'] {
+            let mut s = Session::new();
+            s.handle(&conv, Key::Char(pending));
+            assert_eq!(
+                s.desktop_input(&Keymap::default(), Chord::key(0x4C), || Some('l')),
+                Some(Input::Standard(Action::Key(Key::Char('l'))))
+            );
+        }
+    }
     romaji::set_rules(None);
     assert_eq!(romaji::to_hiragana("ca"), "cあ");
 }
