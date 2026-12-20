@@ -58,11 +58,16 @@ impl<T> Copy for SendMutPtr<T> {}
 unsafe impl<T> Send for SendMutPtr<T> {}
 unsafe impl<T> Sync for SendMutPtr<T> {}
 
-/// Sense-reversing lock-free spin barrier (~60 ns fast path) with an exact
-/// zero-CPU `Condvar` park fallback if the OS scheduler preempts a worker.
+// Keep the frequently written arrival count off the cache line polled by
+// waiting peers. The last arrival publishes the completed phase just once.
+#[repr(align(64))]
+struct Arrivals(std::sync::atomic::AtomicUsize);
+
+/// Sense-reversing spin barrier with a parking fallback on preemption.
 pub(crate) struct TeamBarrier {
     threads: usize,
-    state: std::sync::atomic::AtomicUsize,
+    state: Arrivals,
+    released: std::sync::atomic::AtomicUsize,
     aborted: std::sync::atomic::AtomicBool,
     park_mu: std::sync::Mutex<()>,
     park_cv: std::sync::Condvar,
@@ -76,7 +81,8 @@ impl TeamBarrier {
         debug_assert!(threads <= Self::COUNT_MASK);
         Self {
             threads,
-            state: std::sync::atomic::AtomicUsize::new(0),
+            state: Arrivals(std::sync::atomic::AtomicUsize::new(0)),
+            released: std::sync::atomic::AtomicUsize::new(0),
             aborted: std::sync::atomic::AtomicBool::new(false),
             park_mu: std::sync::Mutex::new(()),
             park_cv: std::sync::Condvar::new(),
@@ -99,23 +105,25 @@ impl TeamBarrier {
         if self.threads <= 1 || self.aborted.load(Acquire) {
             return;
         }
-        let prev = self.state.fetch_add(1, AcqRel);
+        let prev = self.state.0.fetch_add(1, AcqRel);
         let epoch = prev >> 8;
+        let next_state = epoch.wrapping_add(1) << 8;
         let arrived = (prev & Self::COUNT_MASK) + 1;
         if arrived == self.threads {
-            let next_state = epoch.wrapping_add(1) << 8;
-            if (prev & Self::PARKED_BIT) == 0 {
-                self.state.store(next_state, Release);
-            } else {
-                let guard = self.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-                self.state.store(next_state, Release);
+            let guard = (prev & Self::PARKED_BIT != 0)
+                .then(|| self.park_mu.lock().unwrap_or_else(|e| e.into_inner()));
+            self.state.0.store(next_state, Release);
+            self.released.store(next_state, Release);
+            if let Some(guard) = guard {
                 drop(guard);
                 self.park_cv.notify_all();
             }
             return;
         }
         for _ in 0..8192 {
-            if (self.state.load(Acquire) >> 8) != epoch || self.aborted.load(Acquire) {
+            // A slow waiter can observe the state reset just before publication.
+            // Match the exact target so it cannot mistake a stale phase for release.
+            if self.released.load(Acquire) == next_state || self.aborted.load(Acquire) {
                 return;
             }
             std::hint::spin_loop();
@@ -133,7 +141,7 @@ impl TeamBarrier {
                 if self.aborted.load(Acquire) {
                     return;
                 }
-                let cur = self.state.load(Acquire);
+                let cur = self.state.0.load(Acquire);
                 if (cur >> 8) != epoch {
                     return;
                 }
@@ -144,6 +152,7 @@ impl TeamBarrier {
                 if (cur & Self::PARKED_BIT) != 0
                     || self
                         .state
+                        .0
                         .compare_exchange_weak(cur, cur | Self::PARKED_BIT, AcqRel, Acquire)
                         .is_ok()
                 {
@@ -153,12 +162,12 @@ impl TeamBarrier {
             if all_arrived {
                 drop(guard);
                 std::thread::yield_now();
-                if (self.state.load(Acquire) >> 8) != epoch || self.aborted.load(Acquire) {
+                if (self.state.0.load(Acquire) >> 8) != epoch || self.aborted.load(Acquire) {
                     return;
                 }
                 continue;
             }
-            while (self.state.load(Acquire) >> 8) == epoch && !self.aborted.load(Acquire) {
+            while (self.state.0.load(Acquire) >> 8) == epoch && !self.aborted.load(Acquire) {
                 guard = self.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             return;
@@ -1424,22 +1433,23 @@ pub(crate) unsafe fn project_gelu_tiles(
     counter: &std::sync::atomic::AtomicUsize,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    // At larger row counts, distributing single projection blocks balances
-    // the team better than keeping pairs of blocks on the same worker.
     let WeightMatrix::Q8(w) = p.w else {
         return false;
     };
-    if p.rows > 3 || !has_avx2_fma() || !w.n.is_multiple_of(GROUP) {
+    if !has_avx2_fma() || !w.n.is_multiple_of(GROUP) {
         return false;
     }
     let groups = w.n / GROUP;
     let product = p.with(w);
+    // Larger batches amortize a claim with a single group. Keeping both
+    // strips on one worker avoids a team barrier before GELU at every layer.
+    let step = if p.rows > 3 { 1 } else { 2 };
     loop {
-        let first = counter.fetch_add(2, Relaxed);
+        let first = counter.fetch_add(step, Relaxed);
         if first >= groups {
             break;
         }
-        let end = (first + 2).min(groups);
+        let end = (first + step).min(groups);
         let len = (end - first) * GROUP;
         // Two 16-column blocks per quantization group. Each claim owns
         // these columns for every row of all three buffers.
@@ -2068,12 +2078,12 @@ pub(crate) unsafe fn matmul_q8_team_blocks(
         unsafe { matmul_q8_blocks(&p, y, b_start..b_end) };
         return;
     }
-    let step = if m == 1 {
+    // Amortize the shared counter on wide QKV and vocabulary projections.
+    // Keep fine-grained claims when there are few strips per worker.
+    let step = if m == 1 || active_blocks > threads * 12 {
         2
-    } else if m >= 4 || active_blocks <= threads * 12 {
-        1
     } else {
-        2
+        1
     };
     loop {
         let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
@@ -7304,7 +7314,17 @@ mod tests {
         if !has_avx2_fma() {
             return;
         }
-        let (m, k, n) = (3, 128, 96);
+        for m in [1, 3, 4, 7, 12, 25] {
+            check_tiled_projection(m, false);
+            if activation_qmax() == 63 {
+                check_tiled_projection(m, true);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn check_tiled_projection(m: usize, shift: bool) {
+        let (k, n) = (128, 96);
         let (x, w, b) = test_matrix(m, k, n);
         let mut a = QuantizedRows::default();
         a.quantize(&x, m, k);
@@ -7329,7 +7349,7 @@ mod tests {
                 fp.as_mut_ptr(),
                 q.as_mut_ptr(),
                 scales.as_mut_ptr(),
-                false,
+                shift,
                 &counter
             ));
             let WeightMatrix::Q8(weights) = &w else {
@@ -7345,7 +7365,7 @@ mod tests {
                 s2.as_mut_ptr(),
                 0,
                 m,
-                false,
+                shift,
             );
         }
         assert_eq!(q, q2);
@@ -7784,6 +7804,40 @@ mod tests {
                 assert_eq!(phase2.load(Ordering::Acquire), 42);
             });
         }
+    }
+
+    #[test]
+    fn team_barrier_publishes_every_phase_across_wraparound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let barrier = TeamBarrier::new(4);
+        let start = usize::MAX << 8;
+        barrier.state.0.store(start, Ordering::Relaxed);
+        barrier.released.store(start, Ordering::Relaxed);
+        let counts = [const { AtomicUsize::new(0) }; 4];
+        std::thread::scope(|scope| {
+            for (tid, count) in counts.iter().enumerate() {
+                let barrier = &barrier;
+                let counts = &counts;
+                scope.spawn(move || {
+                    let mut guard = BarrierAbortGuard {
+                        barrier,
+                        armed: true,
+                    };
+                    for phase in 1..=512 {
+                        if phase % 128 == tid {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        count.store(phase, Ordering::Relaxed);
+                        barrier.wait();
+                        for peer in counts {
+                            assert_eq!(peer.load(Ordering::Relaxed), phase);
+                        }
+                        barrier.wait();
+                    }
+                    guard.armed = false;
+                });
+            }
+        });
     }
 
     #[test]
