@@ -258,6 +258,8 @@ pub const GROUP: usize = 32;
 /// integer dot product instructions (`SDOT`, `vpmaddubsw`) consume it. `k` is
 /// zero-padded to a multiple of [`GROUP`].
 pub struct Q8Matrix {
+    #[cfg(target_arch = "x86_64")]
+    pairable: OnceLock<Vec<OnceLock<PairMask>>>,
     k: usize,
     n: usize,
     n_blocks: usize,
@@ -396,6 +398,8 @@ impl Q8Matrix {
             n,
             n_blocks,
             k_pad,
+            #[cfg(target_arch = "x86_64")]
+            pairable: OnceLock::new(),
             data: Q8Data::Mapped {
                 map: Arc::clone(map),
                 q,
@@ -482,6 +486,8 @@ impl Q8Matrix {
             n,
             n_blocks,
             k_pad,
+            #[cfg(target_arch = "x86_64")]
+            pairable: OnceLock::new(),
             data: Q8Data::Owned { q, scales, w_sum },
         }
     }
@@ -2948,6 +2954,64 @@ unsafe fn matmul_q8_avx2(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::R
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+type PairMask = [u32; 4];
+
+/// Each shifted activation is in 1..=127. In each i16 lane, bound the
+/// positive and negative weights of two consecutive chunks separately.
+/// 258 * 127 = 32766. If any lane exceeds this sufficient bound, widen
+/// each pair to i32 before addition as usual.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pairable_group(group: &[i8; GROUP * 16]) -> bool {
+    use std::arch::x86_64::*;
+    const { assert!(GROUP == 32) };
+    let zero = _mm256_setzero_si256();
+    let one = _mm256_set1_epi8(1);
+    let limit = _mm256_set1_epi16(i16::MAX / 127);
+    let mut high = zero;
+    for pair in group.as_chunks::<128>().0 {
+        for i in [0, 32] {
+            // SAFETY: both loads are within the same 128-byte pair.
+            let a = unsafe { _mm256_loadu_si256(pair.as_ptr().add(i).cast()) };
+            let b = unsafe { _mm256_loadu_si256(pair.as_ptr().add(i + 64).cast()) };
+            let pos = _mm256_add_epi16(
+                _mm256_maddubs_epi16(one, _mm256_max_epi8(a, zero)),
+                _mm256_maddubs_epi16(one, _mm256_max_epi8(b, zero)),
+            );
+            let neg = _mm256_add_epi16(
+                _mm256_maddubs_epi16(one, _mm256_min_epi8(a, zero)),
+                _mm256_maddubs_epi16(one, _mm256_min_epi8(b, zero)),
+            );
+            high = _mm256_max_epi16(high, _mm256_max_epi16(pos, _mm256_sub_epi16(zero, neg)));
+        }
+    }
+    _mm256_movemask_epi8(_mm256_cmpgt_epi16(high, limit)) == 0
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Q8Matrix {
+    // Only the <=128 group kernel consumes these masks. Compute each
+    // strip on its owning worker, once, without a serial scan of the model.
+    #[target_feature(enable = "avx2")]
+    unsafe fn pair_mask(&self, jb: usize) -> &PairMask {
+        let flags = self
+            .pairable
+            .get_or_init(|| (0..self.n_blocks).map(|_| OnceLock::new()).collect());
+        flags[jb].get_or_init(|| {
+            let len = self.k_pad * 16;
+            let strip = &self.q()[jb * len..][..len];
+            let mut bits = [0u32; 4];
+            for (g, group) in strip.as_chunks::<{ GROUP * 16 }>().0.iter().enumerate() {
+                if unsafe { pairable_group(group) } {
+                    bits[g / 32] |= 1 << (g % 32);
+                }
+            }
+            bits
+        })
+    }
+}
+
 /// A down-projection strip spans 48 KiB at k=3072. Reuse each 12 KiB
 /// panel across up to 24 rows, without changing the floating-point sum
 /// order. Bias and output scales apply only after the last panel.
@@ -2957,6 +3021,7 @@ unsafe fn matmul_q8_avx2(p: &Product<Q8Matrix>, y: *mut f32, blocks: std::ops::R
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn avx2_down_panels(
+    pair: &PairMask,
     a: &QuantizedRows,
     strip: *const i8,
     ws: *const i16,
@@ -2978,6 +3043,7 @@ unsafe fn avx2_down_panels(
                 // Each tile holds three full rows of sixteen unscaled sums.
                 unsafe {
                     micro_q8_avx2_3x16_shifted_reg::<true>(
+                        pair,
                         a,
                         strip,
                         ws,
@@ -3073,8 +3139,15 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
         let mut i = 0;
         #[cfg(target_arch = "x86_64")]
         if SHIFTED && a.qmax <= 63 {
+            let pair = if m >= 3 && a.groups <= 128 {
+                unsafe { w.pair_mask(jb) }
+            } else {
+                &[0; 4]
+            };
             if a.groups >= 64 && m >= 12 {
-                i = unsafe { avx2_down_panels(a, strip, ws, sp, bp, y, m, j, w.n, accumulate) };
+                i = unsafe {
+                    avx2_down_panels(pair, a, strip, ws, sp, bp, y, m, j, w.n, accumulate)
+                };
             }
             while i < m {
                 let rem = m - i;
@@ -3086,6 +3159,7 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
                         i += 4;
                     } else if rem >= 3 {
                         micro_q8_avx2_3x16_shifted_reg::<false>(
+                            pair,
                             a,
                             strip,
                             ws,
@@ -6600,6 +6674,7 @@ unsafe fn micro_q8_avx2_2x16_shifted_reg(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_3x16_shifted_reg<const PARTIAL: bool>(
+    pair: &PairMask,
     a: &QuantizedRows,
     strip: *const i8,
     sums: *const i16,
@@ -6647,50 +6722,119 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg<const PARTIAL: bool>(
             let mut i11 = i01;
             let mut i20 = i00;
             let mut i21 = i01;
-            // Fold one weight load into maddubs to keep the ones vector in
-            // ymm6 across all 48 maddwd instructions. This uses 10 YMM
-            // registers here and leaves six for the floating accumulators.
-            std::arch::asm!(
-                ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
-                r"vmovdqu ymm7, [{weights} + 16 * \off + 32]",
-                r"vpbroadcastd ymm8, dword ptr [{x0} + \off]",
-                r"vpmaddubsw ymm9, ymm8, ymmword ptr [{weights} + 16 * \off]",
-                "vpmaddwd ymm9, ymm9, ymm6",
-                "vpaddd ymm0, ymm0, ymm9",
-                "vpmaddubsw ymm9, ymm8, ymm7",
-                "vpmaddwd ymm9, ymm9, ymm6",
-                "vpaddd ymm1, ymm1, ymm9",
-                r"vpbroadcastd ymm8, dword ptr [{x1} + \off]",
-                r"vpmaddubsw ymm9, ymm8, ymmword ptr [{weights} + 16 * \off]",
-                "vpmaddwd ymm9, ymm9, ymm6",
-                "vpaddd ymm2, ymm2, ymm9",
-                "vpmaddubsw ymm9, ymm8, ymm7",
-                "vpmaddwd ymm9, ymm9, ymm6",
-                "vpaddd ymm3, ymm3, ymm9",
-                r"vpbroadcastd ymm8, dword ptr [{x2} + \off]",
-                r"vpmaddubsw ymm9, ymm8, ymmword ptr [{weights} + 16 * \off]",
-                "vpmaddwd ymm9, ymm9, ymm6",
-                "vpaddd ymm4, ymm4, ymm9",
-                "vpmaddubsw ymm9, ymm8, ymm7",
-                "vpmaddwd ymm9, ymm9, ymm6",
-                "vpaddd ymm5, ymm5, ymm9",
-                ".endr",
-                weights = in(reg) strip.add(g * GROUP * 16),
-                x0 = in(reg) xq0.add(g * GROUP),
-                x1 = in(reg) xq1.add(g * GROUP),
-                x2 = in(reg) xq2.add(g * GROUP),
-                in("ymm6") _mm256_set1_epi16(1),
-                inout("ymm0") i00,
-                inout("ymm1") i01,
-                inout("ymm2") i10,
-                inout("ymm3") i11,
-                inout("ymm4") i20,
-                inout("ymm5") i21,
-                out("ymm7") _,
-                out("ymm8") _,
-                out("ymm9") _,
-                options(pure, readonly, nostack, preserves_flags),
-            );
+            if g < 128 && pair[g / 32] & (1 << (g % 32)) != 0 {
+                // The mask proves vpaddw exact, so each 128-byte pair
+                // needs just one widening reduction per lane.
+                std::arch::asm!(
+                    ".irp off, 0, 8, 16, 24",
+                    r"vmovdqu ymm7, [{weights} + 16 * \off]",
+                    r"vmovdqu ymm8, [{weights} + 16 * \off + 32]",
+                    r"vmovdqu ymm9, [{weights} + 16 * \off + 64]",
+                    r"vmovdqu ymm10, [{weights} + 16 * \off + 96]",
+                    r"vpbroadcastd ymm11, dword ptr [{x0} + \off]",
+                    r"vpbroadcastd ymm12, dword ptr [{x0} + \off + 4]",
+                    "vpmaddubsw ymm13, ymm11, ymm7",
+                    "vpmaddubsw ymm14, ymm12, ymm9",
+                    "vpaddw ymm13, ymm13, ymm14",
+                    "vpmaddwd ymm13, ymm13, ymm6",
+                    "vpaddd ymm0, ymm0, ymm13",
+                    "vpmaddubsw ymm13, ymm11, ymm8",
+                    "vpmaddubsw ymm14, ymm12, ymm10",
+                    "vpaddw ymm13, ymm13, ymm14",
+                    "vpmaddwd ymm13, ymm13, ymm6",
+                    "vpaddd ymm1, ymm1, ymm13",
+                    r"vpbroadcastd ymm11, dword ptr [{x1} + \off]",
+                    r"vpbroadcastd ymm12, dword ptr [{x1} + \off + 4]",
+                    "vpmaddubsw ymm13, ymm11, ymm7",
+                    "vpmaddubsw ymm14, ymm12, ymm9",
+                    "vpaddw ymm13, ymm13, ymm14",
+                    "vpmaddwd ymm13, ymm13, ymm6",
+                    "vpaddd ymm2, ymm2, ymm13",
+                    "vpmaddubsw ymm13, ymm11, ymm8",
+                    "vpmaddubsw ymm14, ymm12, ymm10",
+                    "vpaddw ymm13, ymm13, ymm14",
+                    "vpmaddwd ymm13, ymm13, ymm6",
+                    "vpaddd ymm3, ymm3, ymm13",
+                    r"vpbroadcastd ymm11, dword ptr [{x2} + \off]",
+                    r"vpbroadcastd ymm12, dword ptr [{x2} + \off + 4]",
+                    "vpmaddubsw ymm13, ymm11, ymm7",
+                    "vpmaddubsw ymm14, ymm12, ymm9",
+                    "vpaddw ymm13, ymm13, ymm14",
+                    "vpmaddwd ymm13, ymm13, ymm6",
+                    "vpaddd ymm4, ymm4, ymm13",
+                    "vpmaddubsw ymm13, ymm11, ymm8",
+                    "vpmaddubsw ymm14, ymm12, ymm10",
+                    "vpaddw ymm13, ymm13, ymm14",
+                    "vpmaddwd ymm13, ymm13, ymm6",
+                    "vpaddd ymm5, ymm5, ymm13",
+                    ".endr",
+                    weights = in(reg) strip.add(g * GROUP * 16),
+                    x0 = in(reg) xq0.add(g * GROUP),
+                    x1 = in(reg) xq1.add(g * GROUP),
+                    x2 = in(reg) xq2.add(g * GROUP),
+                    in("ymm6") _mm256_set1_epi16(1),
+                    inout("ymm0") i00,
+                    inout("ymm1") i01,
+                    inout("ymm2") i10,
+                    inout("ymm3") i11,
+                    inout("ymm4") i20,
+                    inout("ymm5") i21,
+                    out("ymm7") _,
+                    out("ymm8") _,
+                    out("ymm9") _,
+                    out("ymm10") _,
+                    out("ymm11") _,
+                    out("ymm12") _,
+                    out("ymm13") _,
+                    out("ymm14") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            } else {
+                // Fold one weight load into maddubs to keep the ones vector in
+                // ymm6 across all 48 maddwd instructions. This uses 10 YMM
+                // registers here and leaves six for the floating accumulators.
+                std::arch::asm!(
+                    ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+                    r"vmovdqu ymm7, [{weights} + 16 * \off + 32]",
+                    r"vpbroadcastd ymm8, dword ptr [{x0} + \off]",
+                    r"vpmaddubsw ymm9, ymm8, ymmword ptr [{weights} + 16 * \off]",
+                    "vpmaddwd ymm9, ymm9, ymm6",
+                    "vpaddd ymm0, ymm0, ymm9",
+                    "vpmaddubsw ymm9, ymm8, ymm7",
+                    "vpmaddwd ymm9, ymm9, ymm6",
+                    "vpaddd ymm1, ymm1, ymm9",
+                    r"vpbroadcastd ymm8, dword ptr [{x1} + \off]",
+                    r"vpmaddubsw ymm9, ymm8, ymmword ptr [{weights} + 16 * \off]",
+                    "vpmaddwd ymm9, ymm9, ymm6",
+                    "vpaddd ymm2, ymm2, ymm9",
+                    "vpmaddubsw ymm9, ymm8, ymm7",
+                    "vpmaddwd ymm9, ymm9, ymm6",
+                    "vpaddd ymm3, ymm3, ymm9",
+                    r"vpbroadcastd ymm8, dword ptr [{x2} + \off]",
+                    r"vpmaddubsw ymm9, ymm8, ymmword ptr [{weights} + 16 * \off]",
+                    "vpmaddwd ymm9, ymm9, ymm6",
+                    "vpaddd ymm4, ymm4, ymm9",
+                    "vpmaddubsw ymm9, ymm8, ymm7",
+                    "vpmaddwd ymm9, ymm9, ymm6",
+                    "vpaddd ymm5, ymm5, ymm9",
+                    ".endr",
+                    weights = in(reg) strip.add(g * GROUP * 16),
+                    x0 = in(reg) xq0.add(g * GROUP),
+                    x1 = in(reg) xq1.add(g * GROUP),
+                    x2 = in(reg) xq2.add(g * GROUP),
+                    in("ymm6") _mm256_set1_epi16(1),
+                    inout("ymm0") i00,
+                    inout("ymm1") i01,
+                    inout("ymm2") i10,
+                    inout("ymm3") i11,
+                    inout("ymm4") i20,
+                    inout("ymm5") i21,
+                    out("ymm7") _,
+                    out("ymm8") _,
+                    out("ymm9") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            }
             let sx0 = _mm256_set1_ps(*xs0.add(g));
             f00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i00), sx0, f00);
             f01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i01), sx0, f01);
@@ -7023,6 +7167,89 @@ mod tests {
         }
         assert_eq!(q, q2);
         assert_eq!(scales, s2);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn paired_dot_checks_each_lane_and_preserves_extreme_products() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // One unsafe lane must veto the whole group, including when all
+        // other lanes are zero. Exercise both halves of every weight load.
+        for sign in [-1i8, 1] {
+            for offset in (0..GROUP * 16).step_by(128) {
+                for lane in (0..64).step_by(2) {
+                    let mut group = [0i8; GROUP * 16];
+                    let i = offset + lane;
+                    group[i] = sign * 127;
+                    group[i + 1] = sign * 127;
+                    group[i + 64] = sign * 4;
+                    assert!(unsafe { pairable_group(&group) });
+                    group[i + 65] = sign;
+                    assert!(!unsafe { pairable_group(&group) });
+                }
+            }
+        }
+        // Cross every mask word and end in a partial panel and strip.
+        let (m, k, n) = (15, 98 * GROUP, 23);
+        let mut weights = vec![0.0; k * n];
+        for g in 0..98 {
+            for col in 0..n {
+                let sign = if (col + g / 2) % 2 == 0 { 1.0 } else { -1.0 };
+                let base = (g * GROUP + (g % 4) * 8 + (g / 4 % 2) * 2) * n + col;
+                weights[base] = sign * 127.0;
+                weights[base + n] = sign * 127.0;
+                // 127 + 127 + 4 fits, but adding 5 can overflow.
+                weights[base + 4 * n] = sign * (4 + g % 2) as f32;
+            }
+        }
+        let w = Q8Matrix::from_f32(&weights, k, n);
+        for jb in 0..w.n_blocks {
+            // SAFETY: the feature check covers this whole test.
+            let mask = unsafe { w.pair_mask(jb) };
+            assert_eq!(*mask, [0x55555555, 0x55555555, 0x55555555, 1]);
+        }
+        let mut a = QuantizedRows::default();
+        a.quantize(&vec![0.0; m * k], m, k);
+        a.scales.fill(1.0);
+        a.qmax = 63;
+        for (i, row) in a.q.chunks_mut(k).enumerate() {
+            row.fill([-63, 0, 63][i % 3]);
+        }
+        let mut expected = vec![0.0; m * n];
+        let mut actual = expected.clone();
+        // SAFETY: the buffers cover every row and column.
+        unsafe {
+            matmul_q8_generic(
+                &Product {
+                    act: &a,
+                    w: &w,
+                    bias: None,
+                    rows: m,
+                    accumulate: false,
+                },
+                expected.as_mut_ptr(),
+                0..w.n_blocks,
+            );
+        }
+        shift_i8_slice(&mut a.q);
+        a.shifted = true;
+        // SAFETY: same shapes, AVX2 checked above.
+        unsafe {
+            matmul_q8_avx2(
+                &Product {
+                    act: &a,
+                    w: &w,
+                    bias: None,
+                    rows: m,
+                    accumulate: false,
+                },
+                actual.as_mut_ptr(),
+                0..w.n_blocks,
+            );
+        }
+        assert_eq!(expected, actual);
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
