@@ -245,6 +245,8 @@ struct Snapshot {
 static NEXT_WINDOW_ID: AtomicIsize = AtomicIsize::new(1);
 
 pub struct SweetContext {
+    // IBus uses the same C ABI and retains the standard bindings.
+    desktop_keys: bool,
     window_id: isize,
     session: Session,
     keymap: Keymap,
@@ -263,6 +265,7 @@ pub struct SweetContext {
 
 /// The frontend's view of a key event.
 pub enum Input {
+    Desktop(sweet_engine::session::skk::Input),
     Toggle(Option<bool>),
     Key(Key),
 }
@@ -277,6 +280,7 @@ impl SweetContext {
     /// Built-in settings, no files read.
     fn bare() -> Self {
         Self {
+            desktop_keys: false,
             window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             session: Session::new(),
             keymap: Keymap::default(),
@@ -315,33 +319,43 @@ impl SweetContext {
             mods & MOD_SHIFT != 0,
             mods & MOD_ALT != 0,
         );
-        if let Some(vk) = keysym::to_vk(sym) {
-            if self.session.numpad_passes_through(vk) {
-                return None;
-            }
-            let chord = Chord {
-                vk,
-                ctrl,
-                shift,
-                alt,
-            };
-            if let Some(action) = self.keymap.lookup_in(
-                chord,
-                self.session.is_active(),
-                self.session.is_converting(),
-            ) {
-                return Some(match action {
-                    Action::ImeToggle => Input::Toggle(None),
-                    Action::ImeOn => Input::Toggle(Some(true)),
-                    Action::ImeOff => Input::Toggle(Some(false)),
-                    Action::Key(k) => Input::Key(k),
-                });
-            }
-        }
-        if ctrl || alt {
+        let vk = keysym::to_vk(sym).unwrap_or_default();
+        if self.session.numpad_passes_through(vk) {
             return None;
         }
-        Key::typed(char::from_u32(unicode)?, shift).map(Input::Key)
+        let chord = Chord {
+            vk,
+            ctrl,
+            shift,
+            alt,
+        };
+        let action = if self.desktop_keys && self.open && !self.private_field {
+            use sweet_engine::session::skk;
+            match self
+                .session
+                .desktop_input(&self.keymap, chord, || char::from_u32(unicode))?
+            {
+                skk::Input::Standard(action) => action,
+                other => return Some(Input::Desktop(other)),
+            }
+        } else if let Some(action) = self.keymap.lookup_in(
+            chord,
+            self.session.is_active(),
+            self.session.is_converting(),
+        ) {
+            action
+        } else {
+            if ctrl || alt {
+                return None;
+            }
+            return Key::typed(char::from_u32(unicode)?, shift).map(Input::Key);
+        };
+        Some(match action {
+            Action::ImeToggle => Input::Toggle(None),
+            Action::ImeOn => Input::Toggle(Some(true)),
+            Action::ImeOff => Input::Toggle(Some(false)),
+            Action::Key(k) => Input::Key(k),
+        })
     }
 
     fn allows(&self, key: Key) -> bool {
@@ -391,6 +405,19 @@ impl SweetContext {
                 self.open = new;
                 self.snapshot();
                 return RESULT_CONSUMED | if changed { RESULT_MODE_CHANGED } else { 0 };
+            }
+            Some(Input::Desktop(input)) => {
+                let Some(conv) = converter() else { return 0 };
+                let old = self.session.alphabet();
+                self.session.handle_desktop(conv, input);
+                self.snapshot();
+                self.request_live_refinement(conv);
+                return RESULT_CONSUMED
+                    | if old != self.session.alphabet() {
+                        RESULT_MODE_CHANGED
+                    } else {
+                        0
+                    };
             }
             Some(Input::Key(k)) => k,
         };
@@ -561,7 +588,10 @@ impl SweetContext {
             self.translate(0xff08, 0x08, 0),
             None | Some(Input::Key(Key::Backspace))
         );
-        plain && self.undoable_commit().is_some() && self.session.backspace_reopens()
+        !self.session.alphabet()
+            && plain
+            && self.undoable_commit().is_some()
+            && self.session.backspace_reopens()
     }
 
     /// Backspace on such a commit, after the frontend has verified it.
@@ -997,6 +1027,58 @@ mod tests {
         c.set_private(false);
         c.process_key(0xff0d, 0x0d, 0, false);
         assert_eq!(c.snap.typed.to_str().unwrap(), "");
+    }
+
+    #[test]
+    fn desktop_keys_are_opt_in_and_preserve_activation() {
+        if use_test_dirs().is_none() {
+            return;
+        }
+        let mut c = SweetContext::new();
+        let send =
+            |c: &mut SweetContext, ch: char, mods| c.process_key(ch as u32, ch as u32, mods, false);
+        assert!(matches!(
+            c.translate(108, 108, 0),
+            Some(Input::Key(Key::Char('l')))
+        ));
+        unsafe { sweet_activate_desktop(&mut c, false) };
+        for mods in [MOD_ALT, MOD_SUPER, MOD_RELEASE] {
+            assert_eq!(send(&mut c, 'l', mods), 0);
+        }
+        for ch in ['g', 'j'] {
+            assert_eq!(send(&mut c, ch, MOD_CTRL | MOD_SHIFT), 0);
+        }
+        c.open = false;
+        assert_eq!(send(&mut c, 'l', 0), 0);
+        assert_eq!(send(&mut c, 'j', MOD_CTRL), 0);
+        c.open = true;
+        c.set_private(true);
+        assert_eq!(send(&mut c, 'j', MOD_CTRL), 0);
+        c.set_private(false);
+        let changed = RESULT_CONSUMED | RESULT_MODE_CHANGED;
+        assert_eq!(send(&mut c, 'l', 0), changed);
+        assert!(c.open && c.session.alphabet());
+        for ch in "hello worldql".chars() {
+            assert_eq!(send(&mut c, ch, 0), 0);
+        }
+        assert_eq!(send(&mut c, 'j', MOD_CTRL), changed);
+        c.session.options.live_conversion = false;
+        for ch in "watashihalLinux".chars() {
+            let mods = if ch.is_ascii_uppercase() {
+                MOD_SHIFT
+            } else {
+                0
+            };
+            assert_ne!(send(&mut c, ch, mods) & RESULT_CONSUMED, 0);
+            assert!(c.snap.commit.is_empty());
+        }
+        assert_eq!(send(&mut c, 'j', MOD_CTRL), changed);
+        for ch in "wotsukau".chars() {
+            assert_eq!(send(&mut c, ch, 0), RESULT_CONSUMED);
+        }
+        assert_eq!(c.process_key(0xff0d, 13, 0, false), RESULT_CONSUMED);
+        assert_eq!(c.snap.commit.to_str().unwrap(), "わたしはLinuxをつかう");
+        assert!(c.snap.preedit.is_empty());
     }
 
     #[test]

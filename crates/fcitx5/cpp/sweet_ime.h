@@ -72,6 +72,8 @@ void sweet_reset(SweetContext *ctx);
 void sweet_release_memory_when_idle(void);
 bool sweet_is_active(SweetContext *ctx);
 bool sweet_is_open(SweetContext *ctx);
+void sweet_activate_desktop(SweetContext *ctx, bool alphabet);
+bool sweet_is_alphabet(SweetContext *ctx);
 bool sweet_mode_indicator(SweetContext *ctx);
 void sweet_set_open(SweetContext *ctx, bool open);
 /* The private mode setting, shown and changed from the status area menu. */

@@ -35,6 +35,13 @@ impl super::Composing {
 }
 
 impl Session {
+    /// Restore only the input mode of an idle, newly activated context.
+    pub fn restore_alphabet(&mut self, alphabet: bool) {
+        if !self.is_active() {
+            self.alphabet = alphabet;
+        }
+    }
+
     pub fn alphabet(&self) -> bool {
         self.alphabet
     }
