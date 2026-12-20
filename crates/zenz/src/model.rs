@@ -63,12 +63,12 @@ impl ForwardScratch {
             self.anc_data.clear();
             self.anc_data.shrink_to(4096);
         }
-        let anc_cap = if e == 0 { 0 } else { 256 };
+        let anc_cap = 256;
         if self.anc_ranges.capacity() > anc_cap {
             self.anc_ranges.clear();
             self.anc_ranges.shrink_to(anc_cap);
         }
-        let counter_cap = if e == 0 { 0 } else { 256 };
+        let counter_cap = 256;
         if self.counters.capacity() > counter_cap {
             self.counters.clear();
             self.counters.shrink_to(counter_cap);
@@ -1235,14 +1235,12 @@ impl Model {
         };
         // Keep steady-state memory bounded after unusually large batches,
         // and release scratch buffers immediately under memory pressure.
-        if sweet_engine::system_load::state().high_memory {
-            scratch.trim(0, 0, 0);
-        } else {
+        if !sweet_engine::system_load::state().high_memory {
             scratch.trim(e, n_ff, qkv_dim.max(fc_out).max(vsz));
-        }
-        let mut slot = FORWARD_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            *slot = Some(scratch);
+            let mut slot = FORWARD_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(scratch);
+            }
         }
         let save_n = save_kv_prefix.min(t);
         if save_n > 0 && !cancelled {

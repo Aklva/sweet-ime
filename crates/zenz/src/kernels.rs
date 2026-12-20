@@ -198,11 +198,23 @@ impl Drop for BarrierAbortGuard<'_> {
 }
 
 pub(crate) fn team_threads(t: usize, e: usize) -> usize {
-    let load = sweet_engine::system_load::state();
-    if load.high_memory || t == 0 || t.saturating_mul(e).saturating_mul(e) < (1 << 18) {
+    if t == 0 || t.saturating_mul(e).saturating_mul(e) < (1 << 18) {
         return 1;
     }
-    let n = pool().current_num_threads();
+    team_limit(
+        t,
+        pool().current_num_threads(),
+        sweet_engine::system_load::state(),
+    )
+}
+
+fn team_limit(t: usize, n: usize, load: sweet_engine::system_load::LoadState) -> usize {
+    // The forward pass already runs in this pool. Workers split the same
+    // weights and scratch buffers, so memory pressure alone doesn't require
+    // serializing every projection. Still back off when CPU is busy too.
+    if load.high_memory {
+        return if load.high_cpu { 1 } else { n.min(4) };
+    }
     let cap = if t == 1 { n.min(6) } else { n };
     if load.high_cpu { cap.min(2) } else { cap }
 }
@@ -6726,6 +6738,26 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg<const PARTIAL: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_team_respects_pool_and_load_limits() {
+        use sweet_engine::system_load::LoadState;
+        for (high_cpu, high_memory, single, batch) in [
+            (false, false, 6, 8),
+            (true, false, 2, 2),
+            (false, true, 4, 4),
+            (true, true, 1, 1),
+        ] {
+            let load = LoadState {
+                high_cpu,
+                high_memory,
+            };
+            for n in 1..=8 {
+                assert_eq!(team_limit(1, n, load), n.min(single));
+                assert_eq!(team_limit(12, n, load), n.min(batch));
+            }
+        }
+    }
 
     type Kernel = unsafe fn(&Product<Q8Matrix>, *mut f32, std::ops::Range<usize>);
 
