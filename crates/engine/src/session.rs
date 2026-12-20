@@ -181,6 +181,9 @@ struct Composing {
     raw: String,
     /// Store a temporary English word verbatim in before/after.
     literal: bool,
+    /// Settled ASCII in a mixed reading is verbatim, including stranded
+    /// consonants flushed at the alphabet boundary.
+    mixed: bool,
     live: Option<LiveConversion>,
     /// `live` shows the typed keys as an English word (see `Composing::english`).
     live_english: bool,
@@ -285,7 +288,7 @@ impl Composing {
     }
 
     fn resume_romaji(&mut self) {
-        if self.composer.is_empty() {
+        if !self.mixed && self.composer.is_empty() {
             // Moving the caret flushed the composer. Let a stranded key
             // immediately before the caret combine with the next letter.
             let start = self
@@ -306,6 +309,7 @@ impl Composing {
     fn continue_shortcode(&mut self, c: char, halfwidth_symbols: bool) -> bool {
         if !self.after.is_empty()
             || !self.composer.is_empty()
+            || self.mixed
             || special::open_shortcode(&self.before).is_none()
         {
             return false;
@@ -351,7 +355,7 @@ impl Composing {
     /// `halfwidth_symbols` is off, restores the trailing `:` to `：`.
     /// Returns whether the composition changed.
     fn reopen_shortcode(&mut self, halfwidth_symbols: bool) -> bool {
-        if !self.after.is_empty() || !self.composer.is_empty() {
+        if self.mixed || !self.after.is_empty() || !self.composer.is_empty() {
             return false;
         }
         let Some(start) = special::open_shortcode(&self.before) else {
@@ -796,6 +800,10 @@ impl Session {
                     || self.comp.live_composer().pending().is_empty() =>
             {
                 live.surface.clone()
+            }
+            Some(live) if self.comp.mixed => {
+                let tail = kana.strip_prefix(&live.reading).unwrap_or_default();
+                format!("{}{tail}", live.surface)
             }
             Some(_) => conv
                 .and_then(|conv| {

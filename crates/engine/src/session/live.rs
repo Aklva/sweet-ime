@@ -144,7 +144,7 @@ impl Session {
             .comp
             .live
             .as_ref()
-            .filter(|_| !self.comp.live_english)?;
+            .filter(|_| !self.comp.live_english && !self.comp.mixed)?;
         Some((live.reading.clone(), self.left_context.clone()))
     }
 
@@ -152,7 +152,11 @@ impl Session {
     /// `n` becomes ん on confirmation, so the preview may cover less text.
     pub fn live_commit_request(&self) -> Option<(String, String)> {
         let live = self.comp.live.as_ref()?;
-        if self.conv.is_some() || self.comp.live_english || !self.options.live_conversion {
+        if self.conv.is_some()
+            || self.comp.mixed
+            || self.comp.live_english
+            || !self.options.live_conversion
+        {
             return None;
         }
         let reading = match self.comp.live_composer().pending() {
@@ -189,7 +193,7 @@ impl Session {
         let Some(live) = &mut self.comp.live else {
             return false;
         };
-        if live.reading != reading || self.comp.live_english {
+        if self.comp.mixed || live.reading != reading || self.comp.live_english {
             return false;
         }
         let refined = LiveConversion {
@@ -210,7 +214,7 @@ impl Session {
         let Some(live) = &mut self.comp.live else {
             return false;
         };
-        if live.reading != reading || self.comp.live_english {
+        if self.comp.mixed || live.reading != reading || self.comp.live_english {
             return false;
         }
         let refined = preview();
@@ -242,13 +246,14 @@ impl Session {
         }
         if c.is_empty() {
             c.literal = false;
+            c.mixed = false;
             // Deleting わ leaves the w of "wa" here. Kept, it would make the
             // keys of the next reading no longer spell it ("w" + "wr"), so a
             // later Backspace would not reopen its consonant.
             c.raw.clear();
             return;
         }
-        if c.literal || self.conv.is_some() {
+        if self.alphabet || c.literal || self.conv.is_some() {
             return;
         }
         let settled = format!("{}{}", c.before, c.composer.kana());
@@ -257,6 +262,19 @@ impl Session {
             && c.after.is_empty()
             && !settled.is_empty()
             && !is_plain_interjection(&settled);
+        if c.mixed {
+            if live {
+                let spans = Composing::literal_spans(&settled);
+                let segs =
+                    Self::convert_around_spans(conv, &settled, &spans, self.left_context.clone());
+                c.live = Some(LiveConversion {
+                    last_segment_start_byte: segs.last().map(|s| settled.len() - s.reading.len()),
+                    reading: settled,
+                    surface: segs.iter().map(|s| s.cands[0].as_str()).collect(),
+                });
+            }
+            return;
+        }
         let min_suggest_chars = if self.options.always_show_suggestions {
             1
         } else {
