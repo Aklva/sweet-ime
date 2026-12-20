@@ -1,7 +1,7 @@
 //! Virtual-key -> engine key translation through the user's key map.
 
-use sweet_engine::Key;
 use sweet_engine::keymap::{Action, Chord, Keymap};
+use sweet_engine::{Key, Session, session::skk};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardState, ToUnicode, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
@@ -18,6 +18,7 @@ pub enum Toggle {
 pub enum Input {
     Toggle(Toggle),
     Key(Key),
+    Desktop(skk::Input),
 }
 
 fn down(vk: u16) -> bool {
@@ -59,33 +60,28 @@ pub fn action_input(action: Action) -> Input {
     }
 }
 
-/// Translates a key-down event. `composing`: whether a composition is in
-/// progress (selects state-specific bindings). Returns `None` for keys the
-/// IME does not handle.
 /// Whether `vk` is Backspace with no modifier held.
 pub fn plain_backspace(vk: u32, lparam: isize) -> bool {
     vk == 0x08 && !down(VK_CONTROL.0) && !down(VK_SHIFT.0) && !alt_down(lparam)
 }
 
-pub fn translate(
-    keymap: &Keymap,
-    vk: u32,
-    lparam: isize,
-    composing: bool,
-    converting: bool,
-) -> Option<Input> {
+pub fn translate(keymap: &Keymap, vk: u32, lparam: isize, session: &Session) -> Option<Input> {
     let chord = Chord {
         vk: vk as u16,
         ctrl: down(VK_CONTROL.0),
         shift: down(VK_SHIFT.0),
         alt: alt_down(lparam),
     };
-    if let Some(action) = keymap.lookup_in(chord, composing, converting) {
-        return Some(action_input(action));
-    }
-    if chord.ctrl || chord.alt {
+    if down(0x5B) || down(0x5C) {
         return None;
     }
+    match session.desktop_input(keymap, chord, || character(vk, lparam))? {
+        skk::Input::Standard(action) => Some(action_input(action)),
+        other => Some(Input::Desktop(other)),
+    }
+}
+
+fn character(vk: u32, lparam: isize) -> Option<char> {
     let mut state = [0u8; 256];
     unsafe { GetKeyboardState(&mut state).ok()? };
     let scan = ((lparam >> 16) & 0xff) as u32;
@@ -95,7 +91,7 @@ pub fn translate(
     if n != 1 {
         return None;
     }
-    Key::typed(char::from_u32(buf[0] as u32)?, chord.shift).map(Input::Key)
+    char::from_u32(buf[0] as u32)
 }
 
 #[cfg(test)]
@@ -119,7 +115,7 @@ mod tests {
         let alt_context = 1 << 29;
         for vk in [0xC0, 0x19, 0xF3, 0xF4] {
             assert!(matches!(
-                translate(&map, vk, alt_context, false, false),
+                translate(&map, vk, alt_context, &Session::new()),
                 Some(Input::Toggle(Toggle::Toggle))
             ));
         }

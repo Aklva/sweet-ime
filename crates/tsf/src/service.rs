@@ -589,6 +589,7 @@ impl TextService_Impl {
             };
             let old_ctx = std::mem::replace(&mut st.focus_ctx, ctx.clone());
             st.private_gate = false;
+            st.tested_key = None;
             st.field_cache.clear_document();
             st.session.set_left_context("");
             (std::mem::take(&mut st.focus_sinks), old_ctx)
@@ -745,7 +746,7 @@ impl TextService_Impl {
         }
         let open = if applied { open } else { self.is_open() };
         if let Some(b) = button {
-            b.set_open(open);
+            b.set_open(self.shows_kana(open));
         }
     }
 
@@ -832,6 +833,10 @@ impl TextService_Impl {
         }
     }
 
+    fn shows_kana(&self, open: bool) -> bool {
+        open && self.st.try_borrow().is_ok_and(|st| !st.session.alphabet())
+    }
+
     /// Shows "あ" / "A" at the caret of the focused document.
     fn show_mode_indicator(&self, open: bool) {
         let enabled = self
@@ -840,7 +845,7 @@ impl TextService_Impl {
             .is_ok_and(|st| st.session.options.mode_indicator);
         crate::debug_log!("mode badge: open={open} enabled={enabled}");
         if enabled {
-            self.show_badge(if open { "あ" } else { "A" });
+            self.show_badge(if self.shows_kana(open) { "あ" } else { "A" });
         }
     }
 
@@ -1088,14 +1093,9 @@ impl TextService_Impl {
         if st.app_off || st.session.numpad_passes_through(vk as u16) {
             return None;
         }
-        let input = keys::translate(
-            &st.keymap,
-            vk,
-            lparam,
-            st.session.is_active(),
-            st.session.is_converting(),
-        );
+        let input = keys::translate(&st.keymap, vk, lparam, &st.session);
         if matches!(input, None | Some(Input::Key(sweet_engine::Key::Backspace)))
+            && !st.session.alphabet()
             && keys::plain_backspace(vk, lparam)
             && st.session.backspace_reopens()
         {
@@ -1152,6 +1152,37 @@ impl TextService_Impl {
         let key = match input {
             Input::Toggle(t) => {
                 self.handle_toggle(pic.as_ref(), t);
+                return Ok(BOOL(1));
+            }
+            Input::Desktop(action) => {
+                if !self.is_open() {
+                    return Ok(BOOL(0));
+                }
+                let Some(conv) = crate::converter() else {
+                    return Ok(BOOL(0));
+                };
+                let ctx = pic.ok()?.clone();
+                self.track_context(&ctx);
+                let (active, changed) = {
+                    let mut st = self.st.borrow_mut();
+                    let active = st.session.is_active();
+                    let old = st.session.alphabet();
+                    st.session.handle_desktop(conv, action);
+                    (active, old != st.session.alphabet())
+                };
+                if active {
+                    if let Err(e) = self.update(&ctx, None) {
+                        crate::debug_log!("update after desktop key: {e}");
+                    }
+                    self.request_live_refinement();
+                }
+                if changed {
+                    let button = self.st.borrow().mode_button.clone();
+                    if let Some(b) = button {
+                        b.set_open(self.shows_kana(true));
+                    }
+                    self.show_mode_indicator(true);
+                }
                 return Ok(BOOL(1));
             }
             Input::Key(key) => key,
@@ -1735,7 +1766,7 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
             if hot_swap {
                 // Replacing an older core: keep the user's input mode.
                 if let Some(b) = self.st.borrow().mode_button.clone() {
-                    b.set_open(self.is_open());
+                    b.set_open(self.shows_kana(self.is_open()));
                 }
             } else {
                 // Hiragana, unless this application starts in direct input.
@@ -1805,7 +1836,7 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                 st.mode_button.clone()
             });
             if let Some(b) = button {
-                b.set_open(open);
+                b.set_open(self.shows_kana(open));
             }
             self.show_mode_indicator(open);
             Ok(())
@@ -1849,6 +1880,12 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                         cached = Some((vk, lp, input));
                         true
                     }
+                    Some(input @ Input::Desktop(_))
+                        if self.is_open() && crate::converter().is_some() =>
+                    {
+                        cached = Some((vk, lp, input));
+                        true
+                    }
                     Some(input @ Input::Key(k)) if self.allows_key(k) => {
                         cached = Some((vk, lp, input));
                         true
@@ -1878,6 +1915,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             let wants = match self.modifier_input(pic.as_ref(), vk, false) {
                 Some(Input::Toggle(_)) => true,
                 Some(Input::Key(key)) => self.allows_key(key),
+                Some(Input::Desktop(_)) => false,
                 None => false,
             };
             if !wants {

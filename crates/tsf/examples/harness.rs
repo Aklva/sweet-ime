@@ -1561,6 +1561,44 @@ fn main() -> Result<()> {
         h.key(0x1B);
         h.key(0x1B);
 
+        let ctrl = |vk| {
+            with_ctrl(true);
+            let eaten = h.key(vk);
+            with_ctrl(false);
+            eaten
+        };
+        h.clear();
+        assert!(ctrl(0x4A));
+        assert!(!ctrl(0x47));
+        let l = windows::Win32::Foundation::WPARAM(0x4C);
+        let lp = windows::Win32::Foundation::LPARAM(1);
+        for _ in 0..2 {
+            assert!(h.sink.OnTestKeyDown(&h.ctx, l, lp)?.as_bool());
+        }
+        assert!(h.sink.OnKeyDown(&h.ctx, l, lp)?.as_bool());
+        for vk in [0x4C, 0x51, 0x20, 0x08, 0x0D, 0x2E] {
+            assert!(!h.key(vk));
+        }
+        assert!(ctrl(0x4A));
+        h.type_str("ka");
+        // A host may dispatch directly without testing the key first.
+        assert!(h.sink.OnKeyDown(&h.ctx, l, lp)?.as_bool());
+        h.type_str("linux");
+        assert!(h.key(0x20));
+        h.type_str("ql");
+        check("mixed preedit", h.text(), "かlinux ql", &mut fails);
+        assert!(ctrl(0x4A));
+        assert!(h.key(0x0D));
+        check("mixed commit", h.text(), "かlinux ql", &mut fails);
+        h.clear();
+        h.type_str("kanaq");
+        check("q katakana", h.text(), "カナ", &mut fails);
+        assert!(ctrl(0x47));
+        check("Ctrl+G reading", h.text(), "かな", &mut fails);
+        assert!(ctrl(0x47));
+        check("Ctrl+G cancel", h.text(), "", &mut fails);
+        assert!(!ctrl(0x47));
+
         // 6b. Ctrl+Backspace right after a commit goes back to the reading.
         h.clear();
         h.type_str("kyou");
