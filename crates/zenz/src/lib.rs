@@ -216,7 +216,7 @@ impl Zenz {
             }
         } else {
             (
-                Model::load(path)?,
+                Model::load_for_inference(path)?,
                 std::fs::read_to_string(path.join("vocab.json"))?,
                 std::fs::read_to_string(path.join("merges.txt"))?,
             )
