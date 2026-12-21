@@ -560,7 +560,7 @@ fn correct_with_typed(
     let mut min_gains = Vec::with_capacity(capacity);
     for (spec, kana, slip) in &mut variants {
         let prior = if indexed {
-            search::prior(&raw_chars, *spec, *slip)
+            search::prior(&raw_chars, *spec)
         } else {
             0
         };

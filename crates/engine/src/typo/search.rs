@@ -4,7 +4,7 @@ include!(concat!(env!("OUT_DIR"), "/typo_index.rs"));
 
 /// Change in log likelihood around an edit. Unchanged bigrams cancel.
 /// Only a small prior: a common spelling must not override lattice evidence.
-pub(super) fn prior(keys: &[char], edit: EditSpec, slip: super::Slip) -> i32 {
+pub(super) fn prior(keys: &[char], edit: EditSpec) -> i32 {
     let key = |ch: char| {
         if ch.is_ascii_lowercase() {
             ch as usize - 'a' as usize
@@ -25,22 +25,7 @@ pub(super) fn prior(keys: &[char], edit: EditSpec, slip: super::Slip) -> i32 {
         total + i32::from(WEIGHTS[prev][right])
     };
     let diff = score(&keys[edit.i..edit.tail_start]) - score(&edit.edit[..edit.edit_len as usize]);
-    // A stray key next to the preceding or following key is more
-    // plausible than an arbitrary deletion that shortens a valid word.
-    let physical = if slip == super::Slip::Extra {
-        let hit = keys[edit.i];
-        if [edit.i.wrapping_sub(1), edit.tail_start]
-            .into_iter()
-            .any(|j| keys.get(j).is_some_and(|&k| neighbours(k).contains(hit)))
-        {
-            super::EDIT_PENALTY + 450 - slip.penalty()
-        } else {
-            super::EDIT_PENALTY + 1550 - slip.penalty()
-        }
-    } else {
-        0
-    };
-    physical + (diff * 2).clamp(-220, 220)
+    (diff * 2).clamp(-220, 220)
 }
 
 fn one_edit(a: &str, b: &str) -> bool {
