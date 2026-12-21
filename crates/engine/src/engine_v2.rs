@@ -1,11 +1,12 @@
-//! Experimental conversion policy. Selected once so cached paths cannot
-//! cross between engines. No probing hardware on the keystroke hot path.
+//! Conversion policy, v2 by default. `SWEET_ENGINE=v1` selects the
+//! previous policy. Selected once so cached paths cannot cross between
+//! engines. No probing hardware on the keystroke hot path.
 use crate::system_load::LoadState;
 use std::sync::OnceLock;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("SWEET_ENGINE").as_deref() == Ok("v2"))
+    *ENABLED.get_or_init(|| std::env::var("SWEET_ENGINE").as_deref() != Ok("v1"))
 }
 
 fn slots(threads: usize, load: LoadState, base: usize) -> usize {
