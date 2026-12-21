@@ -32,8 +32,14 @@ final class Prefs {
     static final String KEY_HEIGHT_DP = "key_height_dp";
     /** Row height in dp of the 12-key flick pages. */
     static final String FLICK_KEY_HEIGHT_DP = "flick_key_height_dp";
+    /** Keep the total keyboard height constant across layouts and pages (#395). */
+    static final String FIXED_HEIGHT = "fixed_keyboard_height";
+    /** Total keyboard height in dp when {@link #FIXED_HEIGHT} is enabled. */
+    static final String TOTAL_HEIGHT_DP = "total_keyboard_height_dp";
     static final int MIN_KEY_HEIGHT_DP = 40;
     static final int MAX_KEY_HEIGHT_DP = 96;
+    static final int MIN_TOTAL_HEIGHT_DP = MIN_KEY_HEIGHT_DP * 4 + 8;
+    static final int MAX_TOTAL_HEIGHT_DP = MAX_KEY_HEIGHT_DP * 4 + 8;
     static final String PUNCTUATION_WIDTH = "punctuation_width";
     /** 0 system, 1 light, 2 dark. */
     static final String THEME = "theme";
@@ -66,6 +72,15 @@ final class Prefs {
 
     static int flickKeyHeightDp(Context c) {
         return clampKeyHeight(number(c, FLICK_KEY_HEIGHT_DP, legacyKeyHeightDp(c)));
+    }
+
+    static boolean fixedHeight(Context c) {
+        return flag(c, FIXED_HEIGHT, false);
+    }
+
+    static int totalHeightDp(Context c) {
+        int def = flickKeyHeightDp(c) * 4 + 8;
+        return Math.max(MIN_TOTAL_HEIGHT_DP, Math.min(MAX_TOTAL_HEIGHT_DP, number(c, TOTAL_HEIGHT_DP, def)));
     }
 
     private static int clampKeyHeight(int dp) {

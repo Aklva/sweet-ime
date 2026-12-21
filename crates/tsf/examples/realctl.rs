@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IClassFactory,
 };
@@ -21,40 +21,8 @@ const CLSID_SWEET_IME: GUID = GUID::from_u128(0x7e1d3c2a_5b8f_4c1e_9a3d_2f6b8c4e
 type GetClassObject =
     unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
 
-fn pump_for(ms: u64) {
-    let t = std::time::Instant::now();
-    unsafe {
-        loop {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if t.elapsed().as_millis() as u64 >= ms {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-}
-
-fn badge() -> Option<(bool, RECT)> {
-    let pid = std::process::id();
-    let mut after: Option<HWND> = None;
-    unsafe {
-        loop {
-            let h = FindWindowExW(None, after, w!("SweetImeModeIndicator"), None).ok()?;
-            let mut p = 0;
-            GetWindowThreadProcessId(h, Some(&mut p));
-            if p == pid {
-                let mut rc = RECT::default();
-                let _ = GetWindowRect(h, &mut rc);
-                return Some((IsWindowVisible(h).as_bool(), rc));
-            }
-            after = Some(h);
-        }
-    }
-}
+mod control;
+use control::{badge, pump_for};
 
 fn main() -> Result<()> {
     let kind = std::env::args().nth(1).unwrap_or_else(|| "edit".into());

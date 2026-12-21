@@ -960,11 +960,26 @@ impl App {
                 setting_row(
                     ui,
                     "入力した文字を表示",
-                    "「こんにちは」の近くに、打ったローマ字（konnnitiha）を表示します。",
+                    "変換中の文字の近くに、打ったローマ字（konnnitiha）やひらがな読み（こんにちは）を表示します。",
                     |ui| {
                         changed |= toggle(ui, &mut self.opts.show_typed_input).changed();
                     },
                 );
+                if self.opts.show_typed_input {
+                    setting_divider(ui);
+                    setting_row(
+                        ui,
+                        "表示する文字",
+                        "ひらがな読みにすると、Backspace で消える単位がそのまま分かります。",
+                        |ui| {
+                            let options =
+                                sweet_engine::TypedInputStyle::ALL.map(|s| (s, s.label()));
+                            changed |=
+                                sweet_ui::segmented(ui, &mut self.opts.typed_input_style, &options)
+                                    .changed();
+                        },
+                    );
+                }
                 setting_divider(ui);
                 setting_row(
                     ui,

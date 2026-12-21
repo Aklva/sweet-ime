@@ -1,7 +1,7 @@
 //! Hugging Face safetensors and the packed SWZ model format.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -168,7 +168,29 @@ pub(super) fn checked_config(cfg: &Config) -> io::Result<()> {
     Ok(())
 }
 
-type TensorMap = HashMap<String, (Vec<usize>, Vec<f32>)>;
+#[derive(Clone, Copy)]
+enum Dtype {
+    F32,
+    F16,
+    BF16,
+}
+
+struct TensorReader {
+    file: std::fs::File,
+    tensors: HashMap<String, (Dtype, R, usize)>,
+    buffer: Vec<u8>,
+}
+
+fn matrix_shape(cfg: &Config, idx: usize) -> Option<(usize, usize)> {
+    let e = cfg.n_embd;
+    match idx {
+        2 => Some((e, cfg.qkv_dim())),
+        4 => Some((e, e)),
+        8 => Some((e, cfg.fc_out_dim())),
+        10 => Some((cfg.n_ff, e)),
+        _ => None,
+    }
+}
 
 fn tensor_range(value: &serde_json::Value) -> Option<R> {
     let [start, end] = value.as_array()?.as_slice() else {
@@ -181,88 +203,130 @@ fn tensor_range(value: &serde_json::Value) -> Option<R> {
     (start <= end).then_some(start..end)
 }
 
-fn load_tensors(path: &Path) -> io::Result<TensorMap> {
-    let data = std::fs::read(path)?;
-    if data.len() < 8 {
-        return Err(invalid("safetensors too small"));
-    }
-    let n = size_at(&data, 0)?;
-    let header: serde_json::Value =
-        serde_json::from_slice(section(&data, 8, n)?).map_err(|e| invalid(e.to_string()))?;
-    let body = &data[8 + n..];
-    let mut tensors = Vec::new();
-    for (name, info) in header.as_object().ok_or_else(|| invalid("bad header"))? {
-        if name == "__metadata__" {
-            continue;
+impl TensorReader {
+    fn open(path: &Path) -> io::Result<Self> {
+        let mut file = std::fs::File::open(path)?;
+        let len = model_size(file.metadata()?.len())?;
+        let mut prefix = [0u8; 8];
+        file.read_exact(&mut prefix)?;
+        let n = size_at(&prefix, 0)?;
+        let body = n
+            .checked_add(8)
+            .filter(|&offset| offset <= len)
+            .ok_or_else(|| invalid("truncated safetensors header"))?;
+        let mut header_bytes = Vec::new();
+        file.by_ref()
+            .take(n as u64)
+            .read_to_end(&mut header_bytes)?;
+        if header_bytes.len() != n {
+            return Err(invalid("truncated safetensors header"));
         }
-        let dtype = info["dtype"].as_str().unwrap_or("");
-        let elem_size = match dtype {
-            "F32" => 4usize,
-            "BF16" | "F16" => 2usize,
-            other => return Err(invalid(format!("unsupported dtype {other}"))),
-        };
-        let shape_arr = info["shape"]
-            .as_array()
-            .ok_or_else(|| invalid("bad shape"))?;
-        let mut shape = Vec::with_capacity(shape_arr.len());
-        let mut expected_elems = 1usize;
-        for v in shape_arr {
-            let dim = v
-                .as_u64()
-                .and_then(|d| usize::try_from(d).ok())
+        let header: serde_json::Value =
+            serde_json::from_slice(&header_bytes).map_err(|e| invalid(e.to_string()))?;
+        let mut tensors = Vec::new();
+        for (name, info) in header.as_object().ok_or_else(|| invalid("bad header"))? {
+            if name == "__metadata__" {
+                continue;
+            }
+            let dtype = info["dtype"].as_str().unwrap_or("");
+            let (dtype, elem_size) = match dtype {
+                "F32" => (Dtype::F32, 4usize),
+                "BF16" => (Dtype::BF16, 2usize),
+                "F16" => (Dtype::F16, 2usize),
+                other => return Err(invalid(format!("unsupported dtype {other}"))),
+            };
+            let shape_arr = info["shape"]
+                .as_array()
                 .ok_or_else(|| invalid("bad shape"))?;
-            expected_elems = expected_elems
-                .checked_mul(dim)
-                .ok_or_else(|| invalid("shape overflow"))?;
-            shape.push(dim);
+            let mut expected_elems = 1usize;
+            for v in shape_arr {
+                let dim = v
+                    .as_u64()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .ok_or_else(|| invalid("bad shape"))?;
+                expected_elems = expected_elems
+                    .checked_mul(dim)
+                    .ok_or_else(|| invalid("shape overflow"))?;
+            }
+            let range =
+                tensor_range(&info["data_offsets"]).ok_or_else(|| invalid("bad offsets"))?;
+            if range.end > len - body {
+                return Err(invalid("tensor out of range"));
+            }
+            let expected_bytes = product(expected_elems, elem_size)?;
+            if range.len() != expected_bytes {
+                return Err(invalid(format!("tensor {name} byte size mismatch")));
+            }
+            tensors.push((
+                name,
+                dtype,
+                expected_elems,
+                body + range.start..body + range.end,
+            ));
         }
-        let range = tensor_range(&info["data_offsets"]).ok_or_else(|| invalid("bad offsets"))?;
-        if body.get(range.clone()).is_none() {
-            return Err(invalid("tensor out of range"));
+        // Overlapping tensors would let a small file expand into many copies.
+        // Check every range before decoding any of them.
+        let mut ranges: Vec<(usize, usize)> = tensors
+            .iter()
+            .map(|(_, _, _, r)| (r.start, r.end))
+            .collect();
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(invalid("overlapping tensors"));
         }
-        let expected_bytes = product(expected_elems, elem_size)?;
-        if range.len() != expected_bytes {
-            return Err(invalid(format!("tensor {name} byte size mismatch")));
+        let tensors = tensors
+            .into_iter()
+            .map(|(name, dtype, count, range)| (name.clone(), (dtype, range, count)))
+            .collect();
+        Ok(Self {
+            file,
+            tensors,
+            buffer: vec![0; 64 * 1024],
+        })
+    }
+
+    fn append(&mut self, name: &str, size: usize, data: &mut Vec<f32>) -> io::Result<R> {
+        let (dtype, range, count) = self
+            .tensors
+            .remove(&format!("transformer.{name}"))
+            .or_else(|| self.tensors.remove(name))
+            .ok_or_else(|| invalid(format!("missing tensor {name}")))?;
+        if count != size {
+            return Err(invalid(format!("invalid tensor {name} size")));
         }
-        tensors.push((name, dtype, shape, range));
+        self.file.seek(SeekFrom::Start(range.start as u64))?;
+        let start = data.len();
+        data.try_reserve(size)
+            .map_err(|_| invalid("tensor allocation failed"))?;
+        let mut remaining = range.len();
+        while remaining > 0 {
+            let take = remaining.min(self.buffer.len());
+            let raw = &mut self.buffer[..take];
+            self.file.read_exact(raw)?;
+            match dtype {
+                Dtype::F32 => data.extend(
+                    raw.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&b| f32::from_le_bytes(b)),
+                ),
+                Dtype::BF16 => data.extend(
+                    raw.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)),
+                ),
+                Dtype::F16 => data.extend(
+                    raw.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| f16_to_f32(u16::from_le_bytes(b))),
+                ),
+            }
+            remaining -= take;
+        }
+        Ok(start..data.len())
     }
-    // Overlapping tensors would let a small file expand into many copies.
-    // Check every range before decoding any of them.
-    let mut ranges: Vec<(usize, usize)> = tensors
-        .iter()
-        .map(|(_, _, _, r)| (r.start, r.end))
-        .collect();
-    ranges.sort_unstable();
-    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Err(invalid("overlapping tensors"));
-    }
-    let mut out = HashMap::new();
-    for (name, dtype, shape, range) in tensors {
-        let raw = &body[range];
-        let vals: Vec<f32> = match dtype {
-            "F32" => raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| f32::from_le_bytes(b))
-                .collect(),
-            "BF16" => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&[b0, b1]| f32::from_bits((u16::from_le_bytes([b0, b1]) as u32) << 16))
-                .collect(),
-            "F16" => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&[b0, b1]| f16_to_f32(u16::from_le_bytes([b0, b1])))
-                .collect(),
-            other => return Err(invalid(format!("unsupported dtype {other}"))),
-        };
-        out.insert(name.clone(), (shape, vals));
-    }
-    Ok(out)
 }
 
 pub(crate) fn f16_to_f32(h: u16) -> f32 {
@@ -309,7 +373,14 @@ pub(super) fn layer_from(r: &[R]) -> Layer {
 
 impl Model {
     pub fn load(dir: impl AsRef<Path>) -> io::Result<Self> {
-        let dir = dir.as_ref();
+        Self::load_directory(dir.as_ref(), true)
+    }
+
+    pub(crate) fn load_for_inference(dir: &Path) -> io::Result<Self> {
+        Self::load_directory(dir, false)
+    }
+
+    fn load_directory(dir: &Path, keep_f32: bool) -> io::Result<Self> {
         let cfg_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)
                 .map_err(|e| invalid(e.to_string()))?;
@@ -340,43 +411,57 @@ impl Model {
         let layer_sizes = layer_sizes(&cfg)?;
         let (v, e) = (cfg.vocab_size, cfg.n_embd);
         let embed = product(v, e)?;
-        let mut t = load_tensors(&dir.join("model.safetensors"))?;
-        let mut data: Vec<f32> = Vec::new();
-        let mut take = |name: &str, size: usize| -> io::Result<R> {
-            let v = t
-                .remove(&format!("transformer.{name}"))
-                .or_else(|| t.remove(name))
-                .map(|(_, v)| v)
-                .ok_or_else(|| invalid(format!("missing tensor {name}")))?;
-            if v.len() != size {
-                return Err(invalid(format!("invalid tensor {name} size")));
+        let mut tensors = TensorReader::open(&dir.join("model.safetensors"))?;
+        let mut data = Vec::new();
+        // Only the packer needs the original matrices. At inference, reuse
+        // one temporary allocation for the transpose and each layer matrix.
+        let mut temp = Vec::new();
+        let mut quantized = Vec::new();
+        let mut take = |name: &str, size: usize, shape: Option<(usize, usize)>| -> io::Result<R> {
+            if !keep_f32 && let Some((k, n)) = shape {
+                temp.clear();
+                tensors.append(name, size, &mut temp)?;
+                quantized.push(Q8Matrix::from_f32(&temp, k, n));
+                return Ok(0..0);
             }
-            let start = data.len();
-            data.extend_from_slice(&v);
-            // keep every tensor 16-float (64-byte) aligned
-            data.resize(data.len().div_ceil(16) * 16, 0.0);
-            Ok(start..start + v.len())
+            let range = tensors.append(name, size, &mut data)?;
+            if keep_f32 {
+                data.resize(data.len().next_multiple_of(16), 0.0);
+            }
+            Ok(range)
         };
-        let wte = take("wte.weight", embed)?;
-        let wpe = take("wpe.weight", product(cfg.n_positions, e)?)?;
+        let wte = take("wte.weight", embed, None)?;
+        let wpe = take("wpe.weight", product(cfg.n_positions, e)?, None)?;
         let mut layers = Vec::new();
         for i in 0..cfg.n_layer {
             let mut r: Vec<R> = Vec::new();
-            for (n, size) in LAYER_TENSORS.into_iter().zip(layer_sizes) {
-                r.push(take(&format!("h.{i}.{n}"), size)?);
+            for (idx, (n, size)) in LAYER_TENSORS.into_iter().zip(layer_sizes).enumerate() {
+                r.push(take(&format!("h.{i}.{n}"), size, matrix_shape(&cfg, idx))?);
             }
             layers.push(layer_from(&r));
         }
-        let lnf_w = take("ln_f.weight", e)?;
-        let lnf_b = take("ln_f.bias", e)?;
-        let start = data.len();
-        data.resize(start + embed, 0.0);
+        let lnf_w = take("ln_f.weight", e, None)?;
+        let lnf_b = take("ln_f.bias", e, None)?;
+        let (source, dest) = if keep_f32 {
+            let start = data.len();
+            data.resize(start + embed, 0.0);
+            data.split_at_mut(start)
+        } else {
+            temp.resize(embed, 0.0);
+            (data.as_mut_slice(), temp.as_mut_slice())
+        };
         for r in 0..v {
             for c in 0..e {
-                data[start + c * v + r] = data[wte.start + r * e + c];
+                dest[c * v + r] = source[wte.start + r * e + c];
             }
         }
-        let wte_t = start..start + embed;
+        let (wte_t, q8) = if keep_f32 {
+            (data.len() - embed..data.len(), None)
+        } else {
+            quantized.insert(0, Q8Matrix::from_f32(&temp, e, v));
+            data.shrink_to_fit();
+            (0..0, Some(quantized))
+        };
         Ok(Self::build_q8(
             ModelParts {
                 cfg,
@@ -388,7 +473,7 @@ impl Model {
                 lnf_w,
                 lnf_b,
             },
-            None,
+            q8,
         ))
     }
 
@@ -1005,8 +1090,6 @@ impl Model {
         let lnf_w = r("lnf_w", e)?;
         let lnf_b = r("lnf_b", if arch == Arch::Gpt2 { e } else { 0 })?;
 
-        let qkv_dim = cfg.qkv_dim();
-        let fc_out = cfg.fc_out_dim();
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let mut weights = Vec::with_capacity(1 + cfg.n_layer * 4);
         weights.push(wte_t_w);
@@ -1014,13 +1097,7 @@ impl Model {
             let mut rs: Vec<R> = Vec::with_capacity(12);
             for (idx, (t, size)) in LAYER_TENSORS.iter().zip(layer_sizes).enumerate() {
                 let name = format!("h.{i}.{t}");
-                let shape_2d = match idx {
-                    2 => Some((e, qkv_dim)),
-                    4 => Some((e, e)),
-                    8 => Some((e, fc_out)),
-                    10 => Some((cfg.n_ff, e)),
-                    _ => None,
-                };
+                let shape_2d = matrix_shape(&cfg, idx);
                 if let Some((k, out_n)) = shape_2d {
                     if let Some(mat) = parse_q(&name, k, out_n)? {
                         weights.push(mat);
@@ -1060,6 +1137,80 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::{Model, SWZ_MAGIC, f16_to_f32};
+
+    #[test]
+    fn streamed_directory_matches_full_weights_and_rejects_overlap() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("sweet-zenz-stream-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        let file = dir.join("model.safetensors");
+        let cfg = serde_json::json!({
+            "n_embd": 64, "n_head": 2, "n_layer": 1, "n_positions": 32, "vocab_size": 259
+        });
+        fs::write(&config, cfg.to_string()).unwrap();
+        let mut header = serde_json::json!({});
+        let mut body = Vec::new();
+        // Deliberately use a different file order from the model, and cross
+        // a 64 KiB read boundary in the token embeddings.
+        let mut add = |name: &str, count: usize, dtype: &str| {
+            let start = body.len();
+            for i in 0..count {
+                let value = (i % 17) as f32 / 16.0;
+                match dtype {
+                    "F32" => body.extend(value.to_le_bytes()),
+                    "BF16" => body.extend(((value.to_bits() >> 16) as u16).to_le_bytes()),
+                    "F16" => body.extend((0x3400u16 + (i % 17) as u16).to_le_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+            header[name] = serde_json::json!({
+                "shape": [count], "dtype": dtype, "data_offsets": [start, body.len()]
+            });
+        };
+        add("ln_f.bias", 64, "F16");
+        add("ln_f.weight", 64, "BF16");
+        add("wpe.weight", 32 * 64, "BF16");
+        add("transformer.wte.weight", 259 * 64, "F32");
+        let sizes = [
+            64,
+            64,
+            64 * 192,
+            192,
+            64 * 64,
+            64,
+            64,
+            64,
+            64 * 256,
+            256,
+            256 * 64,
+            64,
+        ];
+        for (name, count) in super::LAYER_TENSORS.into_iter().zip(sizes) {
+            add(&format!("h.0.{name}"), count, "F32");
+        }
+        let write = |header: &serde_json::Value| {
+            let json = header.to_string();
+            let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(json.as_bytes());
+            bytes.extend(&body);
+            fs::write(&file, bytes).unwrap();
+        };
+        write(&header);
+        let full = Model::load(&dir).unwrap();
+        let streamed = Model::load_for_inference(&dir).unwrap();
+        assert!(streamed.store.data().len() < full.store.data().len());
+        assert_eq!(streamed.store.data()[streamed.lnf_b.start], 0.25);
+        assert_eq!(streamed.store.data()[streamed.lnf_w.start + 1], 0.0625);
+        let run = |m: &Model| m.forward(&[1, 258, 42], &mut m.new_cache(), true);
+        assert_eq!(run(&full), run(&streamed));
+        header["extra"] = header["wpe.weight"].clone();
+        write(&header);
+        assert!(Model::load_for_inference(&dir).is_err());
+        fs::remove_file(file).unwrap();
+        fs::remove_file(config).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn rejects_a_zero_layer_config() {

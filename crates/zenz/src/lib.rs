@@ -41,7 +41,17 @@ enum CachedGreedy {
     Exited { prefix: Vec<u32>, prefix_score: f32 },
 }
 
+// Keep one bounded result with its KV state. Generation replaces both so a
+// hit always has the corresponding greedy trace and draft scores available.
+struct ScoreSnapshot {
+    candidates: Vec<Vec<u32>>,
+    mode: (bool, bool, bool),
+    scores: Vec<f32>,
+    offset: f32,
+}
+
 struct PrefixCache {
+    snapshot: Option<ScoreSnapshot>,
     tokens: Vec<u32>,
     /// Number of leading tokens in `tokens` that belong to the prompt itself
     /// (up to and including `OUTPUT_TAG`). Any trailing tokens in `tokens` are
@@ -141,6 +151,9 @@ struct DraftDecode<'a> {
     /// Alternative first tokens with the score each needs to stay in.
     alt_branches: Option<&'a [(usize, u32, f32)]>,
     gen_floor_margin: Option<f32>,
+    /// Speculate `alt_drafts[0]` alongside `draft_ids` in Pass 1 when they
+    /// diverge early (e.g., carried greedy output from the previous keystroke).
+    prefer_alt0: bool,
 }
 
 /// What a draft decode produced.
@@ -203,7 +216,7 @@ impl Zenz {
             }
         } else {
             (
-                Model::load(path)?,
+                Model::load_for_inference(path)?,
                 std::fs::read_to_string(path.join("vocab.json"))?,
                 std::fs::read_to_string(path.join("merges.txt"))?,
             )
@@ -492,6 +505,7 @@ impl Zenz {
             max_chars,
             alt_branches,
             gen_floor_margin,
+            prefer_alt0,
         } = *options;
         let eos = self.tokenizer.eos;
         let cached = self
@@ -670,6 +684,233 @@ impl Zenz {
                 (fn_tok, fn_lp, cont, cont_lp, done)
             } else if let Some((t, lp)) = cached_first {
                 (t, lp, t, lp, false)
+            } else if prefer_alt0
+                && track_score
+                && !draft_ids.is_empty()
+                && !alt_drafts.is_empty()
+                && max_tokens > 1
+                && {
+                    let s_len = draft_ids.len().min(max_tokens);
+                    let a_len = alt_drafts[0].len().min(max_tokens);
+                    let lcp = draft_ids[..s_len]
+                        .iter()
+                        .zip(&alt_drafts[0][..a_len])
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    a_len >= 2
+                        && lcp < s_len.saturating_sub(2)
+                        && !draft_ids[..s_len].contains(&eos)
+                        && !alt_drafts[0][..a_len].contains(&eos)
+                }
+            {
+                let spec_draft = &draft_ids[..draft_ids.len().min(max_tokens)];
+                let spec_alt0 = &alt_drafts[0][..alt_drafts[0].len().min(max_tokens)];
+                let tail_p = ids.len() - reuse;
+                let n_d = spec_draft.len();
+                let n_a = spec_alt0.len();
+                let lcp = spec_draft
+                    .iter()
+                    .zip(spec_alt0)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let mut nodes = Vec::with_capacity(tail_p + n_a + (n_d - lcp));
+                let mut parents = Vec::with_capacity(tail_p + n_a + (n_d - lcp));
+                nodes.extend_from_slice(&ids[reuse..]);
+                parents.extend((0..tail_p).map(|i| i.checked_sub(1)));
+                for &tok in spec_alt0 {
+                    parents.push(Some(nodes.len() - 1));
+                    nodes.push(tok);
+                }
+                for (offset, &tok) in spec_draft[lcp..].iter().enumerate() {
+                    let par = if offset == 0 {
+                        tail_p - 1 + lcp
+                    } else {
+                        nodes.len() - 1
+                    };
+                    parents.push(Some(par));
+                    nodes.push(tok);
+                }
+                let save_kv_prefix = tail_p + n_a;
+                let draft_base = tail_p + n_a;
+                let draft_pred_node = |pos: usize| -> usize {
+                    if pos <= lcp {
+                        tail_p - 1 + pos
+                    } else {
+                        draft_base + (pos - lcp - 1)
+                    }
+                };
+                let logits_from = tail_p - 1;
+                let (
+                    fn_tok,
+                    fn_lp,
+                    kept,
+                    spec_score,
+                    spec_eos,
+                    cont,
+                    cont_lp,
+                    full_draft_lp,
+                    pass1_survives,
+                ) = self.model.forward_tree_caching_with(
+                    &nodes,
+                    &parents,
+                    &mut cache,
+                    save_kv_prefix,
+                    logits_from,
+                    |rows| {
+                        let row_at = |node_idx: usize| -> &[f32] {
+                            let r = node_idx - logits_from;
+                            &rows[r * v..(r + 1) * v]
+                        };
+                        let (first_tok, first_mx, first_ls) = greedy_with_norm(row_at(tail_p - 1));
+                        let first_lp = -first_ls;
+                        let mut norms = if alt_branches.is_some() {
+                            let mut nv = Vec::with_capacity(n_d + 1);
+                            nv.push((first_mx, first_ls));
+                            nv
+                        } else {
+                            Vec::new()
+                        };
+                        let mut sc = 0.0f32;
+                        let mut mismatch: Option<(usize, f32, u32, f32, f32, f32)> = None;
+                        if first_tok != spec_alt0[0] {
+                            mismatch = Some((0, 0.0, first_tok, first_lp, first_mx, first_ls));
+                        } else {
+                            sc = first_lp;
+                            for (i, &token) in spec_alt0.iter().enumerate().skip(1) {
+                                let row = row_at(tail_p - 1 + i);
+                                let (predicted, mx, ls) = greedy_with_norm(row);
+                                if !norms.is_empty() && i <= lcp {
+                                    norms.push((mx, ls));
+                                }
+                                let lp = -ls;
+                                if predicted != token {
+                                    mismatch = Some((i, sc, predicted, lp, mx, ls));
+                                    break;
+                                }
+                                sc += lp;
+                            }
+                        }
+                        let matched_alt = mismatch.map_or(n_a, |(i, _, _, _, _, _)| i);
+                        let (end_tok, _end_mx, end_ls) = if mismatch.is_none() && n_a < max_tokens {
+                            let (t, mx, ls) = greedy_with_norm(row_at(tail_p - 1 + n_a));
+                            (Some(t), mx, ls)
+                        } else {
+                            (None, 0.0, 0.0)
+                        };
+                        // Score full `spec_draft` using either shared trunk norms (`<= lcp`) or its branch (`> lcp`).
+                        let (full_draft_lp, surv_vec) = {
+                            if !norms.is_empty() {
+                                while norms.len() <= n_d {
+                                    let pos = norms.len();
+                                    let pn = draft_pred_node(pos);
+                                    if pos == matched_alt
+                                        && pos <= lcp
+                                        && let Some((_, _, _, _, mx, ls)) = mismatch
+                                    {
+                                        norms.push((mx, ls));
+                                    } else {
+                                        norms.push(model::log_normalizer(row_at(pn)));
+                                    }
+                                }
+                                let mut cum = Vec::with_capacity(n_d + 1);
+                                cum.push(0.0f32);
+                                for j in 0..n_d {
+                                    let pn = draft_pred_node(j);
+                                    let (mx, ls) = norms[j];
+                                    let prev = cum[j];
+                                    cum.push(prev + (row_at(pn)[spec_draft[j] as usize] - mx - ls));
+                                }
+                                let (emx, els) = norms[n_d];
+                                let dsc = cum[n_d]
+                                    + (row_at(draft_pred_node(n_d))[eos as usize] - emx - els);
+                                let surv = alt_branches.map(|branches| {
+                                    branches
+                                        .iter()
+                                        .map(|&(b_lcp, btok, req_lb)| {
+                                            if b_lcp > n_d {
+                                                return (true, 0.0);
+                                            }
+                                            let pn = draft_pred_node(b_lcp);
+                                            let row = row_at(pn);
+                                            let (mx, ls) = norms[b_lcp];
+                                            let ub = cum[b_lcp] + (row[btok as usize] - mx - ls);
+                                            let base =
+                                                spec_draft.get(b_lcp).copied().unwrap_or(eos);
+                                            let gain = row[btok as usize] - row[base as usize];
+                                            (ub >= dsc + req_lb - 0.03, gain)
+                                        })
+                                        .collect::<Vec<_>>()
+                                });
+                                (Some(dsc), surv)
+                            } else {
+                                let mut dsc = 0.0f32;
+                                for j in 0..n_d {
+                                    let pn = draft_pred_node(j);
+                                    dsc += model::log_prob(row_at(pn), spec_draft[j] as usize);
+                                }
+                                dsc += model::log_prob(row_at(draft_pred_node(n_d)), eos as usize);
+                                (Some(dsc), None)
+                            }
+                        };
+                        if let Some((i, msc, predicted, lp, _, _)) = mismatch {
+                            (
+                                first_tok,
+                                first_lp,
+                                i,
+                                msc,
+                                false,
+                                predicted,
+                                lp,
+                                full_draft_lp,
+                                surv_vec,
+                            )
+                        } else if n_a == max_tokens {
+                            (
+                                first_tok,
+                                first_lp,
+                                n_a,
+                                sc,
+                                false,
+                                eos,
+                                0.0,
+                                full_draft_lp,
+                                surv_vec,
+                            )
+                        } else {
+                            (
+                                first_tok,
+                                first_lp,
+                                n_a,
+                                sc,
+                                false,
+                                end_tok.unwrap_or(eos),
+                                -end_ls,
+                                full_draft_lp,
+                                surv_vec,
+                            )
+                        }
+                    },
+                );
+                if n_d == draft_ids.len() && full_draft_lp.is_some() {
+                    draft_score = full_draft_lp;
+                }
+                if pass1_survives.is_some() {
+                    alt_survives = pass1_survives;
+                }
+                total_score += spec_score;
+                let done = spec_eos || spec_alt0[..kept].contains(&eos);
+                if spec_eos {
+                    hit_eos = true;
+                }
+                for &t in &spec_alt0[..kept] {
+                    if t != eos {
+                        out.push(t);
+                        out_chars += tok_chars(t);
+                    }
+                }
+                cache.truncate(ids.len() + kept);
+                at = kept;
+                (fn_tok, fn_lp, cont, cont_lp, done)
             } else if !draft_ids.is_empty() && max_tokens > 1 {
                 // Fuse the uncached prompt tail (including `OUTPUT_TAG`) and the
                 // draft tokens into a single forward pass: this eliminates a
@@ -942,8 +1183,12 @@ impl Zenz {
                 all_drafts.push((alt.as_slice(), build_offs(alt)));
             }
         }
-        let mut cur_di = 0usize;
-        let mut char_drift: isize = 0;
+        let (mut cur_di, mut char_drift) =
+            if prefer_alt0 && !all_drafts.is_empty() && all_drafts.len() > 1 && at > 0 {
+                (1usize, 0isize)
+            } else {
+                (0usize, 0isize)
+            };
         let draft_has_long_ascii = !all_drafts.is_empty()
             && max_chars.is_some()
             && !draft_ids.is_empty()
@@ -1188,6 +1433,7 @@ impl Zenz {
             cached_tokens.extend_from_slice(&out[..keep_out]);
             *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
                 tokens: cached_tokens,
+                snapshot: None,
                 prompt_len: prompt_cache_len,
                 kv: cache,
                 next_greedy: (track_score && initial_prefix.is_none())
@@ -1352,11 +1598,22 @@ impl Zenz {
         } else {
             p - 1
         };
-        let cached = self
-            .prefix_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let mode = (relative, check_greedy, export_scores);
+        let cached = {
+            let mut slot = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = slot.as_ref()
+                && entry.prompt_len == prompt_len
+                && entry.tokens == ids
+                && let Some(last) = &entry.snapshot
+                && last.mode == mode
+                && last.candidates == toks
+                && !sweet_engine::cancel::is_cancelled()
+                && !sweet_engine::system_load::state().high_memory
+            {
+                return (last.scores.clone(), last.offset);
+            }
+            slot.take()
+        };
         let (mut cache, reuse) = match cached {
             Some(mut entry) => {
                 let common = entry
@@ -1530,7 +1787,17 @@ impl Zenz {
             cache.truncate(cached_len);
             cache.trim_excess(self.model.cfg.kv_dim());
             let has_full_prompt = cached_len >= prompt_len;
+            let snapshot = (cached_len == p
+                && toks.len() <= 32
+                && toks.iter().map(Vec::len).sum::<usize>() <= 1024)
+                .then(|| ScoreSnapshot {
+                    candidates: toks.to_vec(),
+                    mode,
+                    scores: scores.clone(),
+                    offset: shared_lp,
+                });
             *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
+                snapshot,
                 tokens: ids[..cached_len].to_vec(),
                 prompt_len,
                 kv: cache,
@@ -1584,6 +1851,8 @@ pub struct ZenzReranker {
     pub generate_spelled_margin: f32,
     /// Longest reading (in characters) for which the model generates.
     pub generate_max_chars: usize,
+    /// Last greedy generation `(reading, tokens)` for speculative carryover across keystrokes.
+    last_generated: std::sync::Mutex<Option<(String, Vec<u32>)>>,
 }
 
 impl ZenzReranker {
@@ -1613,6 +1882,7 @@ impl ZenzReranker {
             generate_margin_long,
             generate_spelled_margin,
             generate_max_chars: 120,
+            last_generated: std::sync::Mutex::new(None),
         }
     }
 
@@ -1710,11 +1980,11 @@ impl ZenzReranker {
         // Fallback scoring after `fast_decide` already tested the greedy path,
         // so a tighter trie budget caps tail latency without losing top options.
         let (trie_min_chars, min_keep, max_trie_nodes, low_branch) = if allow_check_greedy {
-            (32usize, 6usize, 180usize, 8usize)
+            (4usize, 4usize, 22usize, 2usize)
         } else {
-            (24usize, 5usize, 96usize, 6usize)
+            (4usize, 3usize, 18usize, 1usize)
         };
-        if reading_chars >= trie_min_chars && eligible.len() > min_keep {
+        if repeated.is_none() && reading_chars >= trie_min_chars && eligible.len() > min_keep {
             let shared_prefix = cand_toks[0]
                 .iter()
                 .enumerate()
@@ -1742,7 +2012,9 @@ impl ZenzReranker {
                     }
                 }
                 let current_nodes = next_node - 1;
-                if idx < min_keep || added <= low_branch || current_nodes + added <= max_trie_nodes
+                if idx < min_keep
+                    || current_nodes + added <= max_trie_nodes
+                    || (added <= low_branch && current_nodes + added <= max_trie_nodes + 6)
                 {
                     let mut cur = 0u32;
                     for &tok in &toks[shared_prefix..] {
@@ -1822,6 +2094,17 @@ impl ZenzReranker {
                     effective_override += ((bf0 - bf_best) as f32 * 2.0).min(6.0);
                 }
             }
+        }
+        if best != 0
+            && cand_toks[best] != cand_toks[0]
+            && ranks[best] > ranks[0]
+            && cand_toks[best].len() >= 2
+        {
+            *self
+                .last_generated
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some((reading.to_owned(), cand_toks[best].clone()));
         }
         if best != 0 && ranks[best] < ranks[0] + effective_override {
             return Some(eligible[0]);
@@ -2099,6 +2382,38 @@ fn preserves_delimiters(reading: &str, generated: &str) -> bool {
     true
 }
 
+/// Extends a carried greedy token sequence from an earlier prefix by splicing
+/// any matching suffix tokens from the current lattice draft.
+fn extend_draft_from_prev(prev: &[u32], draft: &[u32]) -> Vec<u32> {
+    if prev.len() >= 2 {
+        let min_p = prev.len().saturating_sub(5).max(1);
+        for p in (min_p..prev.len()).rev() {
+            let min_q = p.saturating_sub(3).max(1);
+            for q in min_q..draft.len() {
+                if draft[q - 1] == prev[p - 1] && draft[q] == prev[p] && q + 1 < draft.len() {
+                    let mut out = Vec::with_capacity(p + 1 + (draft.len() - q - 1));
+                    out.extend_from_slice(&prev[..=p]);
+                    out.extend_from_slice(&draft[q + 1..]);
+                    return out;
+                }
+            }
+        }
+    }
+    let min_p = prev.len().saturating_sub(4);
+    for p in (min_p..prev.len()).rev() {
+        let min_q = p.saturating_sub(3);
+        for q in min_q..draft.len() {
+            if draft[q] == prev[p] && q + 1 < draft.len() {
+                let mut out = Vec::with_capacity(p + 1 + (draft.len() - q - 1));
+                out.extend_from_slice(&prev[..=p]);
+                out.extend_from_slice(&draft[q + 1..]);
+                return out;
+            }
+        }
+    }
+    prev.to_vec()
+}
+
 fn is_protected_word(w: &sweet_engine::Word) -> bool {
     protected_spellings().contains(&(w.reading.as_str(), w.surface.as_str()))
         || sweet_engine::english::is_spelling(&w.reading, &w.surface)
@@ -2118,6 +2433,10 @@ impl sweet_engine::Reranker for ZenzReranker {
     }
 
     fn release_memory(&self) {
+        *self
+            .last_generated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.zenz.release_memory();
     }
 
@@ -2157,6 +2476,10 @@ impl sweet_engine::Reranker for ZenzReranker {
         cands: &[sweet_engine::Conversion],
     ) -> Option<usize> {
         self.choose_inner(reading, left_context, cands, false)
+    }
+
+    fn may_generate(&self, reading: &str) -> bool {
+        (self.generate_min_chars..=self.generate_max_chars).contains(&reading.chars().count())
     }
 
     fn generate(
@@ -2538,6 +2861,23 @@ impl sweet_engine::Reranker for ZenzReranker {
                 alt_drafts.push(v);
             }
         }
+        let mut has_carried_draft = false;
+        if let Some((prev_reading, prev_ids)) = self
+            .last_generated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(r, ids)| {
+                !ids.is_empty()
+                    && reading.starts_with(r.as_str())
+                    && ids.as_slice() != draft_ids.as_slice()
+            })
+        {
+            let _ = prev_reading;
+            let extended = extend_draft_from_prev(prev_ids, &draft_ids);
+            alt_drafts.insert(0, extended);
+            has_carried_draft = true;
+        }
         let prune_margin = if req_alt.is_infinite() {
             req_gen
         } else {
@@ -2560,11 +2900,18 @@ impl sweet_engine::Reranker for ZenzReranker {
                 max_chars: Some(reading_chars + 2),
                 alt_branches: (!alt_branches.is_empty()).then_some(alt_branches.as_slice()),
                 gen_floor_margin: Some(req_gen),
+                prefer_alt0: has_carried_draft,
                 ..DraftDecode::default()
             },
         );
         if sweet_engine::cancel::is_cancelled() {
             return None;
+        }
+        if pruned.is_none() && raw_ids.len() >= 2 && raw_ids != draft_ids {
+            *self
+                .last_generated
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((reading.to_owned(), raw_ids.clone()));
         }
         if let Some(score) = draft_score {
             sweet_engine::rerank_scores::record(|| [(best_surface.clone(), score)]);
@@ -2918,6 +3265,31 @@ mod tests {
         let want = fresh.score_candidates(&p2, &c2, true);
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert!((g - w).abs() < 1e-3, "cand {i}: cached={g} vs fresh={w}");
+        }
+    }
+
+    #[test]
+    fn repeated_scores_preserve_candidate_order_and_scoring_mode() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(z) = Zenz::load(path) else { return };
+        let prompt = Zenz::prompt("きょうははしをわたる", "先ほどから");
+        let mut candidates = ["今日は橋を渡る", "今日は箸を渡る"].map(str::to_owned);
+        let first = z.score(&prompt, &candidates);
+        assert_eq!(first, z.score(&prompt, &candidates));
+        candidates.reverse();
+        let reversed = z.score(&prompt, &candidates);
+        for (a, b) in first.iter().rev().zip(&reversed) {
+            assert!((a - b).abs() < 1e-3);
+        }
+        let relative = z.score_candidates_opt(&prompt, &candidates, true, true);
+        z.release_memory();
+        assert!(z.prefix_cache.lock().unwrap().is_none());
+        let fresh = z.score_candidates_opt(&prompt, &candidates, true, true);
+        for (a, b) in relative.iter().zip(&fresh) {
+            assert!((a - b).abs() < 1e-3);
         }
     }
 

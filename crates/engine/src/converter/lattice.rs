@@ -14,6 +14,7 @@ mod convert;
 mod cube;
 mod incremental;
 mod phrases;
+mod suffix;
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +25,14 @@ const NONE: u32 = u32::MAX;
 
 thread_local! {
     static VITERBI_SCRATCH: RefCell<ViterbiScratch> = RefCell::new(ViterbiScratch::new(0));
+}
+
+pub(super) fn release_scratch() {
+    VITERBI_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            *scratch = ViterbiScratch::new(0);
+        }
+    });
 }
 
 fn with_viterbi_scratch<T>(f: impl FnOnce(&mut ViterbiScratch) -> T) -> T {
@@ -345,19 +354,25 @@ impl CostPrefix {
         if self.offsets.len() != self.text.len() + 2 {
             return 0;
         }
+        let a = self.text.as_bytes();
+        let b = text.as_bytes();
+        let cap = a.len().min(b.len()).min(self.kana_prefix_len);
         let mut shared = 0;
-        for (a, b) in self.text.chars().zip(text.chars()) {
-            if a != b {
-                break;
-            }
-            shared += a.len_utf8();
+        while shared < cap && a[shared] == b[shared] {
+            shared += 1;
+        }
+        while shared > 0 && !self.text.is_char_boundary(shared) {
+            shared -= 1;
         }
         // A run of other characters is one node up to the next kana, so it
         // may reach past the shared part. Restrict reuse to the leading
         // all-kana prefix so neither string can have a non-kana run crossing
         // `shared`.
-        if shared == 0 || shared > self.kana_prefix_len {
+        if shared == 0 {
             return 0;
+        }
+        if self.extras.is_empty() && extras.is_empty() {
+            return shared;
         }
         scratch.clear();
         scratch.extend(
@@ -382,6 +397,7 @@ struct ViterbiScratch {
     cost_predecessors: Vec<(u16, i32)>,
     successors: Vec<u16>,
     cost_lattice: CostLattice,
+    suffix: suffix::Suffix,
     live_cache: incremental::LivePrefixCache,
     lat_nodes: Vec<Node<'static>>,
     lat_end_head: Vec<u32>,
@@ -404,6 +420,7 @@ impl ViterbiScratch {
             cost_predecessors: Vec::new(),
             successors: Vec::new(),
             cost_lattice: CostLattice::default(),
+            suffix: suffix::Suffix::default(),
             live_cache: incremental::LivePrefixCache::default(),
             lat_nodes: Vec::new(),
             lat_end_head: Vec::new(),
@@ -465,9 +482,15 @@ impl ViterbiScratch {
     }
 
     fn prepare(&mut self, pos_count: usize, span: usize) -> u32 {
+        if self.outgoing.len() < pos_count {
+            self.outgoing.resize(pos_count, (u32::MAX, 0));
+        }
+        self.prepare_incoming(pos_count, span)
+    }
+
+    fn prepare_incoming(&mut self, pos_count: usize, span: usize) -> u32 {
         if self.incoming.len() < pos_count {
             self.incoming.resize(pos_count, (u32::MAX, i32::MAX, NONE));
-            self.outgoing.resize(pos_count, (u32::MAX, 0));
         }
         let span_u32 = u32::try_from(span).unwrap_or(u32::MAX);
         if self

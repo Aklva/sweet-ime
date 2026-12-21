@@ -113,6 +113,11 @@ impl UserHistory {
         self.entries.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn is_configured(&self) -> bool {
+        self.path.is_some() || self.legacy.is_some() || !self.entries.is_empty()
+    }
+
     fn file_mtime(path: &Path) -> Option<SystemTime> {
         std::fs::metadata(path).and_then(|m| m.modified()).ok()
     }
@@ -476,6 +481,9 @@ impl UserHistory {
 
     /// Learned entries whose reading strictly extends `prefix`, most recent first.
     pub fn predictive(&self, prefix: &str) -> Vec<(&str, &Learned)> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
         let mut v: Vec<(&str, &Learned)> = self
             .entries
             .range::<str, _>((

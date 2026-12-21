@@ -82,17 +82,20 @@ pub(super) type IncrementalResult = (Vec<Word>, i32, Vec<(usize, usize)>);
 
 #[derive(Clone, Copy)]
 struct CachedNode {
-    start: u32,
-    end: u32,
+    start: u16,
+    end: u16,
     lid: u16,
     rid: u16,
     wcost: i32,
     best: i32,
     best_prev: u32,
     /// Exact tie-break key monotonically equivalent to full `build_for_search` node id.
-    order: u64,
+    order: u32,
     surf_off: u32,
     surf_len: u16,
+    // Dictionary offsets are valid only while dict_id matches. Other
+    // surfaces (extras, unknowns and counter variants) live in surf_buf.
+    in_dictionary: bool,
     origin: Option<Origin>,
 }
 
@@ -130,15 +133,13 @@ pub(super) struct LivePrefixCache {
     /// Deduplicated predecessor frontier `(rid, best_cost, best_node_id, best_order)`
     /// ending at each byte position `pos` (`preds[offsets[pos]..offsets[pos + 1]]`).
     preds_offsets: Vec<u32>,
-    preds: Vec<(u16, i32, u32, u64)>,
+    preds: Vec<(u16, i32, u32, u32)>,
     extras: Vec<CachedExtraKey>,
     // Reusable per-step scratch buffers for incremental scoring.
-    new_begin_head: Vec<u32>,
-    new_begin_next: Vec<u32>,
     new_end_head: Vec<u32>,
-    new_end_next: Vec<u32>,
+    // Nodes sharing a start and end (homophones) form one contiguous run.
+    end_runs: Vec<(u32, u32, u32)>,
     cur_extras: Vec<CachedExtraKey>,
-    step_preds: Vec<(u16, i32, u32, u64)>,
 }
 
 impl LivePrefixCache {
@@ -168,7 +169,7 @@ impl LivePrefixCache {
     }
 
     #[inline]
-    fn preds_at(&self, pos: usize) -> &[(u16, i32, u32, u64)] {
+    fn preds_at(&self, pos: usize) -> &[(u16, i32, u32, u32)] {
         let s = self.preds_offsets[pos] as usize;
         let e = self.preds_offsets[pos + 1] as usize;
         &self.preds[s..e]
@@ -189,7 +190,7 @@ impl LivePrefixCache {
         lid: u16,
         rid: u16,
         wcost: i32,
-        order: u64,
+        order: u32,
         surface_bytes: &[u8],
         origin: Option<Origin>,
     ) -> u32 {
@@ -199,8 +200,8 @@ impl LivePrefixCache {
         self.surf_buf
             .extend_from_slice(&surface_bytes[..surf_len as usize]);
         self.nodes.push(CachedNode {
-            start: start as u32,
-            end: end as u32,
+            start: start as u16,
+            end: end as u16,
             lid,
             rid,
             wcost,
@@ -209,25 +210,30 @@ impl LivePrefixCache {
             order,
             surf_off,
             surf_len,
+            in_dictionary: false,
             origin,
         });
         id
     }
 }
 
+// Ties only compare nodes ending at the same boundary. The 512-byte
+// input limit leaves room for a 16-bit entry index, an unknown-word
+// marker and a high bit separating extra words from dictionary entries.
+const _: () = assert!(MAX_CACHED_TEXT_BYTES < (1 << 14));
 #[inline]
-fn dict_order(start: usize, end: usize, entry_idx: usize) -> u64 {
-    ((start as u64) << 36) | ((end as u64) << 16) | (entry_idx as u64 & 0xffff)
+fn dict_order(start: usize, entry_idx: usize) -> u32 {
+    ((start as u32) << 17) | (entry_idx as u32 & 0xffff)
 }
 
 #[inline]
-fn unk_order(start: usize) -> u64 {
-    ((start as u64) << 36) | 0x000f_ffff_ffff
+fn unk_order(start: usize) -> u32 {
+    ((start as u32) << 17) | 0x10000
 }
 
 #[inline]
-fn extra_order(idx: usize) -> u64 {
-    (1u64 << 63) | (idx as u64)
+fn extra_order(idx: usize) -> u32 {
+    (1u32 << 31) | idx as u32
 }
 
 #[inline]
@@ -310,7 +316,8 @@ impl Converter {
         left_context: &str,
         min_step_cost: Option<i32>,
     ) -> Option<IncrementalResult> {
-        if text.is_empty() || text.len() > MAX_CACHED_TEXT_BYTES {
+        if text.is_empty() || text.len() > MAX_CACHED_TEXT_BYTES || extras.len() > i32::MAX as usize
+        {
             return None;
         }
         let bos_state = self.context_bos_state(left_context);
@@ -545,6 +552,7 @@ impl Converter {
                 order: 0,
                 surf_off: 0,
                 surf_len: 0,
+                in_dictionary: false,
                 origin: None,
             });
             cache.node_watermarks.push((1, 0));
@@ -562,8 +570,17 @@ impl Converter {
             cache.ordered_by_end = false;
         }
 
+        if safe == 0 {
+            let estimate = (added_chars * 16).min(1024);
+            cache.nodes.reserve(estimate);
+            cache.preds.reserve(estimate / 2);
+            cache.preds_offsets.reserve(len);
+        }
         cache.stops.resize(len, 0);
 
+        // Only identical spans and both POS IDs are interchangeable. A
+        // collision just leaves more edges for Viterbi to evaluate.
+        let mut cheapest = [0usize; 128];
         let mut seen_counters: Vec<(usize, &'static str)> = Vec::new();
         let mut pos = 0usize;
         while pos < len {
@@ -596,7 +613,7 @@ impl Converter {
                         lid,
                         rid,
                         wcost,
-                        dict_order(pos, e, 0),
+                        dict_order(pos, 0),
                         &text.as_bytes()[pos..e],
                         None,
                     );
@@ -729,16 +746,46 @@ impl Converter {
                             }
                         }
                         let end = pos + l;
-                        cache.push_node(
-                            pos,
-                            end,
-                            e.lid,
-                            e.rid,
+                        // Only the winning path needs the spelling. Avoid
+                        // copying every homophone into the scratch buffer.
+                        let node = CachedNode {
+                            start: pos as u16,
+                            end: end as u16,
+                            lid: e.lid,
+                            rid: e.rid,
                             wcost,
-                            dict_order(pos, end, entry_idx),
-                            e.surface_bytes(),
-                            None,
-                        );
+                            best: i32::MAX,
+                            best_prev: NONE,
+                            order: dict_order(pos, entry_idx),
+                            surf_off: e.surface_offset,
+                            surf_len: e.surface_len() as u16,
+                            in_dictionary: true,
+                            origin: None,
+                        };
+                        // Compare adjusted costs only. Preserve non-positive
+                        // edges for saturation ties and still emit counters
+                        // even when their original spelling is dominated.
+                        if wcost > 0 {
+                            let slot = &mut cheapest
+                                [((e.lid as usize * 31) ^ (e.rid as usize * 7 + l)) & 127];
+                            let old = &mut cache.nodes[*slot];
+                            if old.start == node.start
+                                && old.end == node.end
+                                && old.lid == node.lid
+                                && old.rid == node.rid
+                            {
+                                if wcost < old.wcost
+                                    || (wcost == old.wcost && node.order > old.order)
+                                {
+                                    *old = node;
+                                }
+                            } else {
+                                *slot = cache.nodes.len();
+                                cache.nodes.push(node);
+                            }
+                        } else {
+                            cache.nodes.push(node);
+                        }
                         entry_idx += 1;
                         if emit_arabic_counters
                             && (6..=9).contains(&e.surface_len())
@@ -754,7 +801,7 @@ impl Converter {
                                 e.lid,
                                 e.rid,
                                 i32::from(e.cost) + super::super::extras::NUMBER_ARABIC_EXTRA,
-                                dict_order(pos, end, entry_idx),
+                                dict_order(pos, entry_idx),
                                 arabic.as_bytes(),
                                 Some(Origin::Number),
                             );
@@ -779,6 +826,7 @@ impl Converter {
             pos += cl;
         }
 
+        let extra_start = cache.nodes.len();
         // Append extras with `end > safe`.
         let cur_extras_len = cache.cur_extras.len();
         for idx in 0..cur_extras_len {
@@ -796,8 +844,8 @@ impl Converter {
                     .surf_buf
                     .extend_from_slice(&surf_bytes[..surf_len as usize]);
                 cache.nodes.push(CachedNode {
-                    start: start as u32,
-                    end: end as u32,
+                    start: start as u16,
+                    end: end as u16,
                     lid,
                     rid,
                     wcost,
@@ -806,6 +854,7 @@ impl Converter {
                     order: extra_order(idx),
                     surf_off,
                     surf_len,
+                    in_dictionary: false,
                     origin: Some(origin),
                 });
                 if end < len {
@@ -814,73 +863,94 @@ impl Converter {
             }
         }
 
-        // Build lightweight linked lists over ONLY the newly added nodes.
-        let new_count = cache.nodes.len() - new_nodes_start;
-        cache.new_begin_head.clear();
-        cache.new_begin_head.resize(len + 1, NONE);
+        // Dictionary nodes are already ordered by start. Merge this run with
+        // the much smaller run of extras as we sweep left to right. Node IDs
+        // are assigned before scoring, and ties use the original order key.
+        cache.nodes[extra_start..].sort_unstable_by_key(|n| (n.start, n.order));
+        let mut dict_cursor = new_nodes_start;
+        let mut extra_cursor = extra_start;
+        // Index a whole run at a time instead of linking each homophone.
         cache.new_end_head.clear();
         cache.new_end_head.resize(len + 1, NONE);
-        cache.new_begin_next.clear();
-        cache.new_begin_next.reserve(new_count);
-        cache.new_end_next.clear();
-        cache.new_end_next.reserve(new_count);
-
+        cache.end_runs.clear();
+        cache.end_runs.reserve(added_chars * 4);
         let mut min_new_start = len;
-        for local in 0..new_count {
-            let id = (new_nodes_start + local) as u32;
-            let nd = &cache.nodes[id as usize];
-            let s = nd.start as usize;
-            let e = nd.end as usize;
-            min_new_start = min_new_start.min(s);
-            cache.new_begin_next.push(cache.new_begin_head[s]);
-            cache.new_begin_head[s] = local as u32;
-            cache.new_end_next.push(cache.new_end_head[e]);
-            cache.new_end_head[e] = local as u32;
+        let mut first = new_nodes_start;
+        while first < cache.nodes.len() {
+            let node = &cache.nodes[first];
+            min_new_start = min_new_start.min(node.start as usize);
+            let end = node.end as usize;
+            let mut limit = first + 1;
+            while limit < cache.nodes.len() && cache.nodes[limit].end == node.end {
+                min_new_start = min_new_start.min(cache.nodes[limit].start as usize);
+                limit += 1;
+            }
+            let head = &mut cache.new_end_head[end];
+            cache.end_runs.push((first as u32, limit as u32, *head));
+            *head = (cache.end_runs.len() - 1) as u32;
+            first = limit;
         }
 
         // Run incremental Viterbi from `min_new_start`..=len.
         // For `pos <= safe`, `cache.preds_at(pos)` is ALREADY computed and reused!
-        let first_tag = scratch.prepare(self.dict.pos_count(), len + 1);
+        // Deduplication finishes before successor scoring starts. Share one
+        // POS table, with distinct tags so the two passes cannot alias.
+        let first_tag = scratch.prepare_incoming(self.dict.pos_count(), 2 * (len + 1));
         let ViterbiScratch {
             incoming,
-            outgoing,
             successors,
             ..
         } = scratch;
 
         // Ensure `preds_offsets` covers positions `safe + 1 ..= len`.
         for pos in min_new_start..=len {
-            let tag = first_tag + pos as u32;
+            let pred_tag = first_tag + 2 * pos as u32;
+            let tag = pred_tag + 1;
             if pos > safe {
                 // Collect deduplicated predecessor frontier ending at `pos`.
-                cache.step_preds.clear();
                 let mut local = cache.new_end_head[pos];
                 while local != NONE {
-                    let id = (new_nodes_start + local as usize) as u32;
-                    let prev = &cache.nodes[id as usize];
-                    if prev.best != i32::MAX {
-                        let entry = &mut outgoing[prev.rid as usize];
-                        if entry.0 == tag {
-                            let pred = &mut cache.step_preds[entry.1 as usize];
-                            if prev.best < pred.1 || (prev.best == pred.1 && prev.order > pred.3) {
-                                pred.1 = prev.best;
-                                pred.2 = id;
-                                pred.3 = prev.order;
+                    let (begin, end, next) = cache.end_runs[local as usize];
+                    for id in (begin..end).rev() {
+                        let prev = &cache.nodes[id as usize];
+                        if prev.best != i32::MAX {
+                            let entry = &mut incoming[prev.rid as usize];
+                            if entry.0 == pred_tag {
+                                let pred = &mut cache.preds[entry.2 as usize];
+                                if prev.best < pred.1
+                                    || (prev.best == pred.1 && prev.order > pred.3)
+                                {
+                                    pred.1 = prev.best;
+                                    pred.2 = id;
+                                    pred.3 = prev.order;
+                                }
+                            } else {
+                                *entry = (pred_tag, 0, cache.preds.len() as u32);
+                                cache.preds.push((prev.rid, prev.best, id, prev.order));
                             }
-                        } else {
-                            *entry = (tag, cache.step_preds.len() as u32);
-                            cache.step_preds.push((prev.rid, prev.best, id, prev.order));
                         }
                     }
-                    local = cache.new_end_next[local as usize];
+                    local = next;
                 }
-                cache.preds.extend_from_slice(&cache.step_preds);
+
                 cache.preds_offsets.push(cache.preds.len() as u32);
             }
 
-            if pos == len || cache.new_begin_head[pos] == NONE {
+            let dict_begin = dict_cursor;
+            let extra_begin = extra_cursor;
+            while dict_cursor < extra_start && cache.nodes[dict_cursor].start as usize == pos {
+                dict_cursor += 1;
+            }
+            while extra_cursor < cache.nodes.len()
+                && cache.nodes[extra_cursor].start as usize == pos
+            {
+                extra_cursor += 1;
+            }
+            if dict_begin == dict_cursor && extra_begin == extra_cursor {
                 continue;
             }
+            let starts = dict_begin..dict_cursor;
+            let extra_starts = extra_begin..extra_cursor;
             let p_start = cache.preds_offsets[pos] as usize;
             let p_end = cache.preds_offsets[pos + 1] as usize;
             if p_start == p_end {
@@ -891,10 +961,11 @@ impl Converter {
             if let &[(rid, cost, prev_id, _)] = preds
                 && let Some(row) = self.dict.connection_row_le(rid)
             {
-                let mut local = cache.new_begin_head[pos];
-                while local != NONE {
-                    let id = new_nodes_start + local as usize;
-                    let node = &mut cache.nodes[id];
+                let (dict, extras) = cache.nodes.split_at_mut(extra_begin);
+                for node in dict[starts]
+                    .iter_mut()
+                    .chain(&mut extras[..extra_cursor - extra_begin])
+                {
                     let best = cost.saturating_add(i32::from(row[node.lid as usize]));
                     node.best = if best == i32::MAX {
                         best
@@ -902,24 +973,45 @@ impl Converter {
                         best.saturating_add(node.wcost)
                     };
                     node.best_prev = prev_id;
-                    local = cache.new_begin_next[local as usize];
                 }
                 continue;
             }
 
             successors.clear();
-            let mut local = cache.new_begin_head[pos];
-            while local != NONE {
-                let lid = cache.nodes[new_nodes_start + local as usize].lid;
+            for node in cache.nodes[starts.clone()]
+                .iter()
+                .chain(&cache.nodes[extra_starts])
+            {
+                let lid = node.lid;
                 let entry = &mut incoming[lid as usize];
                 if entry.0 != tag {
                     *entry = (tag, i32::MAX, NONE);
                     successors.push(lid);
                 }
-                local = cache.new_begin_next[local as usize];
             }
 
+            // Seed every successor from the cheapest predecessor. Its worst
+            // actual outgoing cost bounds all remaining winning transitions.
+            let mut ceiling = i32::MAX;
+            let mut seed = NONE;
+            if preds.len() >= 4
+                && successors.len() >= 3
+                && let Some(&(rid, cost, id, _)) = preds.iter().min_by_key(|p| p.1)
+                && let Some(row) = self.dict.connection_row_le(rid)
+            {
+                seed = id;
+                ceiling = i32::MIN;
+                for &lid in successors.iter() {
+                    let c = cost.saturating_add(i32::from(row[lid as usize]));
+                    incoming[lid as usize] = (tag, c, id);
+                    ceiling = ceiling.max(c);
+                }
+            }
+            let min_conn = self.dict.global_min_connection();
             for &(rid, cost, prev_id, prev_order) in preds {
+                if prev_id == seed || cost.saturating_add(min_conn) > ceiling {
+                    continue;
+                }
                 if let Some(row) = self.dict.connection_row_le(rid) {
                     for &lid in successors.iter() {
                         let c = cost.saturating_add(i32::from(row[lid as usize]));
@@ -949,10 +1041,11 @@ impl Converter {
                 }
             }
 
-            let mut local = cache.new_begin_head[pos];
-            while local != NONE {
-                let id = new_nodes_start + local as usize;
-                let node = &mut cache.nodes[id];
+            let (dict, extras) = cache.nodes.split_at_mut(extra_begin);
+            for node in dict[starts]
+                .iter_mut()
+                .chain(&mut extras[..extra_cursor - extra_begin])
+            {
                 let (_, best, prev_id) = incoming[node.lid as usize];
                 node.best = if best == i32::MAX {
                     i32::MAX
@@ -960,7 +1053,6 @@ impl Converter {
                     best.saturating_add(node.wcost)
                 };
                 node.best_prev = prev_id;
-                local = cache.new_begin_next[local as usize];
             }
         }
 
@@ -994,7 +1086,7 @@ impl Converter {
         let preds = cache.preds_at(len);
         let mut eos_best = i32::MAX;
         let mut eos_prev = NONE;
-        let mut eos_order = 0u64;
+        let mut eos_order = 0u32;
         for &(rid, cost, prev_id, prev_order) in preds {
             let c = cost.saturating_add(self.dict.connection(rid, 0));
             if c < eos_best || (c == eos_best && (eos_prev == NONE || prev_order > eos_order)) {
@@ -1041,7 +1133,12 @@ impl Converter {
             let n = &cache.nodes[id as usize];
             let s = n.start as usize;
             let e = n.end as usize;
-            let surface_str = std::str::from_utf8(cache.node_surface(n)).unwrap_or(&text[s..e]);
+            let bytes = if n.in_dictionary {
+                self.dict.indexed_surface(n.surf_off, n.surf_len)
+            } else {
+                cache.node_surface(n)
+            };
+            let surface_str = std::str::from_utf8(bytes).unwrap_or(&text[s..e]);
             let word = Word {
                 reading: text[s..e].to_string(),
                 surface: surface_str.to_string(),

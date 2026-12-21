@@ -17,7 +17,7 @@ use conversion::{Converting, SegState, SegmentSource};
 use live::{LiveConversion, LiveTypo};
 pub use options::{
     AnimationSpeed, AppIconStyle, CandidateFontWeight, CandidateNumberLabelStyle, ModeIconStyle,
-    Options, PunctuationStyle, ReadingColor,
+    Options, PunctuationStyle, ReadingColor, TypedInputStyle,
 };
 
 const MIN_KANA_TYPO_KEYS: usize = 8;
@@ -202,6 +202,12 @@ struct Composing {
 
 impl Composing {
     fn kana(&self) -> String {
+        if self.composer.pending().is_empty() {
+            if self.before.is_empty() && self.after.is_empty() {
+                return self.composer.kana().to_owned();
+            }
+            return format!("{}{}{}", self.before, self.composer.kana(), self.after);
+        }
         let mut c = self.composer.clone();
         c.flush();
         format!("{}{}{}", self.before, c.kana(), self.after)
@@ -733,6 +739,18 @@ impl Session {
             std::borrow::Cow::Borrowed(&c.raw)
         } else {
             std::borrow::Cow::Owned(romaji::display_romaji(&reading))
+        }
+    }
+
+    /// The text shown when `show_typed_input` is enabled: either the romaji
+    /// keystrokes or the hiragana reading (`typed_input_style`).
+    pub fn typed_input_display(&self) -> std::borrow::Cow<'_, str> {
+        match self.options.typed_input_style {
+            TypedInputStyle::Romaji => self.typed_input(),
+            TypedInputStyle::Reading => {
+                let _punctuation = self.punctuation_scope();
+                std::borrow::Cow::Owned(self.comp.kana())
+            }
         }
     }
 

@@ -10,6 +10,8 @@ pub mod sandbox;
 
 mod deadline;
 mod peer;
+mod queue;
+pub use queue::RequestQueue;
 #[cfg(test)]
 mod tests;
 #[cfg(unix)]
