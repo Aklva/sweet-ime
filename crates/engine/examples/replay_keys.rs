@@ -25,7 +25,7 @@ fn main() -> io::Result<()> {
             ..Options::default()
         };
         session.set_left_context(context);
-        let mut result = String::new();
+        let mut document = context.to_owned();
         for ch in keys.chars() {
             let key = match ch {
                 ' ' => Key::Space,
@@ -33,17 +33,25 @@ fn main() -> io::Result<()> {
                 _ => Key::Char(ch),
             };
             let handled = session.handle(&conv, key);
-            result.push_str(&session.take_commit());
+            let committed = session.take_commit();
+            document.push_str(&committed);
             if !handled {
-                result.push(ch);
+                document.push(ch);
+            }
+            // TSF reads the document back after each commit. This also
+            // replaces any prefix the session kept during a mode switch.
+            if !committed.is_empty() || !handled {
+                session.set_left_context(&document);
             }
         }
         if !live {
             session.handle(&conv, Key::Space);
-            result.push_str(&session.take_commit());
+            document.push_str(&session.take_commit());
+            session.set_left_context(&document);
         }
         session.handle(&conv, Key::Enter);
-        result.push_str(&session.take_commit());
+        document.push_str(&session.take_commit());
+        let result = &document[context.len()..];
         writeln!(out, "{}", result.replace(['\n', '\r'], " "))?;
     }
     out.flush()
