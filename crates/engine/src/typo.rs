@@ -121,6 +121,8 @@ enum Slip {
     MissingConsonant,
     /// A key was pressed twice or brushed (the variant drops it).
     Extra,
+    /// A stray key adjacent to either surrounding keystroke.
+    BrushedNeighbour,
     Repeated,
     Swapped,
     /// A key next to the right one was pressed.
@@ -130,10 +132,11 @@ enum Slip {
 impl Slip {
     /// Lattice cost charged for undoing the slip. Tuned with the
     /// `typo_eval` example: dropping a key is the riskiest fix (it often
-    /// leaves another valid word), swapping two the safest.
+    /// leaves another valid word) unless a nearby key explains the slip.
     fn penalty(self) -> i32 {
         match self {
-            Slip::Extra => EDIT_PENALTY + 1150,
+            Slip::Extra => EDIT_PENALTY + 1550,
+            Slip::BrushedNeighbour => EDIT_PENALTY + 450,
             Slip::Repeated => EDIT_PENALTY,
             Slip::Swapped => EDIT_PENALTY - 500,
             Slip::Missing | Slip::Neighbour => EDIT_PENALTY,
@@ -356,6 +359,11 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
                 i + 1,
                 if repeated {
                     Slip::Repeated
+                } else if [i.wrapping_sub(1), i + 1]
+                    .into_iter()
+                    .any(|j| b.get(j).is_some_and(|&key| neighbours(key).contains(b[i])))
+                {
+                    Slip::BrushedNeighbour
                 } else {
                     Slip::Extra
                 },
@@ -586,4 +594,20 @@ fn reused_romaji_tails_match_replaying_the_whole_edit() {
             assert_eq!(kana, romaji::to_hiragana(&keys), "{raw} -> {keys}");
         }
     }
+}
+
+#[test]
+fn extra_key_cost_depends_on_both_neighbours() {
+    let deletion = |raw: &str| {
+        let chars: Vec<_> = raw.chars().collect();
+        edits_at(&chars, &vec![true; chars.len() + 1])
+            .into_iter()
+            .find(|(spec, _, _)| spec.materialize(&chars) == "ka")
+            .unwrap()
+            .2
+    };
+    assert_eq!(deletion("kja"), Slip::BrushedNeighbour);
+    assert_eq!(deletion("kqa"), Slip::BrushedNeighbour);
+    assert_eq!(deletion("kfa"), Slip::Extra);
+    assert_eq!(deletion("kka"), Slip::Repeated);
 }

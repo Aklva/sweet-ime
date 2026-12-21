@@ -16,16 +16,18 @@ pub(super) fn context_bonus(
     after: &str,
     surface: &str,
 ) -> i32 {
-    let ctx = if before.is_empty() {
-        active_context_line(left_context)
-    } else {
-        ""
-    };
+    let line = active_context_line(left_context);
+    let ctx = if before.is_empty() { line } else { "" };
     let prev_ends = |kana: &str, committed: &str| {
+        // A particle or a longer suffix can be typed after committing the
+        // noun. Match across that seam without allocating a joined string.
         before.ends_with(kana)
-            || (before.is_empty()
-                && !ctx.is_empty()
-                && (ctx.ends_with(kana) || (!committed.is_empty() && ctx.ends_with(committed))))
+            || (!line.is_empty()
+                && [kana, committed].into_iter().any(|pattern| {
+                    pattern
+                        .strip_suffix(before)
+                        .is_some_and(|prefix| !prefix.is_empty() && line.ends_with(prefix))
+                }))
     };
     let prev_contains = |kana: &str, committed: &str| {
         before.contains(kana)
@@ -177,6 +179,40 @@ pub(super) fn context_bonus(
                     || prev_ends("かぜが", "風が")) =>
         {
             1200
+        }
+        '書' if reading.starts_with('か')
+            && (prev_ends("てがみを", "手紙を")
+                || prev_ends("なまえを", "名前を")
+                || prev_ends("きじを", "記事を")
+                || prev_ends("ぶんしょうを", "文章を")
+                || prev_ends("こたえを", "答えを")) =>
+        {
+            2000
+        }
+        '描' if reading.starts_with('か')
+            && (before == "えを"
+                || prev_ends("絵を", "絵を")
+                || prev_ends("まんがを", "漫画を")
+                || prev_ends("いらすとを", "イラストを")
+                || prev_ends("にがおえを", "似顔絵を")
+                || before == "ずを"
+                || prev_ends("図を", "図を")) =>
+        {
+            2600
+        }
+        '録' if reading.starts_with('と')
+            && (prev_ends("おんせいを", "音声を")
+                || prev_ends("ばんぐみを", "番組を")
+                || prev_ends("らじおを", "ラジオを")) =>
+        {
+            3200
+        }
+        '採' if reading.starts_with('と')
+            && (prev_ends("けつえきを", "血液を")
+                || prev_ends("けんたいを", "検体を")
+                || prev_ends("さんぷるを", "サンプルを")) =>
+        {
+            2200
         }
         '撮' if reading.starts_with('と')
             && (prev_ends("しゃしんを", "写真を")

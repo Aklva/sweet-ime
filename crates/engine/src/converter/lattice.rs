@@ -21,13 +21,48 @@ mod tests;
 pub(super) use context::active_context_line;
 use context::context_bonus;
 
+/// For an isolated verb after an explicit object, preserve a strong lexical
+/// match. Longer clauses still need the reranker's wider context.
+pub(super) fn strong_object_match(
+    dict: &crate::Dictionary,
+    context: &str,
+    text: &str,
+    best: &super::Conversion,
+) -> bool {
+    let (particle, verb) = match text.strip_prefix('を') {
+        Some(rest) => ("を", rest),
+        None if context.ends_with('を') => ("", text),
+        _ => return false,
+    };
+    if context.is_empty() || verb.len() > "はかる".len() {
+        return false;
+    }
+    let mut words = best.segments.iter().flat_map(|s| &s.words);
+    if !particle.is_empty()
+        && !words
+            .next()
+            .is_some_and(|w| w.surface == particle && w.reading == particle)
+    {
+        return false;
+    }
+    words.next().is_some_and(|w| {
+        !w.learned
+            && !w.user
+            && dict.pos_meta_bits(w.lid) & crate::dict::META_DOUSHI != 0
+            && w.reading == verb
+            && words.next().is_none()
+            && context_bonus(context, particle, verb, "", &w.surface) >= 2000
+    })
+}
+
 #[inline]
 fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
     match c {
         'え' => rest.starts_with("えん"),
         'お' => before.ends_with('を') || (before.ends_with('と') && rest.starts_with("おす")),
         'か' => {
-            rest.starts_with("かみ")
+            before.ends_with('を')
+                || rest.starts_with("かみ")
                 || rest.starts_with("かぜ")
                 || rest.starts_with("かいせつ")
                 || rest.starts_with("かんじ")
