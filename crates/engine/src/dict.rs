@@ -16,10 +16,6 @@
 //!                       u16 length + UTF-8 bytes
 //! ```
 //!
-//! New system dictionaries store an optional kana prefix index between the
-//! header and fst_off. Its header is an 8-byte magic and a u64 byte length.
-//! Older readers still find the complete FST at fst_off.
-//!
 //! The FST maps each reading to `(first_entry << 24) | count`.
 //! Each entry is 12 bytes: lid u16, rid u16, cost i16, surface_len u16, surface_off u32.
 //!
@@ -43,32 +39,6 @@ const MAGIC: &[u8; 8] = b"SWDICT01";
 const LEXICON_MAGIC: &[u8; 8] = b"SWLEX001";
 const HEADER_LEN: usize = 80;
 const ENTRY_LEN: usize = 12;
-const PREFIX_MAGIC: &[u8; 8] = b"SWKANA02";
-// The short index stores one to three kana. The high 32 bits hold
-// (first_entry << 10) | count. The low 32 bits filter fourth kana.
-// Collisions only trigger extra searches in the complete index.
-const PROBE: usize = 4;
-const KANA_BYTES: usize = 3;
-const COUNT_BITS: usize = 10;
-const COUNT_LIMIT: usize = 1 << COUNT_BITS;
-
-fn unpack_short(value: u64) -> Option<u64> {
-    let range = value >> 32;
-    (range != 0).then_some((range >> COUNT_BITS) << 24 | (range & (COUNT_LIMIT as u64 - 1)))
-}
-
-fn kana_key(text: &str, key: &mut [u8; PROBE]) -> Option<usize> {
-    let mut len = 0;
-    for c in text.chars().take(PROBE) {
-        key[len] = match c {
-            'ぁ'..='ゖ' => (c as u32 - 'ぁ' as u32) as u8,
-            'ー' => 87,
-            _ => return None,
-        };
-        len += 1;
-    }
-    Some(len)
-}
 
 /// Bundled spellings shared by the dictionary compiler and neural reranker.
 pub const VRCHAT_TERMS: &str = include_str!("vrchat.tsv");
@@ -295,11 +265,34 @@ impl AsRef<[u8]> for Bytes {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Cursor {
+    addr: usize,
+    output: Output,
+}
+
+struct KanaPair {
+    cursor: Cursor,
+    // After E3 81 or E3 82, the last byte identifies the hiragana.
+    third: [(u64, Cursor); 2],
+    costs: Box<[(u16, u16, i16)]>,
+}
+
+struct KanaStart {
+    first: Cursor,
+    second: Box<[std::sync::OnceLock<Option<KanaPair>>]>,
+    costs: Box<[(u16, u16, i16)]>,
+}
+
 pub struct Dictionary {
+    kana_starts: Box<[std::sync::OnceLock<Option<KanaStart>>]>,
+    row_min_conn: Box<[std::sync::atomic::AtomicI32]>,
+    global_min_conn: i32,
+    global_max_conn: i32,
+    global_min_cost: i32,
     id: u64,
     map: Arc<Mmap>,
     fst: fst::Map<Bytes>,
-    kana: Option<fst::Map<Bytes>>,
     dim: usize,
     unk_id: u16,
     ent_off: usize,
@@ -317,6 +310,144 @@ pub struct Dictionary {
     feat_offs: Box<[u32]>,
 }
 
+fn min_i16_slice(slice: &[i16]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support checked above.
+        return unsafe { min_i16_avx2(slice) };
+    }
+    let mut m = i16::MAX;
+    for &v in slice {
+        if v < m {
+            m = v;
+        }
+    }
+    i32::from(m)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn min_i16_avx2(slice: &[i16]) -> i32 {
+    use std::arch::x86_64::*;
+    let mut v0 = _mm256_set1_epi16(i16::MAX);
+    let mut v1 = _mm256_set1_epi16(i16::MAX);
+    let mut i = 0;
+    let n = slice.len();
+    let ptr = slice.as_ptr();
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n` keeps both unaligned 256-bit loads within `slice`.
+        let a = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let b = unsafe { _mm256_loadu_si256(ptr.add(i + 16) as *const __m256i) };
+        v0 = _mm256_min_epi16(v0, a);
+        v1 = _mm256_min_epi16(v1, b);
+        i += 32;
+    }
+    v0 = _mm256_min_epi16(v0, v1);
+    let mut buf = [0i16; 16];
+    // SAFETY: `buf` is 16 x `i16` = 32 bytes.
+    unsafe { _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, v0) };
+    let mut m = buf.into_iter().min().unwrap_or(i16::MAX);
+    for &x in &slice[i..] {
+        if x < m {
+            m = x;
+        }
+    }
+    i32::from(m)
+}
+
+fn min_max_i16_le_bytes(bytes: &[u8]) -> (i32, i32) {
+    if bytes.is_empty() {
+        return (0, 0);
+    }
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support checked above and `bytes` is only read via unaligned 256-bit loads.
+        return unsafe { min_max_i16_avx2_bytes(bytes) };
+    }
+    let mut mn = i16::MAX;
+    let mut mx = i16::MIN;
+    for chunk in bytes.as_chunks::<2>().0 {
+        let v = i16::from_le_bytes([chunk[0], chunk[1]]);
+        if v < mn {
+            mn = v;
+        }
+        if v > mx {
+            mx = v;
+        }
+    }
+    (i32::from(mn), i32::from(mx))
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+unsafe fn min_max_i16_avx2_bytes(bytes: &[u8]) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let mut vmin0 = _mm256_set1_epi16(i16::MAX);
+    let mut vmin1 = _mm256_set1_epi16(i16::MAX);
+    let mut vmax0 = _mm256_set1_epi16(i16::MIN);
+    let mut vmax1 = _mm256_set1_epi16(i16::MIN);
+    let mut i = 0;
+    let n = bytes.len();
+    let ptr = bytes.as_ptr();
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n` keeps both unaligned 256-bit loads within `bytes`.
+        let a = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let b = unsafe { _mm256_loadu_si256(ptr.add(i + 32) as *const __m256i) };
+        vmin0 = _mm256_min_epi16(vmin0, a);
+        vmin1 = _mm256_min_epi16(vmin1, b);
+        vmax0 = _mm256_max_epi16(vmax0, a);
+        vmax1 = _mm256_max_epi16(vmax1, b);
+        i += 64;
+    }
+    vmin0 = _mm256_min_epi16(vmin0, vmin1);
+    vmax0 = _mm256_max_epi16(vmax0, vmax1);
+    let mut bmin = [0i16; 16];
+    let mut bmax = [0i16; 16];
+    // SAFETY: both buffers are 16 x `i16` = 32 bytes.
+    unsafe {
+        _mm256_storeu_si256(bmin.as_mut_ptr() as *mut __m256i, vmin0);
+        _mm256_storeu_si256(bmax.as_mut_ptr() as *mut __m256i, vmax0);
+    }
+    let mut mn = bmin.into_iter().min().unwrap_or(i16::MAX);
+    let mut mx = bmax.into_iter().max().unwrap_or(i16::MIN);
+    while i + 2 <= n {
+        let v = i16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        if v < mn {
+            mn = v;
+        }
+        if v > mx {
+            mx = v;
+        }
+        i += 2;
+    }
+    (i32::from(mn), i32::from(mx))
+}
+
+fn scan_min_entry_cost(bytes: &[u8], count: usize) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    let mut m0 = i16::MAX;
+    let mut m1 = i16::MAX;
+    let mut m2 = i16::MAX;
+    let mut m3 = i16::MAX;
+    let mut o = 0usize;
+    let fast_end = (count & !3) * ENTRY_LEN;
+    while o < fast_end {
+        m0 = m0.min(rd_u16(bytes, o + 4) as i16);
+        m1 = m1.min(rd_u16(bytes, o + ENTRY_LEN + 4) as i16);
+        m2 = m2.min(rd_u16(bytes, o + ENTRY_LEN * 2 + 4) as i16);
+        m3 = m3.min(rd_u16(bytes, o + ENTRY_LEN * 3 + 4) as i16);
+        o += ENTRY_LEN * 4;
+    }
+    let mut m = m0.min(m1).min(m2).min(m3);
+    while o < count * ENTRY_LEN {
+        m = m.min(rd_u16(bytes, o + 4) as i16);
+        o += ENTRY_LEN;
+    }
+    i32::from(m)
+}
+
 fn rd_u64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
@@ -330,7 +461,7 @@ fn rd_u16(b: &[u8], o: usize) -> u16 {
 // FST v3 stores the masked CRC32C of everything except its last four bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
-fn extend_crc32c(initial: u32, bytes: &[u8]) -> u32 {
+fn masked_crc32c(bytes: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     // Independent chains hide the latency of CRC32. To concatenate two
     // lanes, advance the first remainder by LANE zero bytes, then XOR the
@@ -365,7 +496,7 @@ fn extend_crc32c(initial: u32, bytes: &[u8]) -> u32 {
                 ^ SHIFT[3][d as usize],
         )
     };
-    let mut crc = initial as u64;
+    let mut crc = u32::MAX as u64;
     let (blocks, rest) = bytes.as_chunks::<{ LANE * 3 }>();
     for block in blocks {
         let (words, _) = block.as_chunks::<8>();
@@ -385,63 +516,17 @@ fn extend_crc32c(initial: u32, bytes: &[u8]) -> u32 {
     for &byte in tail {
         crc = _mm_crc32_u8(crc, byte);
     }
-    crc
-}
-
-#[cfg(target_arch = "x86_64")]
-fn mask_crc32c(crc: u32) -> u32 {
     (!crc).rotate_right(15).wrapping_add(0xa282ead8)
 }
 
-fn validate_index_header(fst_bytes: &[u8]) -> io::Result<()> {
-    let fst_len = fst_bytes.len();
-    if fst_bytes.len() < 36 {
-        return Err(invalid("truncated dictionary index"));
-    }
-    let version = rd_u64(fst_bytes, 0);
-    // The compiler writes FST version 3 or newer. An older version has no
-    // checksum and can hide a corrupted node behind a fake version.
-    if version < 3 {
-        return Err(invalid("old dictionary index version"));
-    }
-    let footer = 20;
-    let root = rd_u64(fst_bytes, fst_len - footer + 8);
-    let valid_root = if root == 0 {
-        fst_len == 16 + footer
-    } else {
-        root == (fst_len - footer - 1) as u64
-    };
-    if !valid_root || usize::try_from(rd_u64(fst_bytes, fst_len - footer)).is_err() {
-        return Err(invalid("invalid dictionary index footer"));
-    }
-    Ok(())
-}
-
-fn verify_index(index: &fst::Map<&[u8]>, _source: Option<(&File, usize)>) -> io::Result<()> {
+fn verify_index(index: &fst::Map<&[u8]>) -> io::Result<()> {
     let raw = index.as_fst();
     #[cfg(target_arch = "x86_64")]
     if rd_u64(raw.as_bytes(), 0) == 3 && is_x86_feature_detected!("sse4.2") {
         let bytes = raw.as_bytes();
         let end = bytes.len() - 4;
-        // Verify the complete checksum in short-lived mappings. Keeping a
-        // single view resident would fault in the entire index at startup.
-        const WINDOW: usize = 3 * 1024 * 1024;
-        let mut crc = u32::MAX;
-        for (i, chunk) in bytes[..end].chunks(WINDOW).enumerate() {
-            let view = _source.and_then(|(file, offset)| {
-                // SAFETY: same immutable file and bounds-checked FST section.
-                unsafe {
-                    memmap2::MmapOptions::new()
-                        .offset((offset + i * WINDOW) as u64)
-                        .len(chunk.len())
-                        .map(file)
-                }
-                .ok()
-            });
-            // SAFETY: CPU support checked above.
-            crc = unsafe { extend_crc32c(crc, view.as_deref().unwrap_or(chunk)) };
-        }
-        if mask_crc32c(crc) == rd_u32(bytes, end) {
+        // SAFETY: CPU support checked above.
+        if unsafe { masked_crc32c(&bytes[..end]) } == rd_u32(bytes, end) {
             return Ok(());
         }
         return Err(invalid("dictionary index checksum mismatch"));
@@ -524,7 +609,25 @@ impl Dictionary {
             return Err(invalid("overlapping dictionary sections"));
         }
         let fst_bytes = &b[fst_off..fst_end];
-        validate_index_header(fst_bytes)?;
+        if fst_bytes.len() < 36 {
+            return Err(invalid("truncated dictionary index"));
+        }
+        let version = rd_u64(fst_bytes, 0);
+        // The compiler writes FST version 3 or newer. An older version has no
+        // checksum and can hide a corrupted node behind a fake version.
+        if version < 3 {
+            return Err(invalid("old dictionary index version"));
+        }
+        let footer = 20;
+        let root = rd_u64(fst_bytes, fst_len - footer + 8);
+        let valid_root = if root == 0 {
+            fst_len == 16 + footer
+        } else {
+            root == (fst_len - footer - 1) as u64
+        };
+        if !valid_root || usize::try_from(rd_u64(fst_bytes, fst_len - footer)).is_err() {
+            return Err(invalid("invalid dictionary index footer"));
+        }
         // Verification touches the entire index. Use a temporary view so only
         // pages needed for lookups stay resident in each host process.
         // SAFETY: same read-only file and checked section as above.
@@ -537,7 +640,7 @@ impl Dictionary {
         .ok();
         let checked = fst::Map::new(validation.as_deref().unwrap_or(fst_bytes))
             .map_err(|e| invalid(&e.to_string()))?;
-        verify_index(&checked, (!lexicon).then_some((&file, fst_off)))?;
+        verify_index(&checked)?;
         if lexicon {
             // The CRC does not cover node addresses. Walk every key so a
             // crafted lexicon panics here (caught) instead of during a lookup
@@ -559,28 +662,47 @@ impl Dictionary {
             }
         }
         drop(validation);
+        let ent_bytes_len = ent_count * ENTRY_LEN;
+        let ent_tmp = (ent_bytes_len > 0)
+            .then(|| {
+                // SAFETY: read-only checked range on `file`; temporary view is dropped immediately
+                // so unaccessed entry pages do not stay resident in the process working set.
+                unsafe {
+                    memmap2::MmapOptions::new()
+                        .offset(ent_off as u64)
+                        .len(ent_bytes_len)
+                        .map(&file)
+                        .ok()
+                }
+            })
+            .flatten();
+        let global_min_cost = scan_min_entry_cost(
+            ent_tmp.as_deref().unwrap_or(&b[ent_off..ent_end]),
+            ent_count,
+        );
+        drop(ent_tmp);
+        let conn_bytes_len = if lexicon { 0 } else { dim * dim * 2 };
+        let (global_min_conn, global_max_conn) = if conn_bytes_len == 0 {
+            (0, 0)
+        } else {
+            // SAFETY: same checked connection matrix section on `file`, dropped after scan.
+            let conn_tmp = unsafe {
+                memmap2::MmapOptions::new()
+                    .offset(conn_off as u64)
+                    .len(conn_bytes_len)
+                    .map(&file)
+                    .ok()
+            };
+            let mm = min_max_i16_le_bytes(
+                conn_tmp
+                    .as_deref()
+                    .unwrap_or(&b[conn_off..conn_off + conn_bytes_len]),
+            );
+            drop(conn_tmp);
+            mm
+        };
         let fst = fst::Map::new(Bytes(map.clone(), fst_off, fst_len))
             .map_err(|e| invalid(&e.to_string()))?;
-        let kana = if !lexicon
-            && fst_off >= HEADER_LEN + 16
-            && &b[HEADER_LEN..HEADER_LEN + 8] == PREFIX_MAGIC
-        {
-            let len = read_size(HEADER_LEN + 8)?;
-            let start = HEADER_LEN + 16;
-            if len < 36 || section_end(start, len, 1)? > fst_off {
-                return Err(invalid("invalid kana index size"));
-            }
-            let bytes = &b[start..start + len];
-            validate_index_header(bytes)?;
-            let checked = fst::Map::new(bytes).map_err(|e| invalid(&e.to_string()))?;
-            verify_index(&checked, Some((&file, start)))?;
-            Some(
-                fst::Map::new(Bytes(map.clone(), start, len))
-                    .map_err(|e| invalid(&e.to_string()))?,
-            )
-        } else {
-            None
-        };
         let mut pos_meta = Vec::with_capacity(dim);
         let feat_offs: Box<[u32]> = if feat_off != 0 {
             let mut offs = Vec::with_capacity(dim + 1);
@@ -608,10 +730,20 @@ impl Dictionary {
             Box::new([])
         };
         Ok(Self {
+            kana_starts: (0..=0x56).map(|_| std::sync::OnceLock::new()).collect(),
+            row_min_conn: if lexicon {
+                Box::new([])
+            } else {
+                (0..dim)
+                    .map(|_| std::sync::atomic::AtomicI32::new(i32::MIN))
+                    .collect()
+            },
+            global_min_conn,
+            global_max_conn,
+            global_min_cost,
             id: NEXT_DICT_ID.fetch_add(1, Ordering::Relaxed),
             map,
             fst,
-            kana,
             dim,
             unk_id,
             ent_off,
@@ -663,11 +795,6 @@ impl Dictionary {
         self.unk_id
     }
 
-    pub(crate) fn surface_at(&self, offset: u32, len: u16) -> &[u8] {
-        let start = offset as usize;
-        &self.map[self.str_off..self.str_end][start..start + len as usize]
-    }
-
     pub fn entry_count(&self) -> usize {
         self.ent_count
     }
@@ -692,6 +819,82 @@ impl Dictionary {
         self.map
             .get(o..o + 2)
             .map_or(0, |b| i16::from_le_bytes([b[0], b[1]]) as i32)
+    }
+
+    /// Contiguous connection-cost table (`dim * dim` entries in row-major order)
+    /// on little-endian platforms when properly aligned.
+    #[inline]
+    pub(crate) fn connection_table_le(&self) -> Option<(&[i16], usize)> {
+        #[cfg(target_endian = "little")]
+        if !self.lexicon && self.dim > 0 {
+            let total = self.dim * self.dim;
+            let bytes = self.map.get(self.conn_off..self.conn_off + total * 2)?;
+            if (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<i16>()) {
+                // SAFETY: length is `total * 2` bytes, pointer is aligned to `i16`,
+                // and target endianness matches the little-endian dictionary layout.
+                return Some((
+                    unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i16, total) },
+                    self.dim,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Minimum connection cost in row `rid`, computed lazily and cached.
+    #[inline]
+    pub(crate) fn row_min_connection(&self, rid: u16) -> i32 {
+        let Some(slot) = self.row_min_conn.get(usize::from(rid)) else {
+            return 0;
+        };
+        let cached = slot.load(Ordering::Relaxed);
+        if cached != i32::MIN {
+            return cached;
+        }
+        let m = if let Some(row) = self.connection_row_le(rid) {
+            min_i16_slice(row)
+        } else {
+            let mut m = i32::MAX;
+            for l in 0..self.dim {
+                m = m.min(self.connection(rid, l as u16));
+            }
+            m
+        };
+        slot.store(m, Ordering::Relaxed);
+        m
+    }
+
+    /// Global minimum across the connection matrix.
+    #[inline]
+    pub(crate) fn global_min_connection(&self) -> i32 {
+        self.global_min_conn
+    }
+
+    /// Global maximum across the connection matrix.
+    #[inline]
+    pub(crate) fn global_max_connection(&self) -> i32 {
+        self.global_max_conn
+    }
+
+    /// Global minimum entry word cost in the dictionary.
+    #[inline]
+    pub(crate) fn global_min_cost(&self) -> i32 {
+        self.global_min_cost
+    }
+
+    /// Decodes the UTF-8 surface string for entry `ent_idx`.
+    #[inline]
+    pub(crate) fn completion_surface(&self, ent_idx: u32) -> Option<&str> {
+        let idx = ent_idx as usize;
+        if idx >= self.ent_count {
+            return None;
+        }
+        let b: &[u8] = &self.map;
+        let o = self.ent_off + idx * ENTRY_LEN;
+        let slen = rd_u16(b, o + 6) as usize;
+        let soff = rd_u32(b, o + 8) as usize;
+        let end = soff.checked_add(slen)?;
+        std::str::from_utf8(b[self.str_off..self.str_end].get(soff..end)?).ok()
     }
 
     /// Contiguous connection-cost row for `rid` on little-endian platforms when
@@ -779,21 +982,9 @@ impl Dictionary {
             })
     }
 
-    fn find_reading(&self, reading: &str) -> Option<u64> {
-        let mut key = [0; PROBE];
-        if !reading.is_empty()
-            && reading.len() <= (PROBE - 1) * KANA_BYTES
-            && let Some(map) = &self.kana
-            && let Some(n) = kana_key(reading, &mut key)
-        {
-            return map.get(&key[..n]).and_then(unpack_short);
-        }
-        self.fst.get(reading)
-    }
-
     /// All words whose reading is exactly `reading`.
     pub fn lookup(&self, reading: &str) -> Vec<Entry<'_>> {
-        match self.find_reading(reading) {
+        match self.fst.get(reading.as_bytes()) {
             Some(v) => self.entries(v).collect(),
             None => Vec::new(),
         }
@@ -803,9 +994,47 @@ impl Dictionary {
         &'a self,
         reading: &str,
     ) -> impl Iterator<Item = Entry<'a>> + use<'a> {
-        self.find_reading(reading)
+        self.fst
+            .get(reading)
             .into_iter()
             .flat_map(|v| self.entries(v))
+    }
+
+    /// Records the FST cursor after every 3-byte kana step along `text`
+    /// while transitions exist.
+    pub(crate) fn prefix_cursors(&self, text: &str, out: &mut Vec<Cursor>) {
+        let fst = self.fst.as_fst();
+        let mut node = fst.root();
+        let mut output = Output::zero();
+        for chunk in text.as_bytes().as_chunks::<3>().0 {
+            for &byte in chunk {
+                let Some(ti) = node.find_input(byte) else {
+                    return;
+                };
+                let t = node.transition(ti);
+                output = output.cat(t.out);
+                node = fst.node(t.addr);
+            }
+            out.push(Cursor {
+                addr: node.addr(),
+                output,
+            });
+        }
+    }
+
+    /// Resumes `common_prefix_costs_after` from a precomputed FST `cursor`
+    /// at byte `offset` in `text`.
+    #[inline]
+    pub(crate) fn prefix_costs_from_cursor_bounded(
+        &self,
+        text: &str,
+        skip: usize,
+        cursor: Cursor,
+        offset: usize,
+        max_w: impl FnMut(usize) -> i32,
+        f: impl FnMut(usize, u16, u16, i16),
+    ) {
+        self.prefix_costs_from_bounded(text, skip, Some((cursor, offset)), max_w, f);
     }
 
     /// Calls `f(reading_len_bytes, lid, rid, cost)` for every word whose
@@ -816,29 +1045,218 @@ impl Dictionary {
         &self,
         text: &str,
         skip: usize,
+        f: impl FnMut(usize, u16, u16, i16),
+    ) -> usize {
+        self.prefix_costs_from_bounded(text, skip, None, |_| i32::MAX, f)
+    }
+
+    /// For Viterbi cost only, homophones with identical POS ids are
+    /// interchangeable. Cache the cheapest ones and the FST cursor after
+    /// the first two hiragana, shared by many edits of the same input.
+    #[cfg(test)]
+    pub(crate) fn typo_prefix_costs(
+        &self,
+        text: &str,
+        skip: usize,
+        f: impl FnMut(usize, u16, u16, i16),
+    ) {
+        self.typo_prefix_costs_bounded(text, skip, |_| i32::MAX, f);
+    }
+
+    /// Like [`common_prefix_costs_after`] for kana typo variants, skipping
+    /// homophones whose entry cost is already `>= max_w(len)`.
+    pub(crate) fn typo_prefix_costs_bounded(
+        &self,
+        text: &str,
+        skip: usize,
+        mut max_w: impl FnMut(usize) -> i32,
+        mut f: impl FnMut(usize, u16, u16, i16),
+    ) {
+        let fst = self.fst.as_fst();
+        let advance = |cursor: Cursor, bytes: &[u8]| {
+            let mut node = fst.node(cursor.addr);
+            let mut output = cursor.output;
+            for &b in bytes {
+                let t = node.transition(node.find_input(b)?);
+                output = output.cat(t.out);
+                node = fst.node(t.addr);
+            }
+            Some(Cursor {
+                addr: node.addr(),
+                output,
+            })
+        };
+        let cheapest = |cursor: Cursor| {
+            let node = fst.node(cursor.addr);
+            let mut costs = Vec::new();
+            if node.is_final() {
+                let packed = cursor.output.cat(node.final_output()).value();
+                self.visit_costs_bounded(0, packed, i32::MAX, &mut |_, l, r, c| {
+                    costs.push((l, r, c));
+                });
+                costs.sort_unstable();
+                costs.dedup_by_key(|e| (e.0, e.1));
+                costs.sort_unstable_by_key(|e| e.2);
+            }
+            costs.into_boxed_slice()
+        };
+        let mut chars = text.chars();
+        let Some(cell) = chars
+            .next()
+            .and_then(|ch| self.kana_starts.get((ch as usize).wrapping_sub(0x3040)))
+        else {
+            self.prefix_costs_from_bounded(text, skip, None, max_w, f);
+            return;
+        };
+        let Some(start) = cell.get_or_init(|| {
+            let first = advance(
+                Cursor {
+                    addr: fst.root().addr(),
+                    output: Output::zero(),
+                },
+                &text.as_bytes()[..3],
+            )?;
+            let costs = cheapest(first);
+            Some(KanaStart {
+                first,
+                second: (0..=0x56).map(|_| std::sync::OnceLock::new()).collect(),
+                costs,
+            })
+        }) else {
+            return;
+        };
+        if skip < 3 {
+            let limit = max_w(3);
+            for &(l, r, c) in &start.costs {
+                if i32::from(c) >= limit {
+                    break;
+                }
+                f(3, l, r, c);
+            }
+        }
+        let Some(second) = chars.next() else {
+            return;
+        };
+        let Some(cell) = start.second.get((second as usize).wrapping_sub(0x3040)) else {
+            self.prefix_costs_from_bounded(text, skip.max(3), Some((start.first, 3)), max_w, f);
+            return;
+        };
+        let Some(pair) = cell.get_or_init(|| {
+            let cursor = advance(start.first, &text.as_bytes()[3..6])?;
+            let third = [0x81, 0x82].map(|second_byte| {
+                let Some(next) = advance(cursor, &[0xe3, second_byte]) else {
+                    return (0, cursor);
+                };
+                let mut mask = 0;
+                for t in fst.node(next.addr).transitions() {
+                    mask |= 1u64 << (t.inp & 63);
+                }
+                (mask, next)
+            });
+            Some(KanaPair {
+                cursor,
+                third,
+                costs: cheapest(cursor),
+            })
+        }) else {
+            return;
+        };
+        if skip < 6 {
+            let limit = max_w(6);
+            for &(l, r, c) in &pair.costs {
+                if i32::from(c) >= limit {
+                    break;
+                }
+                f(6, l, r, c);
+            }
+        }
+        let Some(ch) = chars.next() else {
+            return;
+        };
+        let start = if ('ぁ'..='ゖ').contains(&ch) {
+            let (mask, next) = pair.third[usize::from(text.as_bytes()[7] == 0x82)];
+            if (mask >> (ch as u32 & 63)) & 1 == 0 {
+                return;
+            }
+            (next, 8)
+        } else {
+            (pair.cursor, 6)
+        };
+        self.prefix_costs_from_bounded(text, skip.max(6), Some(start), max_w, f);
+    }
+
+    #[inline]
+    fn visit_costs_bounded(
+        &self,
+        len: usize,
+        packed: u64,
+        max_w: i32,
+        f: &mut impl FnMut(usize, u16, u16, i16),
+    ) {
+        let b: &[u8] = &self.map;
+        for idx in self.entry_range(packed).into_iter().flatten() {
+            let o = self.ent_off + idx * ENTRY_LEN;
+            let cost = rd_u16(b, o + 4) as i16;
+            if i32::from(cost) >= max_w {
+                break;
+            }
+            let lid = rd_u16(b, o);
+            let rid = rd_u16(b, o + 2);
+            if usize::from(lid) < self.dim && usize::from(rid) < self.dim {
+                f(len, lid, rid, cost);
+            }
+        }
+    }
+
+    fn prefix_costs_from_bounded(
+        &self,
+        text: &str,
+        skip: usize,
+        start: Option<(Cursor, usize)>,
+        mut max_w: impl FnMut(usize) -> i32,
         mut f: impl FnMut(usize, u16, u16, i16),
     ) -> usize {
-        let b: &[u8] = &self.map;
-        self.prefix_ranges(text, skip, |packed, len| {
-            for idx in self.entry_range(packed).into_iter().flatten() {
-                let o = self.ent_off + idx * ENTRY_LEN;
-                let lid = rd_u16(b, o);
-                let rid = rd_u16(b, o + 2);
-                if usize::from(lid) < self.dim && usize::from(rid) < self.dim {
-                    f(len, lid, rid, rd_u16(b, o + 4) as i16);
-                }
+        let fst = self.fst.as_fst();
+        let (mut node, mut out, offset) = match start {
+            Some((s, offset)) => (fst.node(s.addr), s.output, offset),
+            None => (fst.root(), Output::zero(), 0),
+        };
+        for (i, &byte) in text.as_bytes().iter().enumerate().skip(offset) {
+            let Some(ti) = node.find_input(byte) else {
+                return i;
+            };
+            let t = node.transition(ti);
+            out = out.cat(t.out);
+            node = fst.node(t.addr);
+            if node.is_final() && i + 1 > skip && text.is_char_boundary(i + 1) {
+                let len = i + 1;
+                let limit = max_w(len);
+                self.visit_costs_bounded(len, out.cat(node.final_output()).value(), limit, &mut f);
             }
-        })
+        }
+        text.len()
     }
 
     /// Calls `f(reading_len_bytes, entry)` for every word whose reading is a
     /// prefix of `text`.
     pub fn common_prefix<'s>(&'s self, text: &str, mut f: impl FnMut(usize, Entry<'s>)) {
-        self.prefix_ranges(text, 0, |packed, len| {
-            for e in self.entries(packed) {
-                f(len, e);
+        let fst = self.fst.as_fst();
+        let mut node = fst.root();
+        let mut out = Output::zero();
+        for (i, &byte) in text.as_bytes().iter().enumerate() {
+            let Some(ti) = node.find_input(byte) else {
+                return;
+            };
+            let t = node.transition(ti);
+            out = out.cat(t.out);
+            node = fst.node(t.addr);
+            if node.is_final() && text.is_char_boundary(i + 1) {
+                let packed = out.cat(node.final_output()).value();
+                for e in self.entries(packed) {
+                    f(i + 1, e);
+                }
             }
-        });
+        }
     }
 
     /// Words whose reading starts with `prefix` (for prediction), up to `limit`
@@ -967,11 +1385,20 @@ fn compact_group(entries: &[PackedEntry], strings: &[u8]) -> Box<[PackedEntry]> 
 /// A dictionary entry whose surface is UTF-8 validated on demand.
 #[derive(Clone, Copy)]
 pub(crate) struct LazyEntry<'a> {
+    pub surface_offset: u32,
     pub lid: u16,
     pub rid: u16,
     pub cost: i16,
-    pub surface_offset: u32,
     surface_bytes: &'a [u8],
+}
+
+impl Dictionary {
+    /// Offsets come from validated LazyEntry ranges in this same dictionary.
+    #[inline]
+    pub(crate) fn indexed_surface(&self, offset: u32, len: u16) -> &[u8] {
+        let start = self.str_off + offset as usize;
+        &self.map[start..start + len as usize]
+    }
 }
 
 impl<'a> LazyEntry<'a> {
@@ -1023,100 +1450,11 @@ impl Dictionary {
         index: Option<&KanaIndex>,
         mut f: impl FnMut(usize, LazyEntry<'s>),
     ) -> usize {
-        let b: &'s [u8] = &self.map;
-        let str_bytes = &b[self.str_off..self.str_end];
-        let emit = |packed: u64, len: usize| {
-            if let Some(range) = self.entry_range(packed) {
-                // The entry section and range were checked at load and
-                // lookup. Slice once for all homophones of this reading.
-                let start = self.ent_off + range.start * ENTRY_LEN;
-                let entries_end = self.ent_off + range.end * ENTRY_LEN;
-                let (entries, _) = b[start..entries_end].as_chunks::<ENTRY_LEN>();
-                let entries = if len == 3
-                    && (4..=512).contains(&entries.len())
-                    && let Some(group) =
-                        index.and_then(|idx| idx.group(text.chars().next().unwrap()))
-                {
-                    group
-                        .get_or_init(|| compact_group(entries, str_bytes))
-                        .as_ref()
-                } else {
-                    entries
-                };
-                for entry in entries {
-                    let lid = rd_u16(entry, 0);
-                    let rid = rd_u16(entry, 2);
-                    if usize::from(lid) >= self.dim || usize::from(rid) >= self.dim {
-                        continue;
-                    }
-                    let slen = rd_u16(entry, 6) as usize;
-                    let soff = rd_u32(entry, 8) as usize;
-                    let Some(end) = soff.checked_add(slen) else {
-                        continue;
-                    };
-                    let Some(surface_bytes) = str_bytes.get(soff..end) else {
-                        continue;
-                    };
-                    f(
-                        len,
-                        LazyEntry {
-                            lid,
-                            rid,
-                            cost: rd_u16(entry, 4) as i16,
-                            surface_offset: soff as u32,
-                            surface_bytes,
-                        },
-                    );
-                }
-            }
-        };
-        self.prefix_ranges(text, skip, emit)
-    }
-
-    // Return the first byte at which an incremental search can stop.
-    #[inline]
-    fn prefix_ranges(&self, text: &str, skip: usize, mut emit: impl FnMut(u64, usize)) -> usize {
-        let mut skip = skip;
-        let mut key = [0; PROBE];
-        if skip < PROBE * KANA_BYTES
-            && let Some(map) = &self.kana
-            && let Some(n) = kana_key(text, &mut key)
-        {
-            let fst = map.as_fst();
-            let mut node = fst.root();
-            let mut out = Output::zero();
-            let mut mask = 0;
-            for (i, &byte) in key[..n.min(PROBE - 1)].iter().enumerate() {
-                let Some(ti) = node.find_input(byte) else {
-                    // The short index omits mixed readings like あA. A
-                    // later keystroke could still complete such a key.
-                    return text.len().min(PROBE * KANA_BYTES - 1);
-                };
-                let len = (i + 1) * KANA_BYTES;
-                let t = node.transition(ti);
-                out = out.cat(t.out);
-                node = fst.node(t.addr);
-                if node.is_final() {
-                    let value = out.cat(node.final_output()).value();
-                    mask = value as u32;
-                    if len > skip
-                        && let Some(packed) = unpack_short(value)
-                    {
-                        emit(packed, len);
-                    }
-                }
-            }
-            if n < PROBE {
-                return text.len();
-            }
-            if mask & (1 << (key[3] % 32)) == 0 {
-                return PROBE * KANA_BYTES - 1;
-            }
-            skip = skip.max((PROBE - 1) * KANA_BYTES);
-        }
         let fst = self.fst.as_fst();
         let mut node = fst.root();
         let mut out = Output::zero();
+        let b: &'s [u8] = &self.map;
+        let str_bytes = &b[self.str_off..self.str_end];
         let text_bytes = text.as_bytes();
         for (i, &byte) in text_bytes.iter().enumerate() {
             let Some(ti) = node.find_input(byte) else {
@@ -1133,7 +1471,49 @@ impl Dictionary {
             {
                 let packed = out.cat(node.final_output()).value();
                 let len = i + 1;
-                emit(packed, len);
+                if let Some(range) = self.entry_range(packed) {
+                    // The entry section and range were checked at load and
+                    // lookup. Slice once for all homophones of this reading.
+                    let start = self.ent_off + range.start * ENTRY_LEN;
+                    let entries_end = self.ent_off + range.end * ENTRY_LEN;
+                    let (entries, _) = b[start..entries_end].as_chunks::<ENTRY_LEN>();
+                    let entries = if len == 3
+                        && (4..=512).contains(&entries.len())
+                        && let Some(group) =
+                            index.and_then(|idx| idx.group(text.chars().next().unwrap()))
+                    {
+                        group
+                            .get_or_init(|| compact_group(entries, str_bytes))
+                            .as_ref()
+                    } else {
+                        entries
+                    };
+                    for entry in entries {
+                        let lid = rd_u16(entry, 0);
+                        let rid = rd_u16(entry, 2);
+                        if usize::from(lid) >= self.dim || usize::from(rid) >= self.dim {
+                            continue;
+                        }
+                        let slen = rd_u16(entry, 6) as usize;
+                        let soff = rd_u32(entry, 8) as usize;
+                        let Some(end) = soff.checked_add(slen) else {
+                            continue;
+                        };
+                        let Some(surface_bytes) = str_bytes.get(soff..end) else {
+                            continue;
+                        };
+                        f(
+                            len,
+                            LazyEntry {
+                                surface_offset: soff as u32,
+                                lid,
+                                rid,
+                                cost: rd_u16(entry, 4) as i16,
+                                surface_bytes,
+                            },
+                        );
+                    }
+                }
             }
         }
         text_bytes.len()
@@ -1145,60 +1525,160 @@ impl Dictionary {
 /// `visit` receives `(extra_chars, entry)`; returning `false` skips remaining
 /// (higher-cost) homophones of the current reading.
 impl Dictionary {
-    pub(crate) fn for_each_completion_lazy<'s>(
+    /// Visits completion entries strictly extending `prefix` in FST order,
+    /// passing `(ent_idx, extra_chars, lid, rid, cost, &get_surface)`.
+    /// Deferring surface slice lookup and UTF-8 validation until `get_surface()`.
+    /// Returning `false` skips remaining higher-cost homophones of the current reading,
+    /// while `cost >= cutoff` breaks out early.
+    pub(crate) fn for_each_completion_bounded<'s>(
         &'s self,
         prefix: &str,
         limit: usize,
-        mut visit: impl FnMut(usize, LazyEntry<'s>) -> bool,
+        cutoff: &std::cell::Cell<i32>,
+        base_bias: i32,
+        extra_step: i32,
+        mut visit: impl FnMut(u32, usize, u16, u16, i16, &dyn Fn() -> Option<&'s str>) -> bool,
     ) {
-        use fst::{IntoStreamer, Streamer};
-        if limit == 0 {
-            return;
-        }
-        let mut upper = Vec::with_capacity(prefix.len() + 1);
-        upper.extend_from_slice(prefix.as_bytes());
-        upper.push(0xff);
-        let mut stream = self.fst.range().gt(prefix).lt(upper).into_stream();
         let b: &'s [u8] = &self.map;
         let str_bytes = &b[self.str_off..self.str_end];
-        let mut n = 0;
-        while let Some((k, v)) = stream.next() {
-            // Dictionary keys are valid UTF-8; counting non-continuation bytes
-            // matches `chars().count()` without re-validating every key.
-            let extra_chars = k.get(prefix.len()..).map_or(0, |tail| {
-                tail.iter().filter(|&&byte| (byte & 0xc0) != 0x80).count()
-            });
+        self.for_each_completion_packed(prefix, limit, |extra_chars, v| {
+            let floor = i64::from(base_bias) + (extra_chars as i64) * i64::from(extra_step);
             if let Some(range) = self.entry_range(v) {
                 for i in range {
+                    let cur_cutoff = cutoff.get();
                     let o = self.ent_off + i * ENTRY_LEN;
+                    let cost = rd_u16(b, o + 4) as i16;
+                    if cur_cutoff != i32::MAX && i64::from(cost) + floor >= i64::from(cur_cutoff) {
+                        break;
+                    }
                     let lid = rd_u16(b, o);
                     let rid = rd_u16(b, o + 2);
                     if usize::from(lid) >= self.dim || usize::from(rid) >= self.dim {
                         continue;
                     }
-                    let slen = rd_u16(b, o + 6) as usize;
-                    let soff = rd_u32(b, o + 8) as usize;
-                    let Some(end) = soff.checked_add(slen) else {
-                        continue;
+                    let get_surface = || {
+                        let slen = rd_u16(b, o + 6) as usize;
+                        let soff = rd_u32(b, o + 8) as usize;
+                        let end = soff.checked_add(slen)?;
+                        std::str::from_utf8(str_bytes.get(soff..end)?).ok()
                     };
-                    let Some(surface_bytes) = str_bytes.get(soff..end) else {
-                        continue;
-                    };
-                    let entry = LazyEntry {
-                        lid,
-                        rid,
-                        cost: rd_u16(b, o + 4) as i16,
-                        surface_offset: soff as u32,
-                        surface_bytes,
-                    };
-                    if !visit(extra_chars, entry) {
+                    if !visit(i as u32, extra_chars, lid, rid, cost, &get_surface) {
                         break;
                     }
                 }
             }
-            n += 1;
-            if n >= limit {
-                break;
+        });
+    }
+
+    fn for_each_completion_packed(
+        &self,
+        prefix: &str,
+        limit: usize,
+        mut on_packed: impl FnMut(usize, u64),
+    ) {
+        if limit == 0 {
+            return;
+        }
+        let fst = self.fst.as_fst();
+        let mut node = fst.root();
+        let mut out = Output::zero();
+        for &byte in prefix.as_bytes() {
+            let Some(i) = node.find_input(byte) else {
+                return;
+            };
+            let t = node.transition(i);
+            out = out.cat(t.out);
+            node = fst.node(t.addr);
+        }
+        if node.is_empty() {
+            return;
+        }
+        const INLINE_DEPTH: usize = 32;
+        struct Frame<'f> {
+            node: fst::raw::Node<'f>,
+            next_idx: usize,
+            out: Output,
+            extra: usize,
+        }
+        struct Stack<'f> {
+            inline: [std::mem::MaybeUninit<Frame<'f>>; INLINE_DEPTH],
+            inline_len: usize,
+            overflow: Vec<Frame<'f>>,
+        }
+        impl<'f> Stack<'f> {
+            fn push(&mut self, frame: Frame<'f>) {
+                if self.overflow.is_empty() && self.inline_len < INLINE_DEPTH {
+                    self.inline[self.inline_len].write(frame);
+                    self.inline_len += 1;
+                } else {
+                    self.overflow.push(frame);
+                }
+            }
+            fn last_mut(&mut self) -> Option<&mut Frame<'f>> {
+                if !self.overflow.is_empty() {
+                    self.overflow.last_mut()
+                } else if self.inline_len > 0 {
+                    // SAFETY: `0..self.inline_len` are initialized via `push`.
+                    Some(unsafe { self.inline[self.inline_len - 1].assume_init_mut() })
+                } else {
+                    None
+                }
+            }
+            fn pop(&mut self) {
+                if !self.overflow.is_empty() {
+                    self.overflow.pop();
+                } else if self.inline_len > 0 {
+                    self.inline_len -= 1;
+                    // SAFETY: `inline_len` was previously initialized.
+                    unsafe { self.inline[self.inline_len].assume_init_drop() };
+                }
+            }
+        }
+        impl Drop for Stack<'_> {
+            fn drop(&mut self) {
+                while self.inline_len > 0 {
+                    self.inline_len -= 1;
+                    // SAFETY: `0..self.inline_len` were initialized via `push`.
+                    unsafe { self.inline[self.inline_len].assume_init_drop() };
+                }
+            }
+        }
+        let mut stack = Stack {
+            inline: [const { std::mem::MaybeUninit::uninit() }; INLINE_DEPTH],
+            inline_len: 0,
+            overflow: Vec::new(),
+        };
+        stack.push(Frame {
+            node,
+            next_idx: 0,
+            out,
+            extra: 0,
+        });
+        let mut n = 0usize;
+        while let Some(top) = stack.last_mut() {
+            if top.next_idx >= top.node.len() {
+                stack.pop();
+                continue;
+            }
+            let t = top.node.transition(top.next_idx);
+            top.next_idx += 1;
+            let next_out = top.out.cat(t.out);
+            let next_extra = top.extra + usize::from((t.inp & 0xc0) != 0x80);
+            let child = fst.node(t.addr);
+            if child.is_final() {
+                on_packed(next_extra, next_out.cat(child.final_output()).value());
+                n += 1;
+                if n >= limit {
+                    break;
+                }
+            }
+            if !child.is_empty() {
+                stack.push(Frame {
+                    node: child,
+                    next_idx: 0,
+                    out: next_out,
+                    extra: next_extra,
+                });
             }
         }
     }
@@ -1267,19 +1747,23 @@ fn write_dictionary(
     let mut ent_bytes: Vec<u8> = Vec::with_capacity(entries.len() * ENTRY_LEN);
     let mut builder = fst::MapBuilder::memory();
 
-    // Lay short readings out together. A common-prefix search probes
-    // these groups at nearly every character. Keep the FST keys sorted
-    // and preserve the original tie order within every reading.
-    let bucket = |e: &SourceEntry| match e.reading.len() {
-        0..=3 => 0,
-        4..=6 => 1,
-        7..=9 => 2,
-        _ => 3,
-    };
-    let mut next = [0; 4];
-    for (class, offset) in next.iter_mut().enumerate() {
-        *offset = ent_bytes.len() / ENTRY_LEN;
-        for e in entries.iter().filter(|e| bucket(e) == class) {
+    let mut i = 0;
+    while i < entries.len() {
+        let mut j = i;
+        while j < entries.len() && entries[j].reading == entries[i].reading {
+            j += 1;
+        }
+        let count = j - i;
+        if count > 0xff_ffff {
+            return Err(invalid("too many homophones"));
+        }
+        builder
+            .insert(
+                entries[i].reading.as_bytes(),
+                ((i as u64) << 24) | count as u64,
+            )
+            .map_err(|e| invalid(&e.to_string()))?;
+        for e in &entries[i..j] {
             let off = if let Some(&existing) = string_ids.get(e.surface.as_str()) {
                 existing
             } else {
@@ -1297,56 +1781,7 @@ fn write_dictionary(
             ent_bytes.extend_from_slice(&surf_len.to_le_bytes());
             ent_bytes.extend_from_slice(&off.to_le_bytes());
         }
-    }
-    let mut kana_builder = matrix.is_some().then(fst::MapBuilder::memory);
-    let mut last_probe: Option<([u8; 3], usize, u64)> = None;
-    for group in entries.chunk_by(|a, b| a.reading == b.reading) {
-        let count = group.len();
-        if count > 0xff_ffff {
-            return Err(invalid("too many homophones"));
-        }
-        let first = &mut next[bucket(&group[0])];
-        builder
-            .insert(
-                group[0].reading.as_bytes(),
-                ((*first as u64) << 24) | count as u64,
-            )
-            .map_err(|e| invalid(&e.to_string()))?;
-        let mut key = [0; PROBE];
-        if let Some(kana) = &mut kana_builder
-            && let Some(n) = kana_key(&group[0].reading, &mut key)
-            && n > 0
-        {
-            let len = n.min(3);
-            let prefix = [key[0], key[1], key[2]];
-            let item = if n == PROBE {
-                1u64 << (key[3] % 32)
-            } else if count >= COUNT_LIMIT || *first >= 1 << (32 - COUNT_BITS) {
-                0
-            } else {
-                (((*first as u64) << COUNT_BITS) | count as u64) << 32
-            };
-            if n != PROBE && item == 0 {
-                // Omit the optional index when a range cannot fit in 32 bits.
-                kana_builder = None;
-            } else if let Some((old, old_len, value)) = last_probe.as_mut() {
-                if *old == prefix && *old_len == len {
-                    *value |= item;
-                } else {
-                    kana.insert(&old[..*old_len], *value)
-                        .map_err(|e| invalid(&e.to_string()))?;
-                    last_probe = Some((prefix, len, item));
-                }
-            } else {
-                last_probe = Some((prefix, len, item));
-            }
-        }
-        *first += count;
-    }
-    if let (Some(builder), Some((key, len, value))) = (&mut kana_builder, last_probe) {
-        builder
-            .insert(&key[..len], value)
-            .map_err(|e| invalid(&e.to_string()))?;
+        i = j;
     }
     let entry_count = entries.len();
     drop(string_ids);
@@ -1354,11 +1789,7 @@ fn write_dictionary(
     let fst_bytes = builder.into_inner().map_err(|e| invalid(&e.to_string()))?;
 
     let align = |x: usize| (x + 7) & !7;
-    let kana = kana_builder
-        .map(|b| b.into_inner())
-        .transpose()
-        .map_err(|e| invalid(&e.to_string()))?;
-    let fst_off = HEADER_LEN + kana.as_ref().map_or(0, |v| 16 + align(v.len()));
+    let fst_off = HEADER_LEN;
     let ent_off = align(fst_off + fst_bytes.len());
     let str_off = align(ent_off + ent_bytes.len());
     let conn_off = align(str_off + strings.len());
@@ -1393,12 +1824,6 @@ fn write_dictionary(
     // Stream aligned sections without allocating another dictionary-sized buffer.
     let mut writer = io::BufWriter::new(out);
     writer.write_all(&header)?;
-    if let Some(kana) = kana {
-        writer.write_all(PREFIX_MAGIC)?;
-        writer.write_all(&(kana.len() as u64).to_le_bytes())?;
-        writer.write_all(&kana)?;
-        writer.write_all(&[0; 7][..align(kana.len()) - kana.len()])?;
-    }
     for section in [fst_bytes, ent_bytes, strings] {
         writer.write_all(&section)?;
         writer.write_all(&[0; 7][..align(section.len()) - section.len()])?;
@@ -1418,133 +1843,6 @@ fn write_dictionary(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn kana_index_matches_full_prefixes_and_mixed_readings() {
-        let keys = [
-            "あ",
-            "あい",
-            "あいう",
-            "あいうぁ",
-            "あいうちょう",
-            "あいうえお",
-            "あいうー",
-            "あいうA",
-            "かきくけ",
-            "かきくこ",
-            "こA",
-            "てーぶる",
-            "x",
-            "あ🙂",
-        ];
-        let entries = keys
-            .iter()
-            .enumerate()
-            .map(|(i, &reading)| SourceEntry {
-                reading: reading.into(),
-                lid: 0,
-                rid: 0,
-                cost: i as i16,
-                surface: reading.into(),
-            })
-            .collect();
-        let mut bytes = Vec::new();
-        build(&mut bytes, entries, &["名詞,一般,*,*,*,*,*".into()], &[0]).unwrap();
-        let path = std::env::temp_dir().join(format!("sweet-ime-kana-{}.dict", std::process::id()));
-        std::fs::write(&path, &bytes).unwrap();
-        let mut dict = Dictionary::open(&path).unwrap();
-        let kana = dict.kana.take().unwrap();
-        let results = |d: &Dictionary, text: &str, skip| {
-            let mut rows = Vec::new();
-            let stop =
-                d.common_prefix_indexed_after(text, skip, None, |n, e| rows.push((n, e.cost)));
-            if stop < text.len() {
-                assert!(
-                    !keys
-                        .iter()
-                        .any(|k| k.as_bytes().starts_with(&text.as_bytes()[..=stop]))
-                );
-            }
-            let mut costs = Vec::new();
-            d.common_prefix_costs_after(text, skip, |n, _, _, cost| costs.push((n, cost)));
-            assert_eq!(rows, costs);
-            (
-                rows,
-                d.lookup(text)
-                    .into_iter()
-                    .map(|e| e.cost)
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let mut probes = keys.to_vec();
-        // ぁ and ち share a mask bit. A false positive must go through
-        // the complete FST, and a continuation alone is not an entry.
-        probes.extend(["あいうち", "あいうそ", "かきく", "こ", "あいA", ""]);
-        let all = |d: &Dictionary| {
-            probes
-                .iter()
-                .flat_map(|text| (0..=text.len()).map(move |skip| results(d, text, skip)))
-                .collect::<Vec<_>>()
-        };
-        let reference = all(&dict);
-        dict.kana = Some(kana);
-        assert_eq!(all(&dict), reference);
-        drop(dict);
-        bytes[HEADER_LEN + 16 + 16] ^= 1;
-        std::fs::write(&path, &bytes).unwrap();
-        assert!(Dictionary::open(&path).is_err());
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn length_grouped_entries_keep_lookup_and_prediction_order() {
-        let rows = [
-            ("あ", "亜"),
-            ("あ", "阿"),
-            ("あいうえ", "長"),
-            ("いう", "言う"),
-            ("いうえ", "中"),
-            ("いうえお", "長"),
-            ("お", "尾"),
-        ];
-        let entries = rows
-            .iter()
-            .map(|&(reading, surface)| SourceEntry {
-                reading: reading.into(),
-                lid: 0,
-                rid: 0,
-                cost: 10,
-                surface: surface.into(),
-            })
-            .collect();
-        let mut bytes = Vec::new();
-        build(&mut bytes, entries, &["名詞,一般,*,*,*,*,*".into()], &[0]).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("sweet-ime-groups-{}.dict", std::process::id()));
-        std::fs::write(&path, &bytes).unwrap();
-        let dict = Dictionary::open(&path).unwrap();
-        let mut seen = Vec::new();
-        for text in ["あいうえ", "いうえお", "お"] {
-            dict.common_prefix_lazy(text, |n, e| {
-                assert_eq!(
-                    dict.surface_at(e.surface_offset, e.surface_len() as u16),
-                    e.surface_bytes()
-                );
-                seen.push((&text[..n], e.surface().unwrap()));
-            });
-        }
-        assert_eq!(seen, rows);
-        let predicted = dict.predictive("い", 3);
-        assert_eq!(
-            predicted
-                .iter()
-                .map(|(r, e)| (r.as_str(), e.surface))
-                .collect::<Vec<_>>(),
-            rows[3..6]
-        );
-        drop(dict);
-        let _ = std::fs::remove_file(path);
-    }
 
     #[test]
     fn compact_group_keeps_tie_order_and_special_surfaces() {
@@ -1580,28 +1878,8 @@ mod tests {
         for offset in [17, 1024, 2048, 3072, bytes.len() - 1] {
             for _ in 0..2 {
                 let map = fst::Map::new(bytes.as_slice()).unwrap();
-                assert_eq!(
-                    verify_index(&map, None).is_ok(),
-                    map.as_fst().verify().is_ok()
-                );
+                assert_eq!(verify_index(&map).is_ok(), map.as_fst().verify().is_ok());
                 bytes[offset] ^= 1;
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn crc_state_continues_across_unaligned_windows() {
-        if !is_x86_feature_detected!("sse4.2") {
-            return;
-        }
-        let data: Vec<u8> = (0..19237).map(|i| (i * 13) as u8).collect();
-        // SAFETY: CPU support checked above.
-        unsafe {
-            let whole = extend_crc32c(u32::MAX, &data);
-            for split in [0, 5, 3072, 6147, data.len()] {
-                let crc = extend_crc32c(u32::MAX, &data[..split]);
-                assert_eq!(extend_crc32c(crc, &data[split..]), whole);
             }
         }
     }

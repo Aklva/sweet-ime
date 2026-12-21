@@ -39,11 +39,11 @@ Use GitHub Flow. Create a short-lived branch from the latest `main` for each cha
 
 Merge PRs into `main` with a merge commit (`gh pr merge <n> --merge`) to preserve contributor commits. Delete the work branch after merging. When carrying a contribution in a separate PR, link the original PR in the description for release attribution. If you must recreate a commit, add a `Co-authored-by: Name <email>` trailer using the original author's commit email or GitHub noreply address.
 
-GitHub Actions tests Windows, Android, and Linux. Enable auto-merge per PR when requested to merge after checks. The protected `main` branch requires the six platform CI checks and Pullfrog's `pullfrog-approval` check. It allows only merge commits.
+GitHub Actions tests Windows, Android, and Linux. Enable auto-merge per PR when requested to merge after checks. The protected `main` branch requires six platform CI checks and allows only merge commits. Keep the PR branch up to date with `main`.
 
 A ruleset also requires one approving review on `main` from someone other than the last pusher. Approve a collaborator's PR before merging it. Repository admins can bypass the review only: merge their own PRs with `gh pr merge <n> --merge --admin` after the checks pass. The checks still apply, and auto-merge waits for a review.
 
-Before you merge a PR or enable auto-merge, wait for `pullfrog-approval` on the latest pushed commit. If the automatic review skips a PR, request one by mentioning `@pullfrog` in a PR comment. Read both the review summary and the inline comments. Pullfrog can pass the check with low-severity findings. Fix each valid finding, or reply to explain why you skipped it. Repeat this after every push to the PR. Never tag a release from a merge that has unaddressed review comments.
+Review the latest diff yourself before merging or enabling auto-merge. Pullfrog reviews are optional. Do not wait for `pullfrog-approval` or request a rerun if Pullfrog skips a PR, fails, or reaches its usage limit. Check any available review summaries and inline comments after each push. Fix each valid finding or reply to explain why you skipped it. Never tag a release from a merge that has unaddressed review comments.
 
 ## Conversion Data Feedback
 

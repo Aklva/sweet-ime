@@ -425,9 +425,44 @@ pub fn format_rules(rules: &[Rule]) -> String {
     out
 }
 
+/// The most common built-in composer states are empty or one pending
+/// consonant. Store their letter transitions in one compact string.
+#[derive(Debug, Default)]
+struct Letters {
+    text: String,
+    offsets: Vec<[u16; 3]>,
+}
+
+impl Letters {
+    fn compile(table: &Table) -> Self {
+        let mut steps = Self::default();
+        for pending in std::iter::once(None).chain(('a'..='z').map(Some)) {
+            for ch in 'a'..='z' {
+                let mut c = Composer::new();
+                if let Some(prev) = pending {
+                    c.pending.push(prev);
+                }
+                c.pending.push(ch);
+                c.resolve(table, false);
+                let start = steps.text.len();
+                steps.text.push_str(c.kana());
+                let middle = steps.text.len();
+                steps.text.push_str(c.pending());
+                let end = steps.text.len();
+                assert!(end <= u16::MAX as usize);
+                steps
+                    .offsets
+                    .push([start as u16, middle as u16, end as u16]);
+            }
+        }
+        steps
+    }
+}
+
 /// A compiled romaji table.
 #[derive(Debug)]
 pub struct Table {
+    letters: Letters,
     exact: FastMap<Box<str>, (Box<str>, Box<str>)>,
     /// All proper prefixes of every input key.
     prefixes: FastSet<Box<str>>,
@@ -453,7 +488,11 @@ impl Table {
                 prefixes.insert(k[..i].into());
             }
         }
-        Self { exact, prefixes }
+        Self {
+            exact,
+            prefixes,
+            letters: Letters::default(),
+        }
     }
 
     /// Converts a whole romaji string with this table.
@@ -472,7 +511,11 @@ impl Table {
 
 fn builtin() -> &'static Arc<Table> {
     static TABLE: OnceLock<Arc<Table>> = OnceLock::new();
-    TABLE.get_or_init(|| Arc::new(Table::new(&default_rules())))
+    TABLE.get_or_init(|| {
+        let mut t = Table::new(&default_rules());
+        t.letters = Letters::compile(&t);
+        Arc::new(t)
+    })
 }
 
 static HAS_CUSTOM: AtomicBool = AtomicBool::new(false);
@@ -698,6 +741,22 @@ impl Composer {
     #[inline]
     pub(crate) fn push_with(&mut self, t: &Table, ch: char) {
         let ch = ch.to_ascii_lowercase();
+        if ch.is_ascii_lowercase() && !t.letters.offsets.is_empty() && self.pending.len() <= 1 {
+            let row = match self.pending.as_bytes() {
+                [] => Some(0),
+                &[c @ b'a'..=b'z'] => Some(usize::from(c - b'a') + 1),
+                _ => None,
+            };
+            if let Some(row) = row {
+                let [start, mid, end] = t.letters.offsets[row * 26 + ch as usize - 'a' as usize];
+                self.kana
+                    .push_str(&t.letters.text[start as usize..mid as usize]);
+                self.pending.clear();
+                self.pending
+                    .push_str(&t.letters.text[mid as usize..end as usize]);
+                return;
+            }
+        }
         self.pending.push(ch);
         self.resolve(t, false);
         if is_digit(ch) {
@@ -806,6 +865,10 @@ impl Composer {
 
     pub fn kana(&self) -> &str {
         &self.kana
+    }
+
+    pub(crate) fn append_resolved(&mut self, suffix: &str) {
+        self.kana.push_str(suffix);
     }
 
     pub fn pending(&self) -> &str {
@@ -935,6 +998,23 @@ pub fn to_katakana(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_letter_steps_match_general_composition() {
+        let general = Table::new(&default_rules());
+        for first in 'a'..='z' {
+            for second in 'a'..='z' {
+                for third in 'a'..='z' {
+                    let keys = format!("{first}{second}{third}");
+                    assert_eq!(
+                        builtin().to_hiragana(&keys),
+                        general.to_hiragana(&keys),
+                        "{keys}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn basic() {

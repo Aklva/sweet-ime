@@ -634,3 +634,103 @@ fn context_digit_widening_skips_ascii_alphanumeric_tokens() {
     assert_eq!(res[2].segments[0].words[0].surface, "Python");
     assert_eq!(res[2].segments[0].words[1].surface, "30");
 }
+
+#[test]
+fn picks_survive_eviction_but_respect_context_costs_and_clear() {
+    let state = RerankState::with_normal_memory();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reranker = CountingReranker {
+        calls: calls.clone(),
+        result: None,
+        barrier: None,
+    };
+    let mut cands = [
+        sample_conversion("安曇野", 100, 100),
+        sample_conversion("あずみ野", 200, 200),
+    ];
+    let run = |text: &str, ctx: &str, items: &[Conversion], memoize: bool| {
+        state.cached_choice(&reranker, text, ctx, items, true, memoize)
+    };
+    assert_eq!(run("あずみの", "", &cands, true), Some(0));
+    for i in 0..24 {
+        run(&i.to_string(), "", &cands, true);
+    }
+    assert_eq!(run("あずみの", "", &cands, true), Some(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 25);
+    // Score requests must still execute the reranker, even with a saved pick.
+    crate::rerank_scores::capture(|| run("あずみの", "", &cands, true));
+    assert_eq!(calls.load(Ordering::SeqCst), 26);
+    run("あずみの", "", &cands, false);
+    run("あずみの", "長野", &cands, true);
+    cands[0].segments[0].words[0].learned = true;
+    run("あずみの", "", &cands, true);
+    cands[1].cost = 50;
+    assert_eq!(run("あずみの", "", &cands, true), Some(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 30);
+    state.clear();
+    run("あずみの", "", &cands, true);
+    assert_eq!(calls.load(Ordering::SeqCst), 31);
+}
+
+#[test]
+fn cancelled_or_cleared_picks_do_not_repopulate_the_cache() {
+    struct Clearing<'a>(&'a RerankState, AtomicUsize);
+    impl Reranker for Clearing<'_> {
+        fn choose(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.0.clear();
+            }
+            Some(0)
+        }
+    }
+    let state = RerankState::default();
+    let reranker = Clearing(&state, AtomicUsize::new(0));
+    let cands = [sample_conversion("安曇野", 100, 100)];
+    let run = || state.cached_choice(&reranker, "あずみの", "", &cands, true, true);
+    run();
+    crate::cancel::with_flag(&Arc::new(std::sync::atomic::AtomicBool::new(true)), run);
+    run();
+    run();
+    assert_eq!(reranker.1.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn fast_decisions_recheck_spelling_before_reuse() {
+    struct Spelling(AtomicUsize);
+    impl Reranker for Spelling {
+        fn choose(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+            Some(0)
+        }
+        fn fast_decide(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[Conversion],
+            cost: &dyn Fn(&str) -> Option<i32>,
+        ) -> Option<FastDecision> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some(FastDecision::Pick(if cost("安曇野").is_some() {
+                0
+            } else {
+                1
+            }))
+        }
+    }
+    let state = RerankState::with_normal_memory();
+    let cands = [
+        sample_conversion("安曇野", 100, 100),
+        sample_conversion("あずみ野", 200, 200),
+    ];
+    let spelling = Spelling(AtomicUsize::new(0));
+    let run = |text: &str, cost: Option<i32>| {
+        state.cached_fast_decide(&spelling, text, "", &cands, &|_| cost, true)
+    };
+    assert_eq!(run("あずみの", Some(1)), Some(FastDecision::Pick(0)));
+    for i in 0..24 {
+        run(&i.to_string(), None);
+    }
+    assert_eq!(run("あずみの", Some(1)), Some(FastDecision::Pick(0)));
+    assert_eq!(spelling.0.load(Ordering::SeqCst), 25);
+    assert_eq!(run("あずみの", None), Some(FastDecision::Pick(1)));
+    assert_eq!(spelling.0.load(Ordering::SeqCst), 26);
+}

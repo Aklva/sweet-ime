@@ -31,7 +31,7 @@ use crate::keymap::{ACTIONS, Binding, Chord, KEYMAP_VERSION, Keymap, WHENS, When
 use crate::session::options::{DEFAULT_LIVE_DEBOUNCE_MS, MAX_LIVE_DEBOUNCE_MS};
 use crate::session::{
     AnimationSpeed, CandidateFontWeight, CandidateNumberLabelStyle, Options, PunctuationStyle,
-    ReadingColor,
+    ReadingColor, TypedInputStyle,
 };
 use crate::theme::{
     AcrylicBlur, MAX_PANEL_PADDING, MIN_BG_ALPHA, MIN_PANEL_PADDING, SavedUserTheme, Theme,
@@ -238,6 +238,10 @@ pub fn options_to_table(o: &Options) -> Table {
         "show_typed_input".into(),
         Value::Boolean(o.show_typed_input),
     );
+    t.insert(
+        "typed_input_style".into(),
+        Value::String(o.typed_input_style.id().into()),
+    );
     t.insert("neural".into(), Value::Boolean(o.neural));
     t.insert("learning".into(), Value::Boolean(o.learning));
     t.insert("private_mode".into(), Value::Boolean(o.private_mode));
@@ -329,6 +333,11 @@ pub fn options_from_table(t: &Table) -> Options {
             "show_typed_input" => {
                 if let Some(b) = parse_bool(v) {
                     o.show_typed_input = b;
+                }
+            }
+            "typed_input_style" => {
+                if let Some(style) = v.as_str().and_then(TypedInputStyle::from_id) {
+                    o.typed_input_style = style;
                 }
             }
             "neural" => {
@@ -1176,6 +1185,7 @@ mod tests {
             simeji_cloud: true,
             google_cloud: true,
             show_typed_input: true,
+            typed_input_style: TypedInputStyle::Reading,
             neural: false,
             learning: true,
             private_mode: true,

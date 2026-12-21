@@ -20,7 +20,7 @@ mod traditional;
 use rerank::RerankState;
 pub use rerank::{FastDecision, Reranker};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Word {
     pub reading: String,
     pub surface: String,
@@ -33,14 +33,14 @@ pub struct Word {
     pub user: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Segment {
     pub reading: String,
     pub surface: String,
     pub words: Vec<Word>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Conversion {
     pub segments: Vec<Segment>,
     pub cost: i32,
@@ -186,6 +186,9 @@ pub trait ConverterApi: Send + Sync {
 }
 
 pub struct Converter {
+    // One context-free kana result. Mutable dictionaries are probed before lookup.
+    last_kana: Mutex<Option<(String, bool, Conversion)>>,
+    completions: Mutex<CompletionCache>,
     stats: Option<Box<context_stats::ContextStats>>,
     dict: Dictionary,
     kana_index: crate::dict::KanaIndex,
@@ -221,11 +224,103 @@ pub struct Converter {
     private_mode_on: AtomicBool,
     english_on: AtomicBool,
     katakana_on: AtomicBool,
+    history_active: AtomicBool,
+    user_dict_active: AtomicBool,
+    external_active: AtomicBool,
     /// Recent reranker decisions: (reading, left context, candidates) -> index.
     rerank: RerankState,
     /// Words typed by their spelling in the current compositions, as
     /// (reading, spelling), newest last (see [`Converter::note_typed_word`]).
     typed: Mutex<Vec<(String, String)>>,
+}
+
+// Only immutable system dictionary suggestions. Learned, user and external
+// entries are checked before every lookup.
+struct Completion {
+    hash: u64,
+    prefix: String,
+    previous: Option<u16>,
+    words: Vec<String>,
+}
+
+const COMPLETION_SETS: usize = 512;
+const COMPLETION_WAYS: usize = 4;
+const COMPLETION_SLOTS: usize = COMPLETION_SETS * COMPLETION_WAYS;
+const PREFIX_BUCKET_SETS: usize = 32;
+const PREFIX_BUCKET_WAYS: usize = 4;
+const PREFIX_BUCKET_SLOTS: usize = PREFIX_BUCKET_SETS * PREFIX_BUCKET_WAYS;
+const PREFIX_SEEN_SLOTS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct PrefixEntry {
+    base_score: i32,
+    seq: u32,
+    lid: u16,
+    ent_idx: u32,
+}
+
+struct PrefixBucket {
+    hash: u64,
+    prefix: String,
+    entries: Box<[PrefixEntry]>,
+}
+
+#[derive(Default)]
+pub(super) struct CompletionCache {
+    entries: Vec<Option<Completion>>,
+    buckets: Vec<Option<PrefixBucket>>,
+    seen: Vec<u64>,
+}
+
+impl CompletionCache {
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.buckets.is_empty() && self.seen.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct U16Hasher(u64);
+
+impl std::hash::Hasher for U16Hasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x0100_0000_01b3) ^ u64::from(b);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[inline]
+fn prefix_hash(prefix: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in prefix.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn completion_key(prefix: &str, previous: Option<u16>) -> Option<(u64, usize)> {
+    if prefix.is_empty() || prefix.len() > 48 {
+        return None;
+    }
+    let h = prefix_hash(prefix)
+        ^ u64::from(previous.unwrap_or(u16::MAX)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (u64::from(previous.is_some()) << 16);
+    Some((h, (h as usize) & (COMPLETION_SETS - 1)))
 }
 
 /// How many typed words [`Converter::note_typed_word`] keeps.
@@ -333,18 +428,25 @@ impl ConverterApi for Converter {
         budget: std::time::Duration,
     ) -> Option<(usize, i64)> {
         let deadline = (!budget.is_zero()).then(|| std::time::Instant::now() + budget);
-        self.score_typos(|cost| {
-            let base = cost(typed);
+        self.score_typos_bounded(|cost| {
+            let base = cost(typed, i32::MAX);
             let mut best = None;
             let mut best_gain = i64::MIN;
             for (index, reading) in readings.iter().enumerate() {
-                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                if index & 7 == 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     break;
                 }
-                let gain = i64::from(base)
-                    - i64::from(cost(reading))
-                    - i64::from(penalties.get(index).copied().unwrap_or(0));
-                if gain > min_gains.get(index).copied().unwrap_or(i64::MAX) && gain > best_gain {
+                let penalty = i64::from(penalties.get(index).copied().unwrap_or(0));
+                let min_gain = min_gains.get(index).copied().unwrap_or(i64::MAX);
+                let needed = min_gain.max(best_gain);
+                let upper = if needed == i64::MAX {
+                    continue;
+                } else {
+                    (i64::from(base) - penalty - needed).clamp(i32::MIN as i64, i32::MAX as i64)
+                        as i32
+                };
+                let gain = i64::from(base) - i64::from(cost(reading, upper)) - penalty;
+                if gain > min_gain && gain > best_gain {
                     best_gain = gain;
                     best = Some((index, gain));
                 }
@@ -435,6 +537,7 @@ impl Converter {
         }
         Self {
             dict,
+            last_kana: Mutex::default(),
             stats: None,
             kana_index: Default::default(),
             reranker: None,
@@ -455,8 +558,12 @@ impl Converter {
             private_mode_on: AtomicBool::new(false),
             english_on: AtomicBool::new(true),
             katakana_on: AtomicBool::new(true),
+            history_active: AtomicBool::new(false),
+            user_dict_active: AtomicBool::new(false),
+            external_active: AtomicBool::new(false),
             rerank: RerankState::default(),
             typed: Mutex::new(Vec::new()),
+            completions: Mutex::new(CompletionCache::default()),
         }
     }
 
@@ -476,6 +583,7 @@ impl Converter {
     }
 
     pub fn with_history(self, h: UserHistory) -> Self {
+        self.history_active.store(h.is_configured(), Relaxed);
         *self.history.lock().unwrap_or_else(|e| e.into_inner()) = h;
         self
     }
@@ -485,11 +593,13 @@ impl Converter {
     }
 
     pub fn with_user_dict(self, d: UserDictionary) -> Self {
+        self.user_dict_active.store(d.is_configured(), Relaxed);
         *self.user_dict.lock().unwrap_or_else(|e| e.into_inner()) = d;
         self
     }
 
     pub fn with_external_dictionaries(self, d: crate::external_dict::ExternalDictionaries) -> Self {
+        self.external_active.store(d.is_configured(), Relaxed);
         *self.external.lock().unwrap_or_else(|e| e.into_inner()) = d;
         self
     }
@@ -531,7 +641,9 @@ impl Converter {
     }
 
     pub fn forget(&self, reading: &str, surface: &str) {
-        self.history().forget(reading, surface);
+        if self.history_active.load(Relaxed) {
+            self.history().forget(reading, surface);
+        }
     }
 
     /// Turns neural reranking and user learning on or off.
@@ -555,7 +667,7 @@ impl Converter {
     /// User dictionary abbreviations whose reading is exactly `reading`
     /// (ありがとうございます。 for あり), in dictionary order.
     pub fn abbreviations(&self, reading: &str) -> Vec<String> {
-        if self.private_mode() {
+        if self.private_mode() || !self.user_dict_active.load(Relaxed) {
             return Vec::new();
         }
         self.user_dict()
@@ -596,7 +708,7 @@ impl Converter {
                 out.push(s.to_owned());
             }
         };
-        if self.learning_enabled() {
+        if self.learning_enabled() && self.history_active.load(Relaxed) {
             let h = self.history();
             for (_, e) in h.predictive(prefix) {
                 if out.len() >= n {
@@ -607,7 +719,11 @@ impl Converter {
         }
         // Then user dictionary words, including an exact reading (words
         // registered as suggestion-only appear nowhere else).
-        if !prefix.is_empty() && !self.private_mode() && out.len() < n {
+        if !prefix.is_empty()
+            && !self.private_mode()
+            && self.user_dict_active.load(Relaxed)
+            && out.len() < n
+        {
             for w in self.user_dict().predictive(prefix) {
                 if out.len() >= n {
                     break;
@@ -617,7 +733,11 @@ impl Converter {
         }
         // Then external dictionary words, which the system dictionary's
         // predictions below would not include.
-        if !prefix.is_empty() && !self.private_mode() && out.len() < n {
+        if !prefix.is_empty()
+            && !self.private_mode()
+            && self.external_active.load(Relaxed)
+            && out.len() < n
+        {
             let external = self.external();
             for d in external.dicts() {
                 for surface in d.predictive(prefix, n) {
@@ -631,41 +751,181 @@ impl Converter {
         if out.len() >= n {
             return out;
         }
-        let need = n - out.len();
-        // Full names (a family name joined to a given name) are seldom what
-        // a prefix means and read like other words: ほしいな would suggest
-        // 星井七瀬. Learned and user words above still predict them.
+        let cache = if n == 5 && !self.private_mode() {
+            completion_key(prefix, previous)
+        } else {
+            None
+        };
+        let mut build_bucket = false;
+        if let Some((hash, set)) = cache {
+            let p_hash = prefix_hash(prefix);
+            let mut table = self.completions.lock().unwrap_or_else(|e| e.into_inner());
+            let base = set * COMPLETION_WAYS;
+            if let Some(end) = table
+                .entries
+                .get(base..base + COMPLETION_WAYS)
+                .and_then(|slice| {
+                    slice.iter().position(|slot| {
+                        slot.as_ref().is_some_and(|hit| {
+                            hit.hash == hash && hit.previous == previous && hit.prefix == prefix
+                        })
+                    })
+                })
+            {
+                table.entries[base..=base + end].rotate_right(1);
+                let words = &table.entries[base].as_ref().unwrap().words;
+                for surface in words {
+                    if out.len() >= n {
+                        break;
+                    }
+                    push_unique(surface, &mut out);
+                }
+                return out;
+            }
+            let b_set = (p_hash as usize) & (PREFIX_BUCKET_SETS - 1);
+            let b_base = b_set * PREFIX_BUCKET_WAYS;
+            if let Some(end) = table
+                .buckets
+                .get(b_base..b_base + PREFIX_BUCKET_WAYS)
+                .and_then(|slice| {
+                    slice.iter().position(|slot| {
+                        slot.as_ref()
+                            .is_some_and(|b| b.hash == p_hash && b.prefix == prefix)
+                    })
+                })
+            {
+                table.buckets[b_base..=b_base + end].rotate_right(1);
+                let sys_words = {
+                    let bucket = table.buckets[b_base].as_ref().unwrap();
+                    self.score_prefix_bucket(&bucket.entries, previous, n)
+                };
+                for surface in &sys_words {
+                    if out.len() >= n {
+                        break;
+                    }
+                    push_unique(surface, &mut out);
+                }
+                if sys_words.iter().all(|s| s.len() <= 96) {
+                    if table.entries.len() < COMPLETION_SLOTS {
+                        table.entries.resize_with(COMPLETION_SLOTS, || None);
+                    }
+                    table.entries[base..base + COMPLETION_WAYS].rotate_right(1);
+                    table.entries[base] = Some(Completion {
+                        hash,
+                        prefix: prefix.to_owned(),
+                        previous,
+                        words: sys_words,
+                    });
+                }
+                return out;
+            }
+            if prefix.len() <= 18 {
+                let seen_idx = (p_hash as usize) & (PREFIX_SEEN_SLOTS - 1);
+                if table.seen.get(seen_idx).copied() == Some(p_hash) {
+                    build_bucket = true;
+                } else {
+                    if table.seen.len() < PREFIX_SEEN_SLOTS {
+                        table.seen.resize(PREFIX_SEEN_SLOTS, 0);
+                    }
+                    table.seen[seen_idx] = p_hash;
+                }
+            }
+        }
+        let sys_need = if cache.is_some() { n } else { n - out.len() };
+        let mut new_bucket: Option<(u64, Box<[PrefixEntry]>)> = None;
+        let sys_words = if build_bucket {
+            let entries = self.collect_prefix_bucket(prefix, sys_need);
+            let words = self.score_prefix_bucket(&entries, previous, sys_need);
+            new_bucket = Some((prefix_hash(prefix), entries));
+            words
+        } else {
+            self.scan_completions_for(prefix, previous, sys_need)
+        };
+        for surface in &sys_words {
+            if out.len() >= n {
+                break;
+            }
+            push_unique(surface, &mut out);
+        }
+        if let Some((hash, set)) = cache {
+            let store_words = sys_words.iter().all(|s| s.len() <= 96);
+            if store_words || new_bucket.is_some() {
+                let mut table = self.completions.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((p_hash, entries)) = new_bucket {
+                    if table.buckets.len() < PREFIX_BUCKET_SLOTS {
+                        table.buckets.resize_with(PREFIX_BUCKET_SLOTS, || None);
+                    }
+                    let b_base =
+                        ((p_hash as usize) & (PREFIX_BUCKET_SETS - 1)) * PREFIX_BUCKET_WAYS;
+                    table.buckets[b_base..b_base + PREFIX_BUCKET_WAYS].rotate_right(1);
+                    table.buckets[b_base] = Some(PrefixBucket {
+                        hash: p_hash,
+                        prefix: prefix.to_owned(),
+                        entries,
+                    });
+                }
+                if store_words {
+                    if table.entries.len() < COMPLETION_SLOTS {
+                        table.entries.resize_with(COMPLETION_SLOTS, || None);
+                    }
+                    let base = set * COMPLETION_WAYS;
+                    table.entries[base..base + COMPLETION_WAYS].rotate_right(1);
+                    table.entries[base] = Some(Completion {
+                        hash,
+                        prefix: prefix.to_owned(),
+                        previous,
+                        words: sys_words,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn scan_completions_for(
+        &self,
+        prefix: &str,
+        previous: Option<u16>,
+        sys_need: usize,
+    ) -> Vec<String> {
         let full_name_pos = self.full_name_pos;
         let conn_row = previous.and_then(|rid| self.dict.connection_row_le(rid));
-        let mut top: Vec<(i32, usize, &str)> = Vec::with_capacity(need + 1);
+        let row_min_conn = previous.map_or(0, |rid| self.dict.row_min_connection(rid));
+        let cutoff = std::cell::Cell::new(i32::MAX);
+        let mut top: Vec<(i32, usize, &str)> = Vec::with_capacity(sys_need + 1);
         let mut order = 0usize;
-        self.dict
-            .for_each_completion_lazy(prefix, 3000, |extra_chars, e| {
+        self.dict.for_each_completion_bounded(
+            prefix,
+            3000,
+            &cutoff,
+            row_min_conn,
+            700,
+            |_, extra_chars, lid, rid, cost, get_surface| {
                 let extra_penalty = 700 * extra_chars as i32;
                 if extra_penalty == 0 {
                     return false;
                 }
-                let base_score = i32::from(e.cost) + extra_penalty;
-                if full_name_pos == Some((e.lid, e.rid)) {
+                let base_score = i32::from(cost) + extra_penalty;
+                if top.len() == sys_need
+                    && base_score.saturating_add(row_min_conn) >= top[sys_need - 1].0
+                {
+                    return false;
+                }
+                if full_name_pos == Some((lid, rid)) {
                     return true;
                 }
                 let connection = match (conn_row, previous) {
-                    (Some(row), _) => i32::from(row[e.lid as usize]),
-                    (None, Some(rid)) => self.dict.connection(rid, e.lid),
+                    (Some(row), _) => i32::from(row[lid as usize]),
+                    (None, Some(rid)) => self.dict.connection(rid, lid),
                     (None, None) => 0,
                 };
                 let score = base_score + connection;
-                if top.len() == need && score >= top[need - 1].0 {
-                    // Entries per reading are sorted by cost ascending; with no
-                    // connection cost, no later homophone can beat `top[need - 1]`.
-                    return previous.is_some();
+                if top.len() == sys_need && score >= top[sys_need - 1].0 {
+                    return true;
                 }
-                let Some(surface) = e.surface() else {
+                let Some(surface) = get_surface() else {
                     return true;
                 };
-                if out.iter().any(|existing| existing == surface) {
-                    return true;
-                }
                 let cur_order = order;
                 order += 1;
                 if let Some(existing) = top.iter_mut().find(|x| x.2 == surface) {
@@ -677,14 +937,150 @@ impl Converter {
                 } else {
                     top.push((score, cur_order, surface));
                     top.sort_unstable_by_key(|&(s, o, _)| (s, o));
-                    top.truncate(need);
+                    top.truncate(sys_need);
+                }
+                if top.len() == sys_need {
+                    cutoff.set(top[sys_need - 1].0);
                 }
                 true
-            });
-        for (_, _, surface) in top {
-            out.push(surface.to_owned());
+            },
+        );
+        top.into_iter().map(|(_, _, s)| s.to_owned()).collect()
+    }
+
+    fn collect_prefix_bucket(&self, prefix: &str, sys_need: usize) -> Box<[PrefixEntry]> {
+        let full_name_pos = self.full_name_pos;
+        let g_min_conn = self.dict.global_min_connection();
+        let g_max_conn = self.dict.global_max_connection();
+        let spread = g_max_conn.saturating_sub(g_min_conn);
+        let cutoff = std::cell::Cell::new(i32::MAX);
+        let mut worst: Vec<(i32, u32, &str)> = Vec::with_capacity(sys_need + 1);
+        type CompletionBucket<'a> = Vec<(i32, u32, u32, &'a str)>;
+        let mut by_lid: std::collections::HashMap<
+            u16,
+            CompletionBucket<'_>,
+            std::hash::BuildHasherDefault<U16Hasher>,
+        > = Default::default();
+        let mut seq = 0u32;
+        self.dict.for_each_completion_bounded(
+            prefix,
+            3000,
+            &cutoff,
+            0,
+            700,
+            |ent_idx, extra_chars, lid, rid, cost, get_surface| {
+                if extra_chars == 0 {
+                    return false;
+                }
+                let base_score = i32::from(cost) + 700 * extra_chars as i32;
+                let u_cut = cutoff.get();
+                if u_cut != i32::MAX && base_score >= u_cut {
+                    return false;
+                }
+                if full_name_pos == Some((lid, rid)) {
+                    return true;
+                }
+                let cur_seq = seq;
+                seq += 1;
+                if let Some(existing) = by_lid.get(&lid)
+                    && existing.len() == sys_need
+                    && (base_score, cur_seq) >= (existing[sys_need - 1].0, existing[sys_need - 1].1)
+                {
+                    return true;
+                }
+                let Some(surface) = get_surface() else {
+                    return true;
+                };
+                if let Some(existing) = worst.iter_mut().find(|x| x.2 == surface) {
+                    if (base_score, cur_seq) < (existing.0, existing.1) {
+                        existing.0 = base_score;
+                        existing.1 = cur_seq;
+                        worst.sort_unstable_by_key(|&(s, q, _)| (s, q));
+                    }
+                } else if worst.len() < sys_need || base_score < worst[sys_need - 1].0 {
+                    worst.push((base_score, cur_seq, surface));
+                    worst.sort_unstable_by_key(|&(s, q, _)| (s, q));
+                    worst.truncate(sys_need);
+                    if worst.len() == sys_need {
+                        cutoff.set(worst[sys_need - 1].0.saturating_add(spread));
+                    }
+                }
+                let list = by_lid
+                    .entry(lid)
+                    .or_insert_with(|| Vec::with_capacity(sys_need));
+                if let Some(existing) = list.iter_mut().find(|x| x.3 == surface) {
+                    if (base_score, cur_seq) < (existing.0, existing.1) {
+                        existing.0 = base_score;
+                        existing.1 = cur_seq;
+                        existing.2 = ent_idx;
+                        list.sort_unstable_by_key(|&(s, q, _, _)| (s, q));
+                    }
+                } else {
+                    list.push((base_score, cur_seq, ent_idx, surface));
+                    list.sort_unstable_by_key(|&(s, q, _, _)| (s, q));
+                    list.truncate(sys_need);
+                }
+                true
+            },
+        );
+        let final_cut = cutoff.get();
+        let mut entries = Vec::with_capacity(by_lid.len() * 2);
+        for (lid, list) in by_lid {
+            for (base_score, seq, ent_idx, _) in list {
+                if final_cut == i32::MAX || base_score < final_cut {
+                    entries.push(PrefixEntry {
+                        base_score,
+                        seq,
+                        lid,
+                        ent_idx,
+                    });
+                }
+            }
         }
-        out
+        entries.sort_unstable_by_key(|e| (e.base_score, e.seq));
+        entries.into_boxed_slice()
+    }
+
+    fn score_prefix_bucket(
+        &self,
+        entries: &[PrefixEntry],
+        previous: Option<u16>,
+        sys_need: usize,
+    ) -> Vec<String> {
+        let conn_row = previous.and_then(|rid| self.dict.connection_row_le(rid));
+        let row_min_conn = previous.map_or(0, |rid| self.dict.row_min_connection(rid));
+        let mut top: Vec<(i32, u32, &str)> = Vec::with_capacity(sys_need + 1);
+        for &entry in entries {
+            if top.len() == sys_need
+                && entry.base_score.saturating_add(row_min_conn) >= top[sys_need - 1].0
+            {
+                break;
+            }
+            let connection = match (conn_row, previous) {
+                (Some(row), _) => i32::from(row[entry.lid as usize]),
+                (None, Some(rid)) => self.dict.connection(rid, entry.lid),
+                (None, None) => 0,
+            };
+            let score = entry.base_score + connection;
+            if top.len() == sys_need && score >= top[sys_need - 1].0 {
+                continue;
+            }
+            let Some(surface) = self.dict.completion_surface(entry.ent_idx) else {
+                continue;
+            };
+            if let Some(existing) = top.iter_mut().find(|x| x.2 == surface) {
+                if (score, entry.seq) < (existing.0, existing.1) {
+                    existing.0 = score;
+                    existing.1 = entry.seq;
+                    top.sort_unstable_by_key(|&(s, o, _)| (s, o));
+                }
+            } else {
+                top.push((score, entry.seq, surface));
+                top.sort_unstable_by_key(|&(s, o, _)| (s, o));
+                top.truncate(sys_need);
+            }
+        }
+        top.into_iter().map(|(_, _, s)| s.to_owned()).collect()
     }
 
     /// Suggestions for text being typed: completions of the whole reading,
@@ -715,7 +1111,7 @@ impl Converter {
         let Some((last, head)) = best.and_then(|conv| conv.segments.split_last()) else {
             return out;
         };
-        let mut surface: String = head.iter().map(|s| s.surface.as_str()).collect();
+        let mut surface: Option<String> = None;
         let previous = head
             .last()
             .and_then(|segment| segment.words.last())
@@ -725,34 +1121,50 @@ impl Converter {
         if let Some((penultimate, earlier)) =
             head.split_last().filter(|(_, earlier)| !earlier.is_empty())
         {
-            let prefix = format!("{}{}", penultimate.reading, last.reading);
+            let p_len = penultimate.reading.len() + last.reading.len();
+            let owned_prefix;
+            let prefix: &str = if text.len() >= p_len
+                && text[text.len() - last.reading.len()..] == last.reading
+                && text[text.len() - p_len..text.len() - last.reading.len()] == penultimate.reading
+            {
+                &text[text.len() - p_len..]
+            } else {
+                owned_prefix = format!("{}{}", penultimate.reading, last.reading);
+                &owned_prefix
+            };
             if prefix.chars().count() >= 4 {
-                Self::append_predictions(
-                    &mut out,
-                    self.predict_after(
-                        &prefix,
-                        n,
-                        earlier.last().and_then(|s| s.words.last()).map(|w| w.rid),
-                    ),
-                    &surface[..surface.len() - penultimate.surface.len()],
+                let preds = self.predict_after(
+                    prefix,
                     n,
+                    earlier.last().and_then(|s| s.words.last()).map(|w| w.rid),
                 );
+                if !preds.is_empty() {
+                    let s = surface
+                        .get_or_insert_with(|| head.iter().map(|s| s.surface.as_str()).collect());
+                    Self::append_predictions(
+                        &mut out,
+                        preds,
+                        &s[..s.len() - penultimate.surface.len()],
+                        n,
+                    );
+                }
             }
         }
         let min_tail = min_tail_chars.max(1);
         if !head.is_empty() && out.len() < n && last.reading.chars().count() >= min_tail {
-            Self::append_predictions(
-                &mut out,
-                self.predict_after(&last.reading, n, previous),
-                &surface,
-                n,
-            );
+            let preds = self.predict_after(&last.reading, n, previous);
+            if !preds.is_empty() {
+                let s = surface
+                    .get_or_insert_with(|| head.iter().map(|s| s.surface.as_str()).collect());
+                Self::append_predictions(&mut out, preds, s, n);
+            }
         }
         // If no completion fits the bunsetsu, a noun in it may already
         // be complete (お返事 | あり). Leave verb inflections intact: a noun
         // followed by する (作成 | した, 連絡 | します) is a verb, and the rest
         // is its inflection rather than the start of another word.
         let mut tail = last.reading.as_str();
+        let mut prefix_words_len = 0usize;
         for (i, word) in last.words.iter().enumerate() {
             if !out.is_empty() {
                 break;
@@ -761,7 +1173,7 @@ impl Converter {
                 break;
             };
             tail = rest;
-            surface.push_str(&word.surface);
+            prefix_words_len += word.surface.len();
             if tail.chars().count() < min_tail {
                 break;
             }
@@ -773,12 +1185,17 @@ impl Converter {
                 break;
             }
             if self.dict.pos_class(word.rid) == PosClass::Noun {
-                Self::append_predictions(
-                    &mut out,
-                    self.predict_after(tail, n, Some(word.rid)),
-                    &surface,
-                    n,
-                );
+                let preds = self.predict_after(tail, n, Some(word.rid));
+                if !preds.is_empty() {
+                    let base_s = surface
+                        .get_or_insert_with(|| head.iter().map(|s| s.surface.as_str()).collect());
+                    let mut full_prefix = String::with_capacity(base_s.len() + prefix_words_len);
+                    full_prefix.push_str(base_s);
+                    for w in &last.words[..=i] {
+                        full_prefix.push_str(&w.surface);
+                    }
+                    Self::append_predictions(&mut out, preds, &full_prefix, n);
+                }
             }
         }
         out

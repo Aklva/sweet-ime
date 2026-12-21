@@ -13,13 +13,13 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sweet_core_ipc::sandbox::{self, SandboxPaths};
 
 use sweet_core_ipc::{
-    CALL_TIMEOUT, Client, Connection, Endpoint, READ_TIMEOUT, ReaderSlot, Request, Response,
+    CALL_TIMEOUT, Client, Endpoint, READ_TIMEOUT, ReaderSlot, Request, RequestQueue, Response,
     Server, deadline_after, default_token, read_endpoint, read_json, write_json,
 };
 use sweet_engine::{Converter, ConverterApi, Dictionary, Options, paths};
@@ -398,80 +398,10 @@ impl Drop for CancelGuard<'_> {
 }
 
 const MAX_PIPE_READERS: usize = 16;
-const MAX_QUEUED_PIPE_REQUESTS: usize = 16;
-
-#[derive(Default)]
-struct PipeQueueState {
-    items: VecDeque<(Connection, Request)>,
-    shutdown: Option<Connection>,
-    closed: bool,
-}
-
-struct PipeQueue {
-    lock: Mutex<PipeQueueState>,
-    cv: Condvar,
-}
-
-impl PipeQueue {
-    fn new() -> Self {
-        Self {
-            lock: Mutex::new(PipeQueueState::default()),
-            cv: Condvar::new(),
-        }
-    }
-
-    fn push_normal(
-        &self,
-        conn: Connection,
-        req: Request,
-    ) -> Result<(), (Connection, &'static str)> {
-        let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || state.shutdown.is_some() {
-            return Err((conn, "the core is shutting down"));
-        }
-        if state.items.len() >= MAX_QUEUED_PIPE_REQUESTS {
-            return Err((conn, "the core queue is full"));
-        }
-        state.items.push_back((conn, req));
-        self.cv.notify_one();
-        Ok(())
-    }
-
-    fn push_shutdown(&self, conn: Connection) {
-        let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if state.shutdown.is_none() {
-            state.shutdown = Some(conn);
-        }
-        self.cv.notify_all();
-    }
-
-    fn close(&self) {
-        let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        state.closed = true;
-        self.cv.notify_all();
-    }
-
-    fn pop(&self) -> Option<(Connection, Request)> {
-        let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(conn) = state.shutdown.take() {
-                return Some((conn, Request::Shutdown));
-            }
-            if let Some(item) = state.items.pop_front() {
-                return Some(item);
-            }
-            if state.closed {
-                return None;
-            }
-            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
 fn serve_pipe(server: Server, converter: &Arc<Converter>) {
     let waker = server.waker();
     let cancels = Arc::new(CancelRegistry::default());
-    let queue = Arc::new(PipeQueue::new());
+    let queue = Arc::new(RequestQueue::core());
     let worker_converter = Arc::clone(converter);
     let worker_cancels = Arc::clone(&cancels);
     let worker_queue = Arc::clone(&queue);

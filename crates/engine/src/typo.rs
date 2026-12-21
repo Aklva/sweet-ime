@@ -6,7 +6,28 @@
 //! original's, by more than a per-edit penalty.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Duration;
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("IdentityHasher only hashes u64")
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 use crate::converter::ConverterApi;
 use crate::romaji::{self, Composer};
@@ -218,13 +239,33 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
         composer.flush_with(table);
         let orig_kana = composer.kana();
         let mut variant = Composer::new();
-        let mut out: Vec<(EditSpec, String, Slip)> = Vec::new();
-        // Map FNV-1a hash of `kana` to its index in `out`, avoiding a second
+        // A digit can rewrite punctuation already emitted by the composer.
+        let reuse_tail = b.iter().all(|ch| ch.is_ascii_alphabetic());
+        // An edit cannot remove letters already emitted in its prefix.
+        // Likewise a reused suffix must be free of unresolved letters.
+        let first_letter = orig_kana
+            .bytes()
+            .position(|c| c.is_ascii_alphabetic())
+            .unwrap_or(orig_kana.len());
+        let after_last_letter = orig_kana
+            .as_bytes()
+            .iter()
+            .rposition(u8::is_ascii_alphabetic)
+            .map_or(0, |i| i + 1);
+        let capacity = (at.iter().filter(|&&active| active).count() * 12).min(512);
+        let mut out: Vec<(EditSpec, String, Slip)> = Vec::with_capacity(capacity);
+        // Map a word-at-a-time hash of `kana` to its index in `out`, avoiding a second
         // `String` allocation per unique variant.
-        let mut seen: HashMap<u64, usize> = HashMap::new();
+        let mut seen: HashMap<u64, usize, BuildHasherDefault<IdentityHasher>> =
+            HashMap::with_capacity_and_hasher(capacity, Default::default());
         let hash_str = |s: &str| -> u64 {
             let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for &b in s.as_bytes() {
+            let (blocks, rest) = s.as_bytes().as_chunks::<8>();
+            for block in blocks {
+                h ^= u64::from_le_bytes(*block);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            for &b in rest {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0100_0000_01b3);
             }
@@ -235,13 +276,37 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
                 return;
             }
             let tail = &b[tail_start..];
-            variant.clone_from(&prefixes[i - from]);
-            for &ch in edit.iter().chain(tail) {
+            let prefix = &prefixes[i - from];
+            let start = prefix.kana().len();
+            if reuse_tail && start > first_letter {
+                return;
+            }
+            variant.clone_from(prefix);
+            for &ch in edit {
                 variant.push_with(table, ch);
             }
-            variant.flush_with(table);
+            let mut reused = false;
+            for (offset, &ch) in tail.iter().enumerate() {
+                if reuse_tail {
+                    let original = &prefixes[tail_start + offset - from];
+                    if variant.pending() == original.pending() {
+                        if original.kana().len() < after_last_letter
+                            || has_unresolved_romaji(&variant.kana()[start..])
+                        {
+                            return;
+                        }
+                        variant.append_resolved(&orig_kana[original.kana().len()..]);
+                        reused = true;
+                        break;
+                    }
+                }
+                variant.push_with(table, ch);
+            }
+            if !reused {
+                variant.flush_with(table);
+            }
             let kana = variant.kana();
-            if kana.is_empty() || kana == orig_kana || has_unresolved_romaji(kana) {
+            if kana.is_empty() || kana == orig_kana || (!reused && has_unresolved_romaji(kana)) {
                 return;
             }
             let mut edit_buf = ['\0'; 2];
@@ -255,10 +320,15 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
                 tail_start,
             };
             let h = hash_str(kana);
-            let existing = match seen.get(&h) {
-                Some(&idx) if out[idx].1 == kana => Some(idx),
-                Some(_) => out.iter().position(|(_, s, _)| s == kana),
-                None => None,
+            let existing = match seen.entry(h) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(out.len());
+                    None
+                }
+                std::collections::hash_map::Entry::Occupied(hit) if out[*hit.get()].1 == kana => {
+                    Some(*hit.get())
+                }
+                _ => out.iter().position(|(_, s, _)| s == kana),
             };
             if let Some(index) = existing {
                 let (prev_spec, _, previous): &mut (EditSpec, String, Slip) = &mut out[index];
@@ -267,8 +337,6 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
                     *previous = slip;
                 }
             } else {
-                let idx = out.len();
-                seen.entry(h).or_insert(idx);
                 out.push((spec, kana.to_owned(), slip));
             }
         };
@@ -343,7 +411,7 @@ pub struct Correction {
 }
 
 pub(crate) fn has_unresolved_romaji(reading: &str) -> bool {
-    reading.chars().any(|c| c.is_ascii_alphabetic())
+    reading.bytes().any(|c| c.is_ascii_alphabetic())
 }
 
 /// The best correction of `raw` if it beats the typed text by more than
@@ -424,15 +492,28 @@ fn correct_with_typed(
     } else if raw.len() <= RECENT_KEYS {
         // Skip exhaustive variant generation when every step on the best path
         // is already a common word/transition and the kana has no slip pattern.
-        let empty_spans = match precomputed_spans {
-            Some(spans) => spans.is_empty(),
-            None => !typed_unnatural && conv.suspicious_kana_spans(typed, 3800).is_empty(),
+        let owned_spans;
+        let spans = match precomputed_spans {
+            Some(spans) => spans,
+            None => {
+                if typed_unnatural {
+                    &[][..]
+                } else {
+                    owned_spans = conv.suspicious_kana_spans(typed, 3800);
+                    &owned_spans
+                }
+            }
         };
-        if !typed_unnatural && empty_spans {
+        if !typed_unnatural && spans.is_empty() {
             return None;
         }
         raw_chars = raw.chars().collect();
-        edits_for_chars(&raw_chars, RECENT_KEYS, false)
+        if typed_unnatural || spans.is_empty() {
+            edits_for_chars(&raw_chars, RECENT_KEYS, false)
+        } else {
+            let at = near_kana_spans(&raw_chars, spans);
+            edits_at(&raw_chars, &at)
+        }
     } else {
         // For longer all-kana input, focus on high-cost regions of the Viterbi
         // best path. Clean sentences have no suspicious spans and return
@@ -458,7 +539,7 @@ fn correct_with_typed(
         edits_at(&raw_chars, &at)
     };
     variants.sort_by_key(|v| v.2.penalty());
-    let readings: Vec<String> = variants.iter().map(|(_, kana, _)| kana.clone()).collect();
+
     let penalties: Vec<i32> = variants.iter().map(|(_, _, slip)| slip.penalty()).collect();
     let min_gains: Vec<i64> = variants
         .iter()
@@ -470,8 +551,13 @@ fn correct_with_typed(
             }
         })
         .collect();
+    let mut readings: Vec<_> = variants
+        .iter_mut()
+        .map(|(_, kana, _)| std::mem::take(kana))
+        .collect();
     let (index, gain) = conv.typo_choose(typed, &readings, &penalties, &min_gains, budget)?;
-    let (spec, reading, _) = variants.into_iter().nth(index)?;
+    let spec = variants.get(index)?.0;
+    let reading = readings.swap_remove(index);
     let raw = spec.materialize(&raw_chars);
     let surface = conv.convert(&reading, &[], 1).into_iter().next()?.surface();
     Some((
@@ -482,4 +568,22 @@ fn correct_with_typed(
         },
         gain,
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn reused_romaji_tails_match_replaying_the_whole_edit() {
+    for raw in [
+        "kyouhaiitenkidesune",
+        "konnnitiha",
+        "mattete",
+        "a1b2c",
+        "ko-hi-",
+        "shinnkannsen",
+        "kyaxtsu",
+    ] {
+        for (keys, kana) in variants(raw, 16) {
+            assert_eq!(kana, romaji::to_hiragana(&keys), "{raw} -> {keys}");
+        }
+    }
 }

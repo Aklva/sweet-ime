@@ -5,16 +5,61 @@ use crate::peer::pipe_sddl;
 use crate::unix_stdio::NoSigpipeUnixStream;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[test]
-fn round_trips_a_request_over_the_per_user_transport() {
+fn test_dir(name: &str) -> std::path::PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sweet-core-ipc-test-{}-{nanos}",
+    std::env::temp_dir().join(format!(
+        "sweet-core-ipc-{name}-{}-{nanos}",
         std::process::id()
-    ));
+    ))
+}
+
+#[test]
+fn shutdown_preempts_a_full_request_queue() {
+    let dir = test_dir("queue");
+    let server = Server::bind_in_with_token(&dir, "test-queue").unwrap();
+    for queue in [RequestQueue::core(), RequestQueue::broker()] {
+        let endpoint = server.endpoint().clone();
+        let waker = server.waker();
+        let clients = std::thread::spawn(move || {
+            (0..18)
+                .map(|_| {
+                    Client::connect(&endpoint)
+                        .inspect_err(|_| waker.wake())
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        });
+        for _ in 0..16 {
+            assert!(
+                queue
+                    .push_normal(server.accept().unwrap(), Request::Status)
+                    .is_ok()
+            );
+        }
+        assert!(
+            queue
+                .push_normal(server.accept().unwrap(), Request::Hello)
+                .is_err()
+        );
+        queue.push_shutdown(server.accept().unwrap());
+        let _clients = clients.join().unwrap();
+        assert!(matches!(queue.pop(), Some((_, Request::Shutdown))));
+        queue.close();
+        for _ in 0..16 {
+            assert!(matches!(queue.pop(), Some((_, Request::Status))));
+        }
+        assert!(queue.pop().is_none());
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn round_trips_a_request_over_the_per_user_transport() {
+    let dir = test_dir("test");
     // A developer machine may already run the installed per-user core.
     // Use a test token so this listener does not collide with it.
     let server = Server::bind_in_with_token(&dir, "test-round-trip").unwrap();
@@ -49,14 +94,7 @@ fn wai_free_pipe_does_not_grant_app_containers() {
 #[cfg(windows)]
 #[test]
 fn a_stalled_client_does_not_block_the_next_connection() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sweet-core-ipc-stall-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = test_dir("stall");
     let server = Server::bind_in_with_token(&dir, "test-stall").unwrap();
     let endpoint = server.endpoint().clone();
     let handle = std::thread::spawn(move || {
@@ -83,14 +121,7 @@ fn a_stalled_client_does_not_block_the_next_connection() {
 #[cfg(windows)]
 #[test]
 fn a_client_deadline_cancels_a_stalled_response() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sweet-core-ipc-stalled-response-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = test_dir("stalled-response");
     let server = Server::bind_in_with_token(&dir, "test-stalled-response").unwrap();
     let endpoint = server.endpoint().clone();
     let handle = std::thread::spawn(move || {
@@ -150,14 +181,7 @@ fn deadline_expires_and_disarms() {
 #[cfg(windows)]
 #[test]
 fn checked_connect_rejects_an_image_mismatch() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sweet-core-ipc-mismatch-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = test_dir("mismatch");
     let server = Server::bind_in_with_token(&dir, "test-mismatch").unwrap();
     let mut endpoint = server.endpoint().clone();
     endpoint.server = PathBuf::from(r"C:\definitely-not-this\core.exe");
@@ -176,14 +200,7 @@ fn current_process_is_not_an_app_container() {
 #[cfg(windows)]
 #[test]
 fn app_container_connect_skips_the_server_image_check() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sweet-core-ipc-skip-image-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = test_dir("skip-image");
     let server = Server::bind_in_with_token(&dir, "test-app-container").unwrap();
     let mut endpoint = server.endpoint().clone();
     endpoint.server = std::path::PathBuf::from(r"C:\definitely-not-this\core.exe");
@@ -412,14 +429,7 @@ fn rejects_invalid_tokens_and_oversized_endpoint_files() {
 #[cfg(windows)]
 #[test]
 fn server_respond_does_not_hang_when_client_never_reads() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sweet-core-ipc-no-linger-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = test_dir("no-linger");
     let server = Server::bind_in_with_token(&dir, "test-no-linger").unwrap();
     let endpoint = server.endpoint().clone();
     let _client = Client::connect(&endpoint).unwrap();
@@ -439,14 +449,7 @@ fn server_respond_does_not_hang_when_client_never_reads() {
 #[cfg(windows)]
 #[test]
 fn authenticate_peer_succeeds_for_current_user_and_recognizes_app_container() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sweet-core-ipc-auth-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = test_dir("auth");
     let server = Server::bind_in_with_token(&dir, "test-auth").unwrap();
     let endpoint = server.endpoint().clone();
     let handle = std::thread::spawn(move || {

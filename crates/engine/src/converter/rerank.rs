@@ -93,6 +93,12 @@ pub trait Reranker: Send + Sync {
     ) -> Option<usize> {
         self.choose(reading, left_context, candidates)
     }
+    /// False when both fast_decide and generate_spelled always return
+    /// None for this reading. Avoid constructing their snapshots in that case.
+    fn may_generate(&self, _reading: &str) -> bool {
+        true
+    }
+
     /// Optional neural-generated conversion when the lattice candidates look
     /// uncertain (e.g. proper nouns or rare compounds outside the N-best pool).
     fn generate(&self, _reading: &str, _left_context: &str, _best: &Conversion) -> Option<String> {
@@ -248,6 +254,10 @@ impl Converter {
     /// when the application loses focus. The next conversion is a little
     /// slower while it rebuilds them.
     pub fn release_memory(&self) {
+        *self.last_kana.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.completions.lock().unwrap_or_else(|e| e.into_inner()) =
+            super::CompletionCache::default();
+        super::lattice::release_scratch();
         self.rerank.clear();
         if let Some(reranker) = &self.reranker {
             reranker.release_memory();
@@ -377,7 +387,9 @@ impl Converter {
                 return res;
             }
             let mut skip_generate_if_unchanged = false;
-            if boundaries.is_empty()
+            let may_generate = r.may_generate(text);
+            if may_generate
+                && boundaries.is_empty()
                 && res.len() >= 2
                 && personal_spans(&res[0]).is_empty()
                 && super::extras::casual_phrases(text).next().is_none()
@@ -551,7 +563,8 @@ impl Converter {
                 res.insert(0, c);
             }
             let spelled = RefCell::new(None);
-            if still_needed()
+            if may_generate
+                && still_needed()
                 && can_generate
                 && let Some(best) = res.first()
                 && personal_spans(best).is_empty()
