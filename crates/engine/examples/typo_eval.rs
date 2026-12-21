@@ -1,5 +1,5 @@
 //! Measures keystroke typo correction on generated typos:
-//! `typo_eval <dict> <eval.tsv>... [--per N] [--budget MS] [--profile]`.
+//! `typo_eval <dict> <eval.tsv>... [--per N] [--budget MS] [--seed N] [--profile]`.
 //!
 //! Each expected reading is typed as romaji with one random slip (a
 //! neighbouring key, a dropped, doubled or swapped key) and corrected as a
@@ -161,18 +161,20 @@ fn main() {
     let mut files = Vec::new();
     let mut per = 3;
     let mut budget = 12;
+    let mut seed = 0x5eed;
     let mut it = args[2..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--profile" => profile = true,
             "--per" => per = it.next().unwrap().parse().unwrap(),
             "--budget" => budget = it.next().unwrap().parse().unwrap(),
+            "--seed" => seed = it.next().unwrap().parse().unwrap(),
             f => files.push(f.to_owned()),
         }
     }
     let conv = Converter::new(Dictionary::open(&args[1]).expect("dict"));
     let table = kana_table();
-    let mut rng = Rng(0x5eed);
+    let mut rng = Rng(seed);
     let budget = Duration::from_millis(budget);
     // [stray letters, kana only] x [fixed, wrong, missed]
     let mut counts = [[0usize; 3]; 2];
