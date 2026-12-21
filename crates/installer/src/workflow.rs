@@ -264,6 +264,7 @@ pub(super) fn run_install(
             ops::copy_files(&files, target)?;
             ops::write_uninstaller(target)?;
             ops::allow_app_container_read(target);
+            ops::stop_stale_core(target);
             Ok(())
         })?;
         r.step(1, true, || {
