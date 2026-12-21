@@ -524,6 +524,7 @@ impl Converter {
         self.release_phrase_extra(text, &mut out);
         self.greeting_extra(text, &mut out);
         self.honorific_extras(text, left_context, &mut out);
+        self.surname_extras(text, &mut out);
         self.colloquial_ending_extra(text, &mut out);
         for (start, reading, reference) in casual_phrases(text) {
             self.casual_phrase_extra(start, reading, reference, &mut out);
@@ -620,6 +621,62 @@ impl Converter {
                 surface: surface.to_owned(),
                 origin: Origin::Greeting,
             });
+        }
+    }
+
+    // A title immediately following a name helps distinguish surnames
+    // from common homophones. Keep the suffix as a separate editable word.
+    fn surname_extras(&self, text: &str, out: &mut Vec<Extra>) {
+        let Some((family, _)) = self.full_name_pos else {
+            return;
+        };
+        for title in ["さん", "さま", "くん", "ちゃん", "せんせい"] {
+            for (end, _) in text.match_indices(title) {
+                let after = &text[end + title.len()..];
+                // Do not infer a title from the start of a longer word.
+                if !after.is_empty()
+                    && !after.starts_with([
+                        'は', 'が', 'を', 'に', 'と', 'の', 'へ', 'も', 'で', '、', '。', '？',
+                        '！', ' ', '　',
+                    ])
+                {
+                    continue;
+                }
+                for (start, _) in text[..end].char_indices().rev().take(8).skip(2) {
+                    if start != 0
+                        && !text[..start].ends_with([
+                            'は', 'が', 'を', 'に', 'と', 'の', 'へ', 'も', 'で', '、', '。', '「',
+                            ' ', '　',
+                        ])
+                    {
+                        continue;
+                    }
+                    // A registered or learned spelling already resolves the
+                    // ambiguity. Also protect longer personal dictionary words.
+                    if out.iter().any(|x| {
+                        x.start < end
+                            && start < x.end
+                            && matches!(x.origin, Origin::User | Origin::Learned | Origin::External)
+                    }) {
+                        continue;
+                    }
+                    if let Some(entry) = self.dict.lookup_entries(&text[start..end]).find(|e| {
+                        e.lid == family
+                            && e.rid == family
+                            && e.surface.chars().all(|c| matches!(c, '一'..='鿿' | '々'))
+                    }) {
+                        out.push(Extra {
+                            start,
+                            end,
+                            lid: family,
+                            rid: family,
+                            cost: i32::from(entry.cost) - 1400,
+                            surface: entry.surface.to_owned(),
+                            origin: Origin::Honorific,
+                        });
+                    }
+                }
+            }
         }
     }
 
