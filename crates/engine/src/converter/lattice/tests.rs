@@ -8,6 +8,18 @@ fn converter() -> Option<Converter> {
 }
 
 #[test]
+fn pure_kana_cache_matches_fresh_search_after_typed_word() {
+    let Some(conv) = converter() else { return };
+    conv.convert("てすと", &[], 1);
+    assert!(conv.last_kana.lock().unwrap().is_some());
+    conv.note_typed_word("てすと", "test");
+    let cached = conv.convert("てすと", &[], 1);
+    *conv.last_kana.lock().unwrap() = None;
+    // spelling_extras skips typed words unless the input contains ASCII letters.
+    assert_eq!(cached, conv.convert("てすと", &[], 1));
+}
+
+#[test]
 fn repeated_best_respects_learning_boundaries_and_private_mode() {
     let Some(conv) = converter() else { return };
     let text = "きょうは";

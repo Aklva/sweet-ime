@@ -761,8 +761,7 @@ impl Zenz {
                             let r = node_idx - logits_from;
                             &rows[r * v..(r + 1) * v]
                         };
-                        let (first_tok, first_mx, first_ls) =
-                            greedy_with_norm(row_at(tail_p - 1));
+                        let (first_tok, first_mx, first_ls) = greedy_with_norm(row_at(tail_p - 1));
                         let first_lp = -first_ls;
                         let mut norms = if alt_branches.is_some() {
                             let mut nv = Vec::with_capacity(n_d + 1);
@@ -835,7 +834,8 @@ impl Zenz {
                                             let row = row_at(pn);
                                             let (mx, ls) = norms[b_lcp];
                                             let ub = cum[b_lcp] + (row[btok as usize] - mx - ls);
-                                            let base = spec_draft.get(b_lcp).copied().unwrap_or(eos);
+                                            let base =
+                                                spec_draft.get(b_lcp).copied().unwrap_or(eos);
                                             let gain = row[btok as usize] - row[base as usize];
                                             (ub >= dsc + req_lb - 0.03, gain)
                                         })
@@ -848,10 +848,7 @@ impl Zenz {
                                     let pn = draft_pred_node(j);
                                     dsc += model::log_prob(row_at(pn), spec_draft[j] as usize);
                                 }
-                                dsc += model::log_prob(
-                                    row_at(draft_pred_node(n_d)),
-                                    eos as usize,
-                                );
+                                dsc += model::log_prob(row_at(draft_pred_node(n_d)), eos as usize);
                                 (Some(dsc), None)
                             }
                         };
@@ -894,7 +891,7 @@ impl Zenz {
                         }
                     },
                 );
-                if full_draft_lp.is_some() {
+                if n_d == draft_ids.len() && full_draft_lp.is_some() {
                     draft_score = full_draft_lp;
                 }
                 if pass1_survives.is_some() {
@@ -1186,11 +1183,12 @@ impl Zenz {
                 all_drafts.push((alt.as_slice(), build_offs(alt)));
             }
         }
-        let (mut cur_di, mut char_drift) = if prefer_alt0 && !all_drafts.is_empty() && all_drafts.len() > 1 && at > 0 {
-            (1usize, 0isize)
-        } else {
-            (0usize, 0isize)
-        };
+        let (mut cur_di, mut char_drift) =
+            if prefer_alt0 && !all_drafts.is_empty() && all_drafts.len() > 1 && at > 0 {
+                (1usize, 0isize)
+            } else {
+                (0usize, 0isize)
+            };
         let draft_has_long_ascii = !all_drafts.is_empty()
             && max_chars.is_some()
             && !draft_ids.is_empty()
@@ -2097,7 +2095,11 @@ impl ZenzReranker {
                 }
             }
         }
-        if best != 0 && cand_toks[best] != cand_toks[0] && ranks[best] > ranks[0] && cand_toks[best].len() >= 2 {
+        if best != 0
+            && cand_toks[best] != cand_toks[0]
+            && ranks[best] > ranks[0]
+            && cand_toks[best].len() >= 2
+        {
             *self
                 .last_generated
                 .lock()

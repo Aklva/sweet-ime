@@ -366,7 +366,7 @@ fn min_max_i16_le_bytes(bytes: &[u8]) -> (i32, i32) {
     }
     let mut mn = i16::MAX;
     let mut mx = i16::MIN;
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let v = i16::from_le_bytes([chunk[0], chunk[1]]);
         if v < mn {
             mn = v;
@@ -1006,7 +1006,7 @@ impl Dictionary {
         let fst = self.fst.as_fst();
         let mut node = fst.root();
         let mut output = Output::zero();
-        for chunk in text.as_bytes().chunks_exact(3) {
+        for chunk in text.as_bytes().as_chunks::<3>().0 {
             for &byte in chunk {
                 let Some(ti) = node.find_input(byte) else {
                     return;
@@ -1590,7 +1590,7 @@ impl Dictionary {
             out = out.cat(t.out);
             node = fst.node(t.addr);
         }
-        if node.len() == 0 {
+        if node.is_empty() {
             return;
         }
         const INLINE_DEPTH: usize = 32;
@@ -1672,7 +1672,7 @@ impl Dictionary {
                     break;
                 }
             }
-            if child.len() > 0 {
+            if !child.is_empty() {
                 stack.push(Frame {
                     node: child,
                     next_idx: 0,

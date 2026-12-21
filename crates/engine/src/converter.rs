@@ -954,9 +954,10 @@ impl Converter {
         let spread = g_max_conn.saturating_sub(g_min_conn);
         let cutoff = std::cell::Cell::new(i32::MAX);
         let mut worst: Vec<(i32, u32, &str)> = Vec::with_capacity(sys_need + 1);
+        type CompletionBucket<'a> = Vec<(i32, u32, u32, &'a str)>;
         let mut by_lid: std::collections::HashMap<
             u16,
-            Vec<(i32, u32, u32, &str)>,
+            CompletionBucket<'_>,
             std::hash::BuildHasherDefault<U16Hasher>,
         > = Default::default();
         let mut seq = 0u32;

@@ -247,7 +247,7 @@ impl Suffix {
         if !self.ready || text.len() > 256 || !text[shared..].chars().all(is_kana) {
             return None;
         }
-        let tb = text[shared..].as_bytes();
+        let tb = &text.as_bytes()[shared..];
         let bb = base.text.as_bytes();
         let max_common = tb.len().min(bb.len());
         let mut common = 0usize;
@@ -373,7 +373,9 @@ impl Suffix {
                 continue;
             }
             if SINGLE {
-                if i64::from(left_lb) + i64::from(g_min_cost) + i64::from(min_right)
+                if i64::from(left_lb)
+                    + i64::from(g_min_cost.min(UNKNOWN_CHAR_COST))
+                    + i64::from(min_right)
                     >= i64::from(best.get())
                 {
                     continue;
