@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::converter::extras::Origin;
@@ -235,7 +236,12 @@ impl Converter {
         {
             return vec![best.clone()];
         }
-        let extras = self.append_system_extras(text, left_context, dynamic);
+        let mut extras = self.append_system_extras(text, left_context, dynamic);
+        if n > 1 && boundaries.is_empty() {
+            self.traditional_extras(text, &mut extras);
+            self.contracted_counter_extras(text, &mut extras);
+        }
+
         if single
             && let Some((words, cost, _)) =
                 self.convert_single_incremental(text, &extras, left_context, None)
@@ -288,7 +294,8 @@ impl Converter {
             for &id in path {
                 let nd = &lat.nodes[id as usize];
                 surface_buf.push_str(
-                    std::str::from_utf8(nd.surface_bytes).unwrap_or(&text[nd.start..nd.end]),
+                    std::str::from_utf8(nd.surface_bytes)
+                        .unwrap_or_else(|_| &text[nd.start..nd.end]),
                 );
             }
             let maybe_ascii_hyphen = text_has_prolonged
@@ -417,7 +424,7 @@ impl Converter {
         left_context: &str,
         n: usize,
         expand_homophones: bool,
-    ) -> Vec<(i32, String, Vec<Word>)> {
+    ) -> Vec<(i32, String, Vec<Rc<Word>>)> {
         if text.is_empty() || n == 0 {
             return Vec::new();
         }
@@ -431,13 +438,17 @@ impl Converter {
             let mut words = self.to_words(&lat, text, &path);
             ascii_hyphens(&mut words);
             let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
-            return vec![(lat.nodes[EOS as usize].best, surface, words)];
+            return vec![(
+                lat.nodes[EOS as usize].best,
+                surface,
+                words.into_iter().map(Rc::new).collect(),
+            )];
         }
         let initial_cap = n.min(MAX_HOMOPHONE_CANDIDATES);
         // Small draft pools fit in a linear scan. Compare against the stored
         // surfaces directly to avoid a second String allocation and two hashes.
         let mut seen = (n > 24).then(|| HashSet::with_capacity(initial_cap));
-        let mut res: Vec<(i32, String, Vec<Word>)> = Vec::with_capacity(initial_cap);
+        let mut res: Vec<(i32, String, Vec<Rc<Word>>)> = Vec::with_capacity(initial_cap);
         let mut limit = n;
         let maximum = if expand_homophones {
             n.max(MAX_HOMOPHONE_CANDIDATES)
@@ -446,6 +457,9 @@ impl Converter {
         };
         let mut surface_buf = String::with_capacity(text.len());
         let text_has_prolonged = text.contains('ー');
+        // Paths in the reranking pool commonly differ by just one word.
+        // Share node strings until the final candidates have been selected.
+        let mut cached = vec![None::<Rc<Word>>; lat.nodes.len()];
         let mut index = 0usize;
         self.for_each_nbest_path(&lat, maximum.saturating_mul(3), |cost, path| {
             if index >= limit.saturating_mul(3) {
@@ -456,7 +470,8 @@ impl Converter {
             for &id in path {
                 let nd = &lat.nodes[id as usize];
                 surface_buf.push_str(
-                    std::str::from_utf8(nd.surface_bytes).unwrap_or(&text[nd.start..nd.end]),
+                    std::str::from_utf8(nd.surface_bytes)
+                        .unwrap_or_else(|_| &text[nd.start..nd.end]),
                 );
             }
             let maybe_ascii_hyphen = text_has_prolonged
@@ -473,12 +488,25 @@ impl Converter {
                 if duplicate(&surface) {
                     return true;
                 }
-                (words, surface)
+                (words.into_iter().map(Rc::new).collect(), surface)
             } else {
                 if duplicate(&surface_buf) {
                     return true;
                 }
-                let words = self.to_words(&lat, text, path);
+                let mut words = Vec::with_capacity(path.len());
+                for &id in path {
+                    let slot = &mut cached[id as usize];
+                    if let Some(word) = slot.as_ref() {
+                        words.push(Rc::clone(word));
+                        continue;
+                    }
+                    let word = lat.nodes[id as usize].to_word(text);
+                    if let Some(parts) = self.split_motion_compound(&word) {
+                        words.extend(parts.into_iter().map(Rc::new));
+                    } else {
+                        words.push(Rc::clone(slot.insert(Rc::new(word))));
+                    }
+                }
                 (words, surface_buf.clone())
             };
             if seen.as_mut().is_none_or(|set| set.insert(surface.clone())) {
@@ -688,6 +716,10 @@ impl Converter {
         self.number_extras(reading, &mut extras);
         self.spelling_extras(reading, &mut extras);
         self.long_vowel_extras(reading, &mut extras);
+        if n > 1 {
+            self.traditional_extras(reading, &mut extras);
+            self.contracted_counter_extras(reading, &mut extras);
+        }
         let mut lat = self.build_lattice(reading, &[], &extras);
         self.viterbi(&mut lat);
         self.for_each_nbest_path(&lat, n.saturating_mul(2), |_, path| {

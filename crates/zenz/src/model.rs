@@ -79,6 +79,11 @@ impl ForwardScratch {
 /// Keep initialized scratch between calls with differently sized batches.
 fn scratch_prefix(buffer: &mut Vec<f32>, len: usize) -> &mut [f32] {
     if buffer.len() < len {
+        // Limit spare capacity on large logits batches. Grow in 64 KiB
+        // steps so nearby batch sizes can still reuse the allocation.
+        if len > buffer.capacity() && len >= 16 * 1024 {
+            buffer.reserve_exact(len.next_multiple_of(16 * 1024) - buffer.len());
+        }
         buffer.resize(len, 0.0);
     }
     &mut buffer[..len]

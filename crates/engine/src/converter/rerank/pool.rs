@@ -2,11 +2,13 @@
 //! homophone variants and crossovers that keep the user's words.
 
 use crate::converter::{Conversion, Converter, Word};
+use std::borrow::Borrow;
+use std::rc::Rc;
 
-pub(super) fn words_iter(words: &[Word]) -> impl Iterator<Item = (usize, usize, &Word)> {
+pub(super) fn words_iter<T: Borrow<Word>>(words: &[T]) -> impl Iterator<Item = (usize, usize, &T)> {
     words.iter().scan(0, |at, word| {
         let start = *at;
-        *at += word.reading.len();
+        *at += word.borrow().reading.len();
         Some((start, *at, word))
     })
 }
@@ -29,7 +31,7 @@ pub(super) fn word_spans(c: &Conversion) -> Vec<(usize, usize, &str)> {
         .collect()
 }
 
-fn raw_word_spans(words: &[Word]) -> Vec<(usize, usize, &str)> {
+fn raw_word_spans(words: &[Rc<Word>]) -> Vec<(usize, usize, &str)> {
     words_iter(words)
         .map(|(start, end, word)| (start, end, word.surface.as_str()))
         .collect()
@@ -52,7 +54,7 @@ pub(super) fn personal_spans(c: &Conversion) -> Vec<(usize, usize, &str)> {
         .collect()
 }
 
-fn personal_spans_in_words(words: &[Word]) -> Vec<(usize, usize, &str)> {
+fn personal_spans_in_words(words: &[Rc<Word>]) -> Vec<(usize, usize, &str)> {
     words_iter(words)
         .filter(|(_, _, word)| word.learned || word.user)
         .map(|(start, end, word)| (start, end, word.surface.as_str()))
@@ -67,7 +69,7 @@ pub(super) fn keeps_personal_words(c: &Conversion, personal: &[(usize, usize, &s
     personal.iter().all(|span| words.contains(span))
 }
 
-fn keeps_personal_in_words(words: &[Word], personal: &[(usize, usize, &str)]) -> bool {
+fn keeps_personal_in_words(words: &[Rc<Word>], personal: &[(usize, usize, &str)]) -> bool {
     if personal.is_empty() {
         return true;
     }
@@ -83,13 +85,16 @@ const RERANK_EXTRA: usize = 2;
 /// single-region alternatives from `diverse`.
 const RERANK_CROSSOVER: usize = 3;
 
-type RawCandidate = (i32, String, Vec<Word>);
+type RawCandidate = (i32, String, Vec<Rc<Word>>);
 
 /// Extracts the maximal contiguous byte spans where `words` differs from `best`.
-pub(super) fn diff_spans(words: &[Word], best: &[(usize, usize, &str)]) -> Vec<(usize, usize)> {
+pub(super) fn diff_spans<T: Borrow<Word>>(
+    words: &[T],
+    best: &[(usize, usize, &str)],
+) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = Vec::new();
     for (start, end, word) in words_iter(words) {
-        if best.contains(&(start, end, word.surface.as_str())) {
+        if best.contains(&(start, end, word.borrow().surface.as_str())) {
             continue;
         }
         if let Some(last) = out.last_mut()
@@ -106,21 +111,21 @@ pub(super) fn diff_spans(words: &[Word], best: &[(usize, usize, &str)]) -> Vec<(
 /// Combines disjoint single-region edits onto `base` by taking each
 /// edit's words inside its byte span and `base`'s words everywhere else.
 /// Returns `None` if any spans overlap or fail to align on word boundaries.
-pub(super) fn crossover_multi_words(
-    base: &[Word],
-    edits: &[(&[Word], (usize, usize))],
-) -> Option<Vec<Word>> {
+pub(super) fn crossover_multi_words<T: Borrow<Word> + Clone>(
+    base: &[T],
+    edits: &[(&[T], (usize, usize))],
+) -> Option<Vec<T>> {
     if edits.is_empty() {
         return None;
     }
-    let mut ordered: Vec<(&[Word], (usize, usize))> = edits.to_vec();
+    let mut ordered: Vec<(&[T], (usize, usize))> = edits.to_vec();
     ordered.sort_unstable_by_key(|&(_, (start, _))| start);
     for pair in ordered.windows(2) {
         if pair[0].1.1 > pair[1].1.0 {
             return None;
         }
     }
-    let slice_words = |src: &[Word], from: usize, to: usize, out: &mut Vec<Word>| -> bool {
+    let slice_words = |src: &[T], from: usize, to: usize, out: &mut Vec<T>| -> bool {
         if from == to {
             return true;
         }
@@ -140,7 +145,7 @@ pub(super) fn crossover_multi_words(
         }
         pos == to
     };
-    let total_len: usize = base.iter().map(|w| w.reading.len()).sum();
+    let total_len: usize = base.iter().map(|w| w.borrow().reading.len()).sum();
     let mut out = Vec::with_capacity(base.len());
     let mut cursor = 0usize;
     for (src, (start, end)) in ordered {
@@ -299,7 +304,8 @@ pub(super) fn diverse_raw(
     }
     pair_jobs.sort_by_key(|&(tier, delta, (ia, _), (ib, _))| (tier, delta, ia, ib));
 
-    let mut try_add_crossover = |edits: &[(&[Word], (usize, usize))]| -> bool {
+    type Edit<'a> = (&'a [Rc<Word>], Span);
+    let mut try_add_crossover = |edits: &[Edit<'_>]| -> bool {
         let Some(words) = crossover_multi_words(&pool[0].2, edits) else {
             return false;
         };
@@ -392,10 +398,10 @@ pub(super) fn diverse(
     let raw: Vec<RawCandidate> = pool
         .iter()
         .map(|c| {
-            let words: Vec<Word> = c
+            let words: Vec<_> = c
                 .segments
                 .iter()
-                .flat_map(|s| s.words.iter().cloned())
+                .flat_map(|s| s.words.iter().cloned().map(Rc::new))
                 .collect();
             (c.cost, c.surface(), words)
         })
@@ -403,13 +409,20 @@ pub(super) fn diverse(
     diverse_raw(conv, &raw, n, bos_rid)
         .into_iter()
         .map(|(cost, _, words)| Conversion {
-            segments: conv.segment(words, boundaries),
+            segments: conv.segment(
+                words.into_iter().map(Rc::unwrap_or_clone).collect(),
+                boundaries,
+            ),
             cost,
         })
         .collect()
 }
 
-fn homophone_repetitions_in_words(words: &[Word], reading: &str, count: usize) -> Option<usize> {
+fn homophone_repetitions_in_words(
+    words: &[Rc<Word>],
+    reading: &str,
+    count: usize,
+) -> Option<usize> {
     let mut spellings = Vec::new();
     let mut pairs = 0;
     for word in words {

@@ -327,9 +327,47 @@ fn typo_variants_reusing_the_typed_prefix_score_the_same() {
 }
 
 #[test]
+fn expanded_lists_include_traditional_forms_and_contracted_counters() {
+    let Some(conv) = converter() else { return };
+    for (reading, variant) in [
+        ("がっこう", "學校"),
+        ("としょかん", "圖書館"),
+        ("よさん", "豫算"),
+        ("いっぴょう", "1票"),
+        ("はってん", "8点"),
+    ] {
+        let all = conv.convert(reading, &[], 40);
+        assert!(all.iter().any(|c| c.surface() == variant), "{reading}");
+        let segment = conv.segment_candidates(reading, 40);
+        assert_eq!(
+            segment.iter().filter(|s| *s == variant).count(),
+            1,
+            "{reading}"
+        );
+    }
+    assert_eq!(conv.convert("はってん", &[], 10)[0].surface(), "発展");
+    assert!(
+        conv.convert("いっぴょう", &[], 2)
+            .iter()
+            .any(|c| c.surface() == "一票")
+    );
+}
+
+#[test]
 fn left_context_disambiguates_collocations_and_bos_continuations() {
     let Some(conv) = converter() else { return };
     for (ctx, reading, expected) in [
+        (
+            "",
+            "てんきがいいのでしゅだんをせんたくする",
+            "天気がいいので手段を選択する",
+        ),
+        ("", "きょうきゅうりょうがふえる", "供給量が増える"),
+        ("", "しおとおす", "塩とお酢"),
+        ("", "かいしゃにいかなければ", "会社に行かなければ"),
+        ("", "いいごえん", "いいご縁"),
+        ("", "ごえん", "5円"),
+        ("天気がいいので", "せんたくする", "洗濯する"),
         ("写真を", "とる", "撮る"),
         ("体重を", "はかる", "量る"),
         ("ブレーキが", "きく", "利く"),
@@ -526,6 +564,37 @@ fn compact_search_matches_full_lattice_for_every_hiragana() {
 }
 
 #[test]
+fn incremental_ties_prefer_later_extras_after_append_and_rollback() {
+    let Some(conv) = converter() else { return };
+    // Equalize the outgoing cost to both EOS and the next extra (lid 0).
+    // The first two compete within a rid, the last across different rids.
+    for text in ["あ", "あい", "あいう", "あい", "あ", "あいう"] {
+        let mut extras = Vec::new();
+        for (start, ch) in text.char_indices() {
+            for (rid, surface) in [(0, "甲"), (0, "乙"), (1, "丙")] {
+                extras.push(Extra {
+                    start,
+                    end: start + ch.len_utf8(),
+                    lid: 0,
+                    rid,
+                    cost: -100_000 - conv.dict.connection(rid, 0),
+                    surface: surface.into(),
+                    origin: Origin::User,
+                });
+            }
+        }
+        let (words, cost, _) = conv
+            .convert_single_incremental(text, &extras, "", None)
+            .unwrap();
+        let mut lat = conv.build_for_search(text, &[], &extras, "", true);
+        conv.viterbi(&mut lat);
+        assert_eq!(cost, lat.nodes[EOS as usize].best);
+        assert_eq!(words.len(), text.chars().count());
+        assert!(words.iter().all(|word| word.surface == "丙"));
+    }
+}
+
+#[test]
 fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
     let Some(conv) = converter() else { return };
     let unk = conv.dict.unknown_id();
@@ -573,6 +642,17 @@ fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
         ("", "ししかしてし"),
         ("", "ああああすごいぃぃ"),
         ("", "1234えんanthropic、てすと"),
+        ("原稿の", "こうせいをしてくださる"),
+        ("", "いかなければ"),
+        ("", "もうつくさぁ"),
+        ("", "きょうきゅうりょうび"),
+        ("", "ねんのため"),
+        ("", "たなに"),
+        ("", "にほんいちのやまは"),
+        ("", "くるわぁ"),
+        ("", "たちきえ"),
+        ("", "いいごえんがある"),
+        ("", "いじょうがみつかる"),
         ("先ほど", "こうざをかいせつした"),
         ("食べて", "いるところですがおさきに"),
         ("100", "えんかかった"),
@@ -933,4 +1013,48 @@ fn incremental_cache_separates_distinct_dictionaries() {
 
     let _ = std::fs::remove_file(path_a);
     let _ = std::fs::remove_file(path_b);
+}
+
+#[test]
+fn proofreading_requests_respect_the_object_and_numeric_thresholds() {
+    let Some(conv) = converter() else { return };
+    for (ctx, reading, expected) in [
+        ("原稿の", "こうせいをいらいする", "校正"),
+        ("システムの", "こうせいをいらいする", "構成"),
+        ("", "いじょうがはっせいした", "異常"),
+        ("１０", "いじょうがある", "以上"),
+    ] {
+        let result = conv.convert_best(reading, &[], ctx);
+        assert!(
+            result[0].surface().starts_with(expected),
+            "{ctx} {reading}: {:?}",
+            result[0].surface()
+        );
+    }
+}
+
+#[test]
+fn shared_draft_words_preserve_paths_and_displayed_surfaces() {
+    let Some(conv) = converter() else { return };
+    for text in [
+        "きょうはいいてんきですね",
+        "きしゃのきしゃがきしゃできしゃした",
+        "がっこうにいく",
+        "gtkー4",
+    ] {
+        for n in [1, 8, 48] {
+            let raw = conv.convert_raw_pool_in_context(text, &[], "", n, false);
+            let plain = conv.convert_pool_in_context(text, &[], "", n, false);
+            assert_eq!(raw.len(), plain.len());
+            for ((cost, surface, words), expected) in raw.into_iter().zip(plain) {
+                assert_eq!(cost, expected.cost);
+                assert_eq!(surface, expected.surface());
+                let owned: Vec<_> = words
+                    .into_iter()
+                    .map(std::rc::Rc::unwrap_or_clone)
+                    .collect();
+                assert_eq!(conv.segment(owned, &[]), expected.segments);
+            }
+        }
+    }
 }

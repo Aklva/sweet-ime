@@ -43,7 +43,8 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
     // Only the specific readings in `context.rs` that inspect `after`:
     match c {
         'い' => {
-            (rem <= 21 && (rest.starts_with("いち") || rest == "い"))
+            (rem <= 15 && rest.starts_with("いか"))
+                || (rem <= 21 && (rest.starts_with("いち") || rest == "い"))
                 || (rem <= 27 && (rest.starts_with("いじ") || rest == "い"))
         }
         'し' => {
@@ -57,12 +58,17 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
             (rem <= 18 && (rest.starts_with("かみ") || rest.starts_with("かぜ") || rest == "か"))
                 || (rem <= 30 && (rest.starts_with("かん") || rest == "か"))
         }
+        'や' => rem <= 9 && rest.starts_with("やま"),
+        'ね' => rem <= 15 && rest.starts_with("ねん"),
+        'く' => rem <= 12 && rest.starts_with("くる"),
+        'つ' => rem <= 10 && rest.starts_with("つく"),
+        'た' => rem <= 12 && (rest.starts_with("たち") || rest.starts_with("たな")),
         'は' => rem <= 18 && (rest.starts_with("はし") || rest == "は"),
         'き' => {
             (rem <= 24 && (rest.starts_with("きか") || rest == "き"))
-                || (rem <= 27 && (rest.starts_with("きょ") || rest == "き"))
+                || (rem <= 30 && (rest.starts_with("きょ") || rest == "き"))
         }
-        'こ' => rem <= 24 && (rest.starts_with("こう") || rest == "こ"),
+        'こ' => rem <= 30 && (rest.starts_with("こう") || rest == "こ"),
         'じ' => {
             (rem <= 18 && (rest.starts_with("じむ") || rest == "じ"))
                 || (rem <= 24 && (rest.starts_with("じし") || rest == "じ"))
@@ -236,51 +242,6 @@ fn extra_order(idx: usize) -> u32 {
     (1u32 << 31) | idx as u32
 }
 
-#[inline]
-fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
-    match c {
-        'え' => rest.starts_with("えん"),
-        'お' => before.ends_with('を'),
-        'か' => {
-            rest.starts_with("かみ")
-                || rest.starts_with("かぜ")
-                || rest.starts_with("かいせつ")
-                || rest.starts_with("かんじ")
-        }
-        'は' => rest.starts_with("はし") || rest.starts_with("はか"),
-        'わ' => rest.starts_with("わた"),
-        'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
-        'い' => {
-            rest.starts_with("いれ") || rest.starts_with("いじょう") || rest.starts_with("いち")
-        }
-        'き' => {
-            before.ends_with(['が', 'も', 'は', 'を'])
-                || rest.starts_with("きかい")
-                || rest.starts_with("きょうかい")
-        }
-        'ま' => rest.starts_with("まんしゃ"),
-        'こ' => rest.starts_with("こうざ") || rest.starts_with("こたえ"),
-        'し' => {
-            rest.starts_with("しよう")
-                || rest.starts_with("しゅうしゅう")
-                || rest.starts_with("しんにん")
-        }
-        'せ' => {
-            rest.starts_with("せいど")
-                || rest.starts_with("せいさん")
-                || rest.starts_with("せいかく")
-        }
-        'け' => rest.starts_with("けんとう"),
-        'ほ' => rest.starts_with("ほうてい"),
-        'も' => rest.starts_with("もと"),
-        'ふ' | 'や' => before.ends_with('が'),
-        'と' => before.ends_with('を'),
-        'じ' => before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ"),
-        _ => false,
-    }
-}
-
-#[inline]
 fn is_bos_particle_char(s: &str) -> bool {
     matches!(
         s,
@@ -665,7 +626,7 @@ impl Converter {
                     0
                 };
                 let before = if pos == 0 { active_ctx } else { &text[..pos] };
-                let has_context_rule = has_context_rule_at(before, c, rest);
+                let has_context_rule = super::has_context_rule_at(before, c, rest);
                 let compact = !has_context_rule
                     && !is_shi_input
                     && !repeated_vowel

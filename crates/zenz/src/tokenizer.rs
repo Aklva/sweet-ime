@@ -251,7 +251,6 @@ impl Tokenizer {
         };
         let mut parts = Vec::with_capacity(32);
         let mut check = Vec::with_capacity(8);
-        let mut verified = Vec::with_capacity(decoder_len);
         for id in 0..decoder_len {
             let s = tok.decoder_offs[id] as usize;
             let e = tok.decoder_offs[id + 1] as usize;
@@ -260,19 +259,13 @@ impl Tokenizer {
                 check.clear();
                 tok.bpe_bytes_slow(bytes, &mut parts, &mut check);
                 if check.as_slice() == [id as u32] {
-                    verified.push(id as u32);
+                    let mut slot = (hash_bytes(bytes) as usize) & tok.piece_mask;
+                    while tok.piece_table[slot] != MISSING_ID {
+                        slot = (slot + 1) & tok.piece_mask;
+                    }
+                    tok.piece_table[slot] = id as u32;
                 }
             }
-        }
-        for id in verified {
-            let s = tok.decoder_offs[id as usize] as usize;
-            let e = tok.decoder_offs[id as usize + 1] as usize;
-            let bytes = &tok.decoder_bytes[s..e];
-            let mut slot = (hash_bytes(bytes) as usize) & tok.piece_mask;
-            while tok.piece_table[slot] != MISSING_ID {
-                slot = (slot + 1) & tok.piece_mask;
-            }
-            tok.piece_table[slot] = id;
         }
         Ok(tok)
     }

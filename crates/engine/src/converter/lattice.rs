@@ -21,6 +21,65 @@ mod tests;
 pub(super) use context::active_context_line;
 use context::context_bonus;
 
+#[inline]
+fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
+    match c {
+        'え' => rest.starts_with("えん"),
+        'お' => before.ends_with('を') || (before.ends_with('と') && rest.starts_with("おす")),
+        'か' => {
+            rest.starts_with("かみ")
+                || rest.starts_with("かぜ")
+                || rest.starts_with("かいせつ")
+                || rest.starts_with("かんじ")
+        }
+        'は' => rest.starts_with("はし") || rest.starts_with("はか"),
+        'わ' => rest.starts_with("わた"),
+        'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
+        'い' => {
+            rest.starts_with("いかなけれ")
+                || rest.starts_with("いれ")
+                || rest.starts_with("いじょう")
+                || rest.starts_with("いち")
+        }
+        'き' => {
+            before.ends_with(['が', 'も', 'は', 'を'])
+                || rest.starts_with("きかい")
+                || rest.starts_with("きょうかい")
+                || rest.starts_with("きょうきゅうりょうび")
+        }
+        'ま' => rest.starts_with("まんしゃ"),
+        'こ' => {
+            rest.starts_with("こうせい") || rest.starts_with("こうざ") || rest.starts_with("こたえ")
+        }
+        'し' => {
+            rest.starts_with("しよう")
+                || rest.starts_with("しゅうしゅう")
+                || rest.starts_with("しんにん")
+        }
+        'せ' => {
+            rest.starts_with("せんたく")
+                || rest.starts_with("せいど")
+                || rest.starts_with("せいさん")
+                || rest.starts_with("せいかく")
+        }
+        'け' => rest.starts_with("けんとう"),
+        'ほ' => {
+            rest.starts_with("ほうてい") || (before.ends_with('の') && rest.starts_with("ほう"))
+        }
+        'に' => rest.starts_with("にお") && !before.is_empty(),
+        'ね' => rest.starts_with("ねんのため"),
+        'た' => rest.starts_with("たちきえ") || (rest == "たな" && before.is_empty()),
+        'だ' => rest.starts_with("だい") && !before.is_empty(),
+        'く' => rest.starts_with("くるわぁ"),
+        'も' => rest.starts_with("もと"),
+        'ふ' => before.ends_with('が'),
+        'や' => before.ends_with('が') || rest.starts_with("やまは"),
+        'と' => before.ends_with('を'),
+        'じ' => before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ"),
+        _ => false,
+    }
+}
+
 const NONE: u32 = u32::MAX;
 
 thread_local! {
@@ -70,6 +129,20 @@ struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
+    fn to_word(self, text: &str) -> Word {
+        let surface_str =
+            std::str::from_utf8(self.surface_bytes).unwrap_or(&text[self.start..self.end]);
+        Word {
+            reading: text[self.start..self.end].to_string(),
+            surface: surface_str.to_string(),
+            lid: self.lid,
+            rid: self.rid,
+            cost: self.wcost,
+            learned: self.origin == Some(Origin::Learned),
+            user: self.origin == Some(Origin::User),
+        }
+    }
+
     #[inline]
     fn surface(&self) -> &'a str {
         std::str::from_utf8(self.surface_bytes).unwrap_or("")
@@ -392,7 +465,9 @@ impl CostPrefix {
 
 struct ViterbiScratch {
     incoming: Vec<(u32, i32, u32)>,
-    outgoing: Vec<(u32, u32)>,
+    // Validate stale indices against the current list. One entry per
+    // distinct u16 rid means every valid index fits in u16.
+    outgoing: Vec<u16>,
     predecessors: Vec<(u16, i32, u32)>,
     cost_predecessors: Vec<(u16, i32)>,
     successors: Vec<u16>,
@@ -415,7 +490,7 @@ impl ViterbiScratch {
     fn new(pos_count: usize) -> Self {
         Self {
             incoming: vec![(u32::MAX, i32::MAX, NONE); pos_count],
-            outgoing: vec![(u32::MAX, 0); pos_count],
+            outgoing: vec![0; pos_count],
             predecessors: Vec::new(),
             cost_predecessors: Vec::new(),
             successors: Vec::new(),
@@ -483,7 +558,7 @@ impl ViterbiScratch {
 
     fn prepare(&mut self, pos_count: usize, span: usize) -> u32 {
         if self.outgoing.len() < pos_count {
-            self.outgoing.resize(pos_count, (u32::MAX, 0));
+            self.outgoing.resize(pos_count, 0);
         }
         self.prepare_incoming(pos_count, span)
     }
@@ -499,7 +574,6 @@ impl ViterbiScratch {
             .is_none_or(|end| end == u32::MAX)
         {
             self.incoming.fill((u32::MAX, i32::MAX, NONE));
-            self.outgoing.fill((u32::MAX, 0));
             self.next_tag = 0;
         }
         let first_tag = self.next_tag;
@@ -860,50 +934,7 @@ impl Converter {
             } else {
                 &text[..pos]
             };
-            let has_context_rule = match c {
-                'え' => rest.starts_with("えん"),
-                'お' => before.ends_with('を'),
-                'か' => {
-                    rest.starts_with("かみ")
-                        || rest.starts_with("かぜ")
-                        || rest.starts_with("かいせつ")
-                        || rest.starts_with("かんじ")
-                }
-                'は' => rest.starts_with("はし") || rest.starts_with("はか"),
-                'わ' => rest.starts_with("わた"),
-                'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
-                'い' => {
-                    rest.starts_with("いれ")
-                        || rest.starts_with("いじょう")
-                        || rest.starts_with("いち")
-                }
-                'き' => {
-                    before.ends_with(['が', 'も', 'は', 'を'])
-                        || rest.starts_with("きかい")
-                        || rest.starts_with("きょうかい")
-                }
-                'ま' => rest.starts_with("まんしゃ"),
-                'こ' => rest.starts_with("こうざ") || rest.starts_with("こたえ"),
-                'し' => {
-                    rest.starts_with("しよう")
-                        || rest.starts_with("しゅうしゅう")
-                        || rest.starts_with("しんにん")
-                }
-                'せ' => {
-                    rest.starts_with("せいど")
-                        || rest.starts_with("せいさん")
-                        || rest.starts_with("せいかく")
-                }
-                'け' => rest.starts_with("けんとう"),
-                'ほ' => rest.starts_with("ほうてい"),
-                'も' => rest.starts_with("もと"),
-                'ふ' | 'や' => before.ends_with('が'),
-                'と' => before.ends_with('を'),
-                'じ' => {
-                    before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ")
-                }
-                _ => false,
-            };
+            let has_context_rule = has_context_rule_at(before, c, rest);
             // Only collapse spellings when every surface with the same POS
             // receives the same adjustment. Context rescoring needs all paths.
             let compact = single
@@ -1247,8 +1278,10 @@ impl Converter {
                 let prev = &lat.nodes[id as usize];
                 if prev.best != i32::MAX {
                     let entry = &mut outgoing[prev.rid as usize];
-                    if entry.0 == tag {
-                        let pred = &mut predecessors[entry.1 as usize];
+                    if let Some(pred) = predecessors
+                        .get_mut(*entry as usize)
+                        .filter(|pred| pred.0 == prev.rid)
+                    {
                         // `end_head` walks descending node ids; strict `<` keeps
                         // the largest `id` on ties to match `ends_at().find(...)`.
                         if prev.best < pred.1 {
@@ -1256,7 +1289,7 @@ impl Converter {
                             pred.2 = id;
                         }
                     } else {
-                        *entry = (tag, predecessors.len() as u32);
+                        *entry = predecessors.len() as u16;
                         predecessors.push((prev.rid, prev.best, id));
                     }
                 }
@@ -1432,11 +1465,14 @@ impl Converter {
                         let prev = &lat.nodes[id as usize];
                         if prev.best != i32::MAX {
                             let entry = &mut outgoing[prev.rid as usize];
-                            if entry.0 == tag {
-                                let best = &mut cost_predecessors[entry.1 as usize].1;
+                            if let Some(pred) = cost_predecessors
+                                .get_mut(*entry as usize)
+                                .filter(|pred| pred.0 == prev.rid)
+                            {
+                                let best = &mut pred.1;
                                 *best = (*best).min(prev.best);
                             } else {
-                                *entry = (tag, cost_predecessors.len() as u32);
+                                *entry = cost_predecessors.len() as u16;
                                 cost_predecessors.push((prev.rid, prev.best));
                             }
                         }
@@ -1648,16 +1684,7 @@ impl Converter {
         let mut words = Vec::with_capacity(path.len());
         for &i in path {
             let n = &lat.nodes[i as usize];
-            let surface_str = std::str::from_utf8(n.surface_bytes).unwrap_or(&text[n.start..n.end]);
-            let word = Word {
-                reading: text[n.start..n.end].to_string(),
-                surface: surface_str.to_string(),
-                lid: n.lid,
-                rid: n.rid,
-                cost: n.wcost,
-                learned: n.origin == Some(Origin::Learned),
-                user: n.origin == Some(Origin::User),
-            };
+            let word = n.to_word(text);
             if let Some(parts) = self.split_motion_compound(&word) {
                 words.extend(parts);
             } else {
@@ -1692,7 +1719,7 @@ fn ascii_hyphens(words: &mut [Word]) {
     }
 }
 
-pub(super) fn repeated_kanji_in_words(words: &[Word]) -> Option<(&str, usize)> {
+pub(super) fn repeated_kanji_in_words(words: &[std::rc::Rc<Word>]) -> Option<(&str, usize)> {
     let mut readings = Vec::new();
     for word in words.iter().filter(|word| super::kanji_homophone(word)) {
         if let Some((_, count)) = readings

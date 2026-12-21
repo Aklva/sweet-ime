@@ -637,7 +637,7 @@ fn context_digit_widening_skips_ascii_alphanumeric_tokens() {
 
 #[test]
 fn picks_survive_eviction_but_respect_context_costs_and_clear() {
-    let state = RerankState::default();
+    let state = RerankState::with_normal_memory();
     let calls = Arc::new(AtomicUsize::new(0));
     let reranker = CountingReranker {
         calls: calls.clone(),
@@ -716,7 +716,7 @@ fn fast_decisions_recheck_spelling_before_reuse() {
             }))
         }
     }
-    let state = RerankState::default();
+    let state = RerankState::with_normal_memory();
     let cands = [
         sample_conversion("安曇野", 100, 100),
         sample_conversion("あずみ野", 200, 200),

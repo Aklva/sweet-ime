@@ -35,6 +35,8 @@ type GenerateKey = std::sync::Arc<(
 
 #[derive(Default)]
 pub(in crate::converter) struct RerankState {
+    #[cfg(test)]
+    normal_memory: bool,
     decisions: Mutex<Decisions>,
     done: Condvar,
 }
@@ -112,6 +114,22 @@ impl Picks {
 type SplitState<K, V> = fn(&mut Decisions) -> (&mut Vec<(K, Scored<V>)>, &mut Vec<K>);
 
 impl RerankState {
+    #[cfg(test)]
+    pub(super) fn with_normal_memory() -> Self {
+        Self {
+            normal_memory: true,
+            ..Self::default()
+        }
+    }
+
+    fn high_memory(&self) -> bool {
+        #[cfg(test)]
+        if self.normal_memory {
+            return false;
+        }
+        crate::system_load::state().high_memory
+    }
+
     pub(super) fn clear(&self) {
         let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
         st.generation = st.generation.wrapping_add(1);
@@ -130,7 +148,7 @@ impl RerankState {
         let Some(generation) = generation else {
             return compute();
         };
-        if crate::rerank_scores::enabled() || crate::system_load::state().high_memory {
+        if crate::rerank_scores::enabled() || self.high_memory() {
             return compute();
         }
         let mut h = Fingerprint::default();
@@ -372,7 +390,7 @@ impl RerankState {
         (text, left_context, res, scores).hash(&mut h);
         // Fingerprints avoid retaining full candidate snapshots. Keep score
         // traces and requests under memory pressure on the small budget.
-        let limit = if scores || crate::system_load::state().high_memory {
+        let limit = if scores || self.high_memory() {
             RERANK_CACHE
         } else {
             512

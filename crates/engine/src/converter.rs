@@ -15,6 +15,7 @@ mod lattice;
 mod negative_adverb;
 mod release_phrase;
 mod rerank;
+mod traditional;
 
 use rerank::RerankState;
 pub use rerank::{FastDecision, Reranker};
