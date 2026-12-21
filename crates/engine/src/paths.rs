@@ -571,6 +571,11 @@ pub fn unprotect_user_files() {
 /// directory.
 pub fn with_user_data(mut converter: crate::Converter) -> crate::Converter {
     unprotect_user_files();
+    // Optional local corpus counts. A missing or incompatible table must
+    // not prevent dictionary conversion or loading personal dictionaries.
+    if let Some(dir) = data_dir() {
+        let _ = converter.load_context_stats(dir.join("system.ctx"));
+    }
     if let Some(history) = user_history() {
         converter = converter.with_history(history);
     }

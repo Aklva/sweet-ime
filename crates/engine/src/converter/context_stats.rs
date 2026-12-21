@@ -16,9 +16,14 @@ impl Converter {
     /// Use a local, read-only corpus table compiled with contrib/context-stats.
     /// Replace the file atomically if updating it while a converter is running.
     pub fn with_context_stats(mut self, path: impl AsRef<Path>) -> io::Result<Self> {
+        self.load_context_stats(path)?;
+        Ok(self)
+    }
+
+    pub(crate) fn load_context_stats(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         self.stats = Some(Box::new(ContextStats::open(path)?));
         self.rerank = super::RerankState::default();
-        Ok(self)
+        Ok(())
     }
 }
 

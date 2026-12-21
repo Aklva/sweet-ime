@@ -22,7 +22,7 @@ impl Converter {
         if text.is_empty() {
             return Vec::new();
         }
-        if self.active_context_stats(text, &[], "").is_none() {
+        if self.active_context_stats(text, &[]).is_none() {
             let extras = self.extras_in_context(text, "");
             if let Some((_, _, spans)) =
                 self.convert_single_incremental(text, &extras, "", Some(min_step_cost))
@@ -55,7 +55,7 @@ impl Converter {
         if text.is_empty() {
             return (None, Vec::new());
         }
-        if self.active_context_stats(text, &[], left_context).is_none() {
+        if self.active_context_stats(text, &[]).is_none() {
             let extras = self.extras_in_context(text, left_context);
             if let Some((words, cost, spans)) =
                 self.convert_single_incremental(text, &extras, left_context, Some(min_step_cost))
@@ -234,9 +234,7 @@ impl Converter {
         }
         let single = n == 1
             && boundaries.is_empty()
-            && self
-                .active_context_stats(text, boundaries, left_context)
-                .is_none();
+            && self.active_context_stats(text, boundaries).is_none();
         let dynamic = self.mutable_extras(text);
         // ASCII spellings depend on the keys typed in this composition.
         // Cache only pure kana, with no learned, user or external edges.

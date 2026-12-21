@@ -6,6 +6,18 @@ not included in the installers. Select it in the CLI with `SWEET_CONTEXT_STATS` 
 `Converter::with_context_stats` before starting a session. Leave the mapped file intact
 while it is in use.
 
+To enable the table in the IME, place it as `system.ctx` in the per-user
+data directory (on Windows, `%LOCALAPPDATA%\SweetIME`) and restart the
+application hosting the IME or its core server. A missing or invalid table
+leaves ordinary dictionary conversion available. To disable the table,
+close the hosts, remove the file and restart. The CLI still requires
+`SWEET_CONTEXT_STATS` for explicit, reproducible comparisons.
+
+The engine checks readings from eight characters onward. For standalone
+readings of 8–15 characters it uses local comparisons only. Longer readings
+and those with preceding text also use joint search. Explicit segmentation
+boundaries and readings over 1024 bytes bypass both passes.
+
 The first dictionary path supplies the boundaries of a series of local comparisons.
 At each boundary, the converter traces incoming alternatives back to the nearest
 shared reading offset. It compares the replacement and the original with the same

@@ -770,18 +770,12 @@ impl Converter {
         &self,
         text: &str,
         boundaries: &[usize],
-        left_context: &str,
     ) -> Option<&super::context_stats::ContextStats> {
         self.stats.as_deref().filter(|_| {
             if !boundaries.is_empty() || text.len() > 1024 {
                 return false;
             }
-            let min_chars = if active_context_line(left_context).trim().is_empty() {
-                16
-            } else {
-                8
-            };
-            text.chars().nth(min_chars - 1).is_some()
+            text.chars().nth(7).is_some()
         })
     }
 
@@ -868,7 +862,7 @@ impl Converter {
 
         // Context rescoring needs all spellings. Determine eligibility
         // before generating any nodes, including short live compositions.
-        let stats = self.active_context_stats(text, boundaries, left_context);
+        let stats = self.active_context_stats(text, boundaries);
         let mut seen_counters: Vec<(usize, &'static str)> = Vec::new();
         let trailing_vowel_start = text
             .chars()
@@ -1133,7 +1127,7 @@ impl Converter {
         }
         lat.begin_head[len] = Starts::run(EOS, EOS + 1);
         if let Some(stats) = stats {
-            self.weigh_context(&mut lat, stats, left_context);
+            self.weigh_context(&mut lat, stats, left_context, text);
         }
         lat
     }
@@ -1147,6 +1141,7 @@ impl Converter {
         lat: &mut Lattice<'_>,
         stats: &super::context_stats::ContextStats,
         left: &str,
+        text: &str,
     ) {
         use super::context_stats::append;
         self.viterbi(lat);
@@ -1164,10 +1159,14 @@ impl Converter {
         }
         let mut line = Vec::new();
         let mut offsets = Vec::new();
-        let orig_wcosts: Vec<i32> = lat.nodes.iter().map(|n| n.wcost).collect();
-        let orig_best: Vec<i32> = lat.nodes.iter().map(|n| n.best).collect();
-        let orig_eos_best = lat.nodes[EOS as usize].best;
         let context = active_context_line(left);
+        // Short standalone readings need only local comparisons. Save a
+        // copy of the original costs only for joint search.
+        let original = (text.chars().nth(15).is_some() || !context.trim().is_empty()).then(|| {
+            let costs: Vec<i32> = lat.nodes.iter().map(|n| n.wcost).collect();
+            let best: Vec<i32> = lat.nodes.iter().map(|n| n.best).collect();
+            (costs, best, lat.nodes[EOS as usize].best)
+        });
         let from = context.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
         append(&mut line, &context[from..]);
         for &id in &path {
@@ -1270,7 +1269,9 @@ impl Converter {
             lat.dirty_from = lat.dirty_from.min(node.start);
         }
         self.viterbi(lat);
-        if let Some(weigh_path) = self.best_path(lat) {
+        if let Some((orig_wcosts, orig_best, orig_eos_best)) = original
+            && let Some(weigh_path) = self.best_path(lat)
+        {
             self.cube_refine_context(
                 lat,
                 &orig_wcosts,
