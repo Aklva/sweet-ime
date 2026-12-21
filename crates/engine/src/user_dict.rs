@@ -183,6 +183,11 @@ impl UserDictionary {
         self.words.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn is_configured(&self) -> bool {
+        self.path.is_some() || !self.words.is_empty()
+    }
+
     /// All words in file order.
     pub fn words(&self) -> &[UserWord] {
         &self.words
@@ -533,6 +538,9 @@ impl UserDictionary {
     /// Words whose reading starts with `prefix` (including equal), shortest
     /// reading first.
     pub fn predictive(&self, prefix: &str) -> Vec<&UserWord> {
+        if self.words.is_empty() {
+            return Vec::new();
+        }
         let mut v: Vec<&UserWord> = self
             .words
             .iter()

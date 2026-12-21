@@ -336,6 +336,11 @@ impl ExternalDictionaries {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_configured(&self) -> bool {
+        self.dir.is_some() || !self.dicts.is_empty()
+    }
+
     /// Opens the lexicons on first use, and again when the folder or the
     /// settings changed (checked at most every
     /// [`crate::user_file::RECHECK_AFTER`]).

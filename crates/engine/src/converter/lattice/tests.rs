@@ -8,6 +8,36 @@ fn converter() -> Option<Converter> {
 }
 
 #[test]
+fn pure_kana_cache_matches_fresh_search_after_typed_word() {
+    let Some(conv) = converter() else { return };
+    conv.convert("てすと", &[], 1);
+    assert!(conv.last_kana.lock().unwrap().is_some());
+    conv.note_typed_word("てすと", "test");
+    let cached = conv.convert("てすと", &[], 1);
+    *conv.last_kana.lock().unwrap() = None;
+    // spelling_extras skips typed words unless the input contains ASCII letters.
+    assert_eq!(cached, conv.convert("てすと", &[], 1));
+}
+
+#[test]
+fn repeated_best_respects_learning_boundaries_and_private_mode() {
+    let Some(conv) = converter() else { return };
+    let text = "きょうは";
+    let original = conv.convert(text, &[], 1);
+    assert_eq!(conv.convert(text, &[], 1), original);
+    assert!(conv.last_kana.lock().unwrap().is_some());
+    assert!(conv.convert(text, &[6], 1)[0].segments.len() >= 2);
+    conv.learn(text, "今日葉");
+    assert_eq!(conv.convert(text, &[], 1)[0].surface(), "今日葉");
+    conv.apply_options(&crate::Options {
+        private_mode: true,
+        ..Default::default()
+    });
+    assert_eq!(conv.convert(text, &[], 1), original);
+    assert!(conv.last_kana.lock().unwrap().is_none());
+}
+
+#[test]
 fn outgoing_runs_match_reverse_insertion_order_at_every_byte() {
     let Some(conv) = converter() else { return };
     let extra = |start, end| Extra {
@@ -127,6 +157,141 @@ fn external_words_skip_system_words_and_private_mode() {
     assert!(!conv.predict("きし", 30).contains(&"ぽむ車".to_owned()));
     drop(conv);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn edited_kana_costs_match_independent_lattices() {
+    let Some(conv) = converter() else { return };
+    for original in ["きょうはあめです", "かかかか", "カタカナ", "あ", "ｶﾀｶﾅ"]
+    {
+        let mut variants = Vec::new();
+        for start in (0..=original.len()).step_by(3) {
+            for end in (start..=original.len()).step_by(3) {
+                for edit in ["", "い", "しょう", "ん", "ー", "k", "。"] {
+                    variants.push(format!(
+                        "{}{}{}",
+                        &original[..start],
+                        edit,
+                        &original[end..]
+                    ));
+                }
+            }
+        }
+        let costs = conv.score_typos(|cost| {
+            cost(original);
+            variants.iter().map(|v| cost(v)).collect::<Vec<_>>()
+        });
+        for (variant, actual) in variants.iter().zip(costs) {
+            assert_eq!(actual, conv.typo_cost(variant), "{original} -> {variant}");
+        }
+    }
+}
+
+#[test]
+fn bounded_crossing_costs_match_independent_lattices() {
+    let Some(conv) = converter() else { return };
+    for original in ["とうきょうえき", "きょうはあめです", "きょーと", "カタカナ"]
+    {
+        let mut cases = Vec::new();
+        for pos in (0..original.len()).step_by(3) {
+            for edit in ["", "ん", "あ", "しょ", "ー", "カ"] {
+                let text = format!("{}{edit}{}", &original[..pos], &original[pos + 3..]);
+                let exact = conv.typo_cost(&text);
+                cases.push((text, exact));
+            }
+        }
+        conv.score_typos_bounded(|cost| {
+            cost(original, i32::MAX);
+            for (text, exact) in cases {
+                for bound in [exact - 1, exact, exact + 1] {
+                    assert_eq!(
+                        cost(&text, bound).min(bound),
+                        exact.min(bound),
+                        "{original} -> {text} at {bound}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn cached_kana_search_keeps_the_cheapest_word_for_every_pos_pair() {
+    use std::collections::BTreeMap;
+    let Some(conv) = converter() else { return };
+    for prefix in [
+        "きょ", "しょ", "かい", "とう", "はん", "めい", "きゃ", "んん", "あー", "かカ",
+    ] {
+        for third in ('ぁ'..='ゖ').chain(['ん', 'タ', 'ー', 'ｱ', '。']) {
+            let text = format!("{prefix}{third}する");
+            for skip in [0, 3, 6, 9] {
+                let mut full = BTreeMap::new();
+                let mut cached = BTreeMap::new();
+                let mut add = |len, l, r, c: i16| {
+                    let entry = full.entry((len, l, r)).or_insert(c);
+                    *entry = (*entry).min(c);
+                };
+                conv.dict.common_prefix_costs_after(&text, skip, &mut add);
+                conv.dict.typo_prefix_costs(&text, skip, |len, l, r, c| {
+                    let entry = cached.entry((len, l, r)).or_insert(c);
+                    *entry = (*entry).min(c);
+                });
+                assert_eq!(full, cached, "{text} skipping {skip}");
+            }
+        }
+    }
+}
+
+#[test]
+fn suffix_reuse_preserves_learned_costs_across_insertions_and_deletions() {
+    let Some(conv) = converter() else { return };
+    let unk = conv.dict.unknown_id();
+    let mut history = crate::UserHistory::new();
+    for (reading, surface) in [
+        ("あめ", "飴"),
+        ("はあ", "葉亜"),
+        ("きょう", "京"),
+        ("めです", "目です"),
+    ] {
+        history.learn(reading, surface, unk, unk);
+    }
+    let conv = conv.with_history(history);
+    let inputs = [
+        "きょうはあめです",
+        "きょうもあめです",
+        "きょうあめです",
+        "あめです",
+        "きょうはあめ",
+        "きょうはゆきです",
+        "きょうはあめだよ",
+        "きょうはあめあめです",
+    ];
+    for base in inputs {
+        let costs = conv.score_typos(|cost| {
+            cost(base);
+            inputs.map(cost)
+        });
+        for (text, actual) in inputs.into_iter().zip(costs) {
+            assert_eq!(actual, conv.typo_cost(text), "{base} -> {text}");
+        }
+    }
+}
+
+#[test]
+fn cached_predictions_keep_context_and_learning_separate() {
+    let Some(conv) = converter() else { return };
+    let expected = conv.predict("きょ", 5);
+    assert!(!expected.is_empty());
+    assert_eq!(conv.predict("きょ", 5), expected);
+    conv.learn("きょう", "今日の特別な候補");
+    assert_eq!(conv.predict("きょ", 5)[0], "今日の特別な候補");
+    conv.apply_options(&crate::Options {
+        private_mode: true,
+        ..crate::Options::default()
+    });
+    assert_eq!(conv.predict("きょ", 5), expected);
+    conv.release_memory();
+    assert!(conv.completions.lock().unwrap().is_empty());
 }
 
 /// Typo variants scored from the typed text's saved prefix cost the
@@ -397,6 +562,9 @@ fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
 
     let cases: &[(&str, &str)] = &[
         ("", "きょうはいいてんきですね"),
+        ("", "にほんごのへんかんこうほ"),
+        ("", "いちにちにさんにんずつ"),
+        ("", "しがつついたちにいっかい"),
         ("", "わたしはにほんごのにゅうりょくほうしきをつくっています"),
         ("", "はしでたべるはしをわたる"),
         ("", "かみをきるときかいがこしょうした"),
@@ -439,6 +607,32 @@ fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
                 inc, full,
                 "backspace mismatch ctx={ctx:?} prefix={prefix:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn cold_single_best_matches_full_viterbi_for_evaluation_readings() {
+    let Some(conv) = converter() else { return };
+    for cases in [
+        include_str!("../../../../../eval/everyday.tsv"),
+        include_str!("../../../../../eval/newwords.tsv"),
+    ] {
+        for text in cases
+            .lines()
+            .filter(|l| l.starts_with("OK:"))
+            .filter_map(|l| l.split('\t').nth(1))
+        {
+            conv.release_memory();
+            let extras = conv.extras_in_context(text, "");
+            let (words, cost, _) = conv
+                .convert_single_incremental(text, &extras, "", None)
+                .unwrap();
+            let mut lat = conv.build_for_search(text, &[], &extras, "", true);
+            conv.viterbi(&mut lat);
+            let path = conv.best_path(&lat).unwrap();
+            assert_eq!(cost, lat.nodes[EOS as usize].best, "{text}");
+            assert_eq!(words, conv.to_words(&lat, text, &path), "{text}");
         }
     }
 }

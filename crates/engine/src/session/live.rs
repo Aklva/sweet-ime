@@ -354,14 +354,12 @@ impl Session {
                     .is_some_and(|fix| explicit_spelling_overrides(conv, &kana, &fix.kana()));
                 c.live_typo = fix.filter(|_| !explicit_spelling);
             }
-            let typo_possible =
-                c.typo_input(&settled).is_some() && !c.composer.pending().is_empty();
             bundled.or_else(|| {
                 if !unresolved_kana
                     || !unresolved
-                    || typo_possible
                     || c.live_typo.is_some()
                     || explicit_spelling
+                    || (!c.composer.pending().is_empty() && c.typo_input(&settled).is_some())
                 {
                     return None;
                 }

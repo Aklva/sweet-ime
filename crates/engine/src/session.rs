@@ -202,6 +202,12 @@ struct Composing {
 
 impl Composing {
     fn kana(&self) -> String {
+        if self.composer.pending().is_empty() {
+            if self.before.is_empty() && self.after.is_empty() {
+                return self.composer.kana().to_owned();
+            }
+            return format!("{}{}{}", self.before, self.composer.kana(), self.after);
+        }
         let mut c = self.composer.clone();
         c.flush();
         format!("{}{}{}", self.before, c.kana(), self.after)
