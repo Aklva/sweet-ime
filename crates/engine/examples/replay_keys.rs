@@ -8,6 +8,7 @@ fn main() -> io::Result<()> {
     if let Some(path) = std::env::var_os("SWEET_CONTEXT_STATS") {
         conv = conv.with_context_stats(path)?;
     }
+    conv.configure(false, false);
     let live = args.next().as_deref() == Some("--live");
     let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
@@ -24,6 +25,8 @@ fn main() -> io::Result<()> {
             live_debounce_ms: 0,
             ..Options::default()
         };
+        // Do not let transient English spelling hints pass between rows.
+        session.private = true;
         session.set_left_context(context);
         let mut document = context.to_owned();
         for ch in keys.chars() {
