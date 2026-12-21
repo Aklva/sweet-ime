@@ -371,6 +371,18 @@ impl Converter {
             return Vec::new();
         }
         if let Some(r) = self.reranker.as_ref().filter(|_| self.has_reranker()) {
+            if boundaries.is_empty()
+                && res.first().is_some_and(|best| {
+                    super::lattice::strong_object_match(&self.dict, left_context, text, best)
+                })
+                && !res
+                    .iter()
+                    .flat_map(|c| &c.segments)
+                    .flat_map(|s| &s.words)
+                    .any(|w| w.learned || w.user)
+            {
+                return res;
+            }
             // After a version number, でたね is usually a release
             // announcement. Keep the lattice's release phrase when present.
             if super::release_phrase::follows_version(text, left_context)
