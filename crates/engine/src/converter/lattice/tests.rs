@@ -1083,3 +1083,71 @@ fn shared_draft_words_preserve_paths_and_displayed_surfaces() {
         }
     }
 }
+
+#[test]
+fn object_context_survives_committing_before_the_particle() {
+    let Some(conv) = converter() else { return };
+    for (noun, reading, expected) in [
+        ("写真", "とる", "撮る"),
+        ("音声", "とる", "録る"),
+        ("検体", "とる", "採る"),
+        ("体重", "はかる", "量る"),
+        ("長さ", "はかる", "測る"),
+        ("時間", "はかる", "計る"),
+        ("音楽", "きく", "聴く"),
+        ("絵", "かく", "描く"),
+        ("漫画", "かいた", "描いた"),
+        ("名前", "かく", "書く"),
+        ("手紙", "かく", "書く"),
+        ("休み", "とる", "取る"),
+    ] {
+        for particle in ["", "を"] {
+            let context = if particle.is_empty() {
+                format!("{noun}を")
+            } else {
+                noun.to_owned()
+            };
+            let input = format!("{particle}{reading}");
+            let got = conv.convert_best(&input, &[], &context)[0].surface();
+            assert_eq!(got, format!("{particle}{expected}"), "{context} / {input}");
+        }
+    }
+    assert_eq!(context_bonus("写真\n", "を", "とる", "", "撮る"), 0);
+    assert_eq!(context_bonus("名前", "を", "かく", "", "描く"), 0);
+    assert_eq!(context_bonus("", "こたえを", "かく", "", "描く"), 0);
+}
+
+#[test]
+fn strong_object_evidence_only_protects_isolated_unlearned_verbs() {
+    let Some(conv) = converter() else { return };
+    let mut best = conv.convert_best("をとる", &[], "検体").remove(0);
+    assert!(strong_object_match(&conv.dict, "検体", "をとる", &best));
+    assert!(!strong_object_match(&conv.dict, "休み", "をとる", &best));
+    assert!(!strong_object_match(
+        &conv.dict,
+        "検体",
+        "をとるなら",
+        &best
+    ));
+    best.segments
+        .last_mut()
+        .unwrap()
+        .words
+        .last_mut()
+        .unwrap()
+        .learned = true;
+    assert!(!strong_object_match(&conv.dict, "検体", "をとる", &best));
+}
+
+#[test]
+fn auxiliary_join_respects_explicit_boundaries() {
+    let Some(conv) = converter() else { return };
+    for (left, right) in [("かくにんして", "いただけますか"), ("ふる", "みたいだ")]
+    {
+        let reading = format!("{left}{right}");
+        let best = conv.convert(&reading, &[], 1).remove(0);
+        let words: Vec<_> = best.segments.into_iter().flat_map(|s| s.words).collect();
+        assert_eq!(conv.segment(words.clone(), &[]).len(), 1);
+        assert_eq!(conv.segment(words, &[left.len()])[0].reading, left);
+    }
+}

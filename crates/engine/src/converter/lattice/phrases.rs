@@ -130,6 +130,11 @@ impl Converter {
         if w.learned || w.user || w.reading.chars().count() < 3 || !kanji_or_katakana(&w.surface) {
             return None;
         }
+        // 間に合う is one inflected verb. Re-parsing its に as a case
+        // particle would let the user edit 間に separately from 合う.
+        if w.surface.starts_with("間に合") && w.reading.starts_with("まにあ") {
+            return None;
+        }
         // The particle inside the phrase must be one of the allowed kana particles.
         let has_particle_hint = w.surface.chars().skip(1).any(|c| {
             matches!(
@@ -361,12 +366,31 @@ impl Converter {
         let mut group_len = 0;
         let mut reading_len = 0;
         let mut surface_len = 0;
-        for w in words.iter() {
+        for (i, w) in words.iter().enumerate() {
             let meta = self.dict.pos_meta_bits(w.lid);
             let mut class = PosClass::from_u8((meta & META_CLASS_MASK) as u8);
-            // の and ん before です (申し訳ないのですが) attach like particles.
-            if (meta & META_NOUN_HIJIRITSU) != 0 && matches!(w.surface.as_str(), "の" | "ん") {
+            // Dependent の, ん and auxiliary みたい attach to the predicate.
+            if (meta & META_NOUN_HIJIRITSU) != 0
+                && matches!(w.surface.as_str(), "の" | "ん" | "みたい")
+            {
                 class = PosClass::Functional;
+            }
+            // Some inflections of auxiliary verbs are tagged independent.
+            // Require the linking particle, not just a matching word ending.
+            if group_len > 0 && class == PosClass::Content {
+                let prev = &words[i - 1];
+                if self.dict.pos_meta_bits(prev.lid) & (META_JOSHI | crate::dict::META_KAKUJOSHI)
+                    == META_JOSHI
+                    && matches!(
+                        (prev.surface.as_str(), w.surface.as_str()),
+                        (
+                            "て" | "で",
+                            "いただけ" | "いただける" | "いただき" | "いただく" | "いただい"
+                        ) | ("かも", "しれ" | "しれない" | "しれません")
+                    )
+                {
+                    class = PosClass::Functional;
+                }
             }
             // Kana-only na-adjective stems (あと, だめ, すき, らく) do not form
             // compound nouns with a following noun (あと|サイズ, not あとサイズ).
