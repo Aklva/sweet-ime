@@ -160,6 +160,25 @@ impl Converter {
                 } else {
                     extras.clear();
                 }
+                // An unresolved ASCII key prevents suffix reuse. Once a
+                // complete kana candidate arrives, retain its exact lattice
+                // instead. The caller still compares against the typed cost.
+                if let Some(record) = &mut base
+                    && record.kana_prefix_len != record.text.len()
+                    && !text.is_empty()
+                    && text.len() <= 256
+                    && text.chars().all(super::is_kana)
+                {
+                    record.reset(text, &extras);
+                    suffix_ready = false;
+                    return self.build_and_score_cost_lattice(
+                        text,
+                        &extras,
+                        &mut lat,
+                        scratch,
+                        CostReuse::Record(record),
+                    );
+                }
                 // The first lattice still holds all its nodes until the
                 // second call. Avoid a reverse sweep for standalone costs.
                 if let Some(base) = &base

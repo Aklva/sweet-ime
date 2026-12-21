@@ -518,7 +518,7 @@ fn builtin() -> &'static Arc<Table> {
     })
 }
 
-static HAS_CUSTOM: AtomicBool = AtomicBool::new(false);
+pub(crate) static HAS_CUSTOM: AtomicBool = AtomicBool::new(false);
 static CUSTOM: RwLock<Option<Arc<Table>>> = RwLock::new(None);
 
 /// Runs `f` with the active table without locking or refcounting when the

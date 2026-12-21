@@ -15,6 +15,7 @@ mod cube;
 pub(super) mod frames;
 mod incremental;
 mod phrases;
+mod shared_bytes;
 mod suffix;
 #[cfg(test)]
 mod tests;
@@ -431,10 +432,7 @@ impl CostPrefix {
         let a = self.text.as_bytes();
         let b = text.as_bytes();
         let cap = a.len().min(b.len()).min(self.kana_prefix_len);
-        let mut shared = 0;
-        while shared < cap && a[shared] == b[shared] {
-            shared += 1;
-        }
+        let mut shared = shared_bytes::common::<false>(&a[..cap], &b[..cap]);
         while shared > 0 && !self.text.is_char_boundary(shared) {
             shared -= 1;
         }
