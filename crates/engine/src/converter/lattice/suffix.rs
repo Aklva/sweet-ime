@@ -244,21 +244,17 @@ impl Suffix {
         extras: &[Extra],
         upper_bound: i32,
     ) -> Option<i32> {
-        if !self.ready || text.len() > 256 || !text[shared..].chars().all(is_kana) {
+        if !self.ready || text.len() > 256 {
             return None;
         }
-        let tb = &text.as_bytes()[shared..];
-        let bb = base.text.as_bytes();
-        let max_common = tb.len().min(bb.len());
-        let mut common = 0usize;
-        while common + 3 <= max_common
-            && tb[tb.len() - common - 1] == bb[bb.len() - common - 1]
-            && tb[tb.len() - common - 2] == bb[bb.len() - common - 2]
-            && tb[tb.len() - common - 3] == bb[bb.len() - common - 3]
-        {
-            common += 3;
+        let bytes = &text.as_bytes()[shared..];
+        let matched = super::shared_bytes::common::<true>(bytes, base.text.as_bytes());
+        // record() verified the entire base is kana. The matching suffix
+        // therefore only contains complete three-byte kana after rounding.
+        let cut = text.len() - matched / 3 * 3;
+        if !text.get(shared..cut)?.chars().all(is_kana) {
+            return None;
         }
-        let cut = text.len() - common;
         let at = |end: usize| base.text.len() - (text.len() - end);
         // shared_len has already checked the prefix's learned edges.
         // All remaining learned words must be entirely in the suffix,

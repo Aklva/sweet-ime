@@ -1,5 +1,5 @@
 //! Measures keystroke typo correction on generated typos:
-//! `typo_eval <dict> <eval.tsv>... [--per N] [--budget MS]`.
+//! `typo_eval <dict> <eval.tsv>... [--per N] [--budget MS] [--seed N] [--profile]`.
 //!
 //! Each expected reading is typed as romaji with one random slip (a
 //! neighbouring key, a dropped, doubled or swapped key) and corrected as a
@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use sweet_engine::{Converter, Dictionary, romaji, typo};
+use sweet_engine::{Converter, ConverterApi, Dictionary, romaji, typo};
 
 /// The margin the input session asks of a suggested fix.
 const SUGGESTION_MARGIN: i32 = 1000;
@@ -154,25 +154,33 @@ fn slip(raw: &str, rng: &mut Rng) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let mut profile = false;
+    let mut generated = Duration::ZERO;
+    let mut scored = Duration::ZERO;
+    let mut candidates = 0;
     let mut files = Vec::new();
     let mut per = 3;
     let mut budget = 12;
+    let mut seed = 0x5eed;
     let mut it = args[2..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--profile" => profile = true,
             "--per" => per = it.next().unwrap().parse().unwrap(),
             "--budget" => budget = it.next().unwrap().parse().unwrap(),
+            "--seed" => seed = it.next().unwrap().parse().unwrap(),
             f => files.push(f.to_owned()),
         }
     }
     let conv = Converter::new(Dictionary::open(&args[1]).expect("dict"));
     let table = kana_table();
-    let mut rng = Rng(0x5eed);
+    let mut rng = Rng(seed);
     let budget = Duration::from_millis(budget);
     // [stray letters, kana only] x [fixed, wrong, missed]
     let mut counts = [[0usize; 3]; 2];
     let (mut broken, mut clean) = (0, 0);
     let verbose = std::env::var_os("TYPO_VERBOSE").is_some();
+    let mut samples = Vec::new();
     let mut worst = Duration::ZERO;
     let mut time = Duration::ZERO;
     for f in &files {
@@ -201,10 +209,22 @@ fn main() {
                 let kana = romaji::to_hiragana(&typed);
                 let letters = kana.bytes().any(|b| b.is_ascii_alphabetic());
                 // Stray letters are fixed on conversion; kana is suggested.
+                // A separate exhaustive probe, independent of the live deadline.
+                if profile {
+                    let start = Instant::now();
+                    let batch = typo::variants(&typed, 16);
+                    generated += start.elapsed();
+                    candidates += batch.len();
+                    let readings: Vec<_> = batch.into_iter().map(|(_, s)| s).collect();
+                    let start = Instant::now();
+                    std::hint::black_box(conv.typo_costs(&readings));
+                    scored += start.elapsed();
+                }
                 let margin = if letters { 0 } else { SUGGESTION_MARGIN };
                 let t = Instant::now();
                 let c = typo::correct(&conv, &typed, margin, budget);
                 let e = t.elapsed();
+                samples.push(e);
                 time += e;
                 worst = worst.max(e);
                 let row = &mut counts[usize::from(!letters)];
@@ -252,7 +272,17 @@ fn main() {
         "clean {clean}: suggested a change for {broken} ({:.1}%)",
         pct(broken, clean)
     );
-    let total: usize = counts.iter().flatten().sum();
+    if profile {
+        println!(
+            "exhaustive probe {candidates} variants, generation {generated:?}, lattice {scored:?}"
+        );
+    }
+    let total = samples.len();
+    if !samples.is_empty() {
+        samples.sort_unstable();
+        let p = |n: usize| samples[(n * total).div_ceil(100) - 1];
+        println!("p50 {:.1?}, p95 {:.1?}, p99 {:.1?}", p(50), p(95), p(99));
+    }
     println!(
         "time: mean {:.1?}, worst {worst:.1?}",
         time / total.max(1) as u32

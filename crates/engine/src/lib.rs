@@ -7,6 +7,7 @@ pub mod cancel;
 pub mod config_toml;
 pub mod converter;
 pub mod dict;
+mod engine_v2;
 pub mod english;
 pub mod external_dict;
 pub mod keymap;

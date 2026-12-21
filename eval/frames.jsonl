@@ -1,0 +1,31 @@
+{"id": "frame-00", "category": "frame", "reading": "いえをでる", "expected": ["家を出る"]}
+{"id": "frame-01", "category": "frame", "reading": "いえをたてる", "expected": ["家を建てる"]}
+{"id": "frame-02", "category": "frame", "reading": "かみをそめる", "expected": ["髪を染める"]}
+{"id": "frame-03", "category": "frame", "reading": "かみをやぶる", "expected": ["紙を破る"]}
+{"id": "frame-04", "category": "frame", "reading": "かみをとかす", "expected": ["髪をとかす", "髪を梳かす"]}
+{"id": "frame-05", "category": "frame", "reading": "かみをおる", "expected": ["紙を折る"]}
+{"id": "frame-06", "category": "frame", "reading": "びんにのる", "expected": ["便に乗る"]}
+{"id": "frame-07", "category": "frame", "reading": "びんをよやくする", "expected": ["便を予約する"]}
+{"id": "frame-08", "category": "frame", "reading": "びんをあける", "expected": ["瓶を開ける"]}
+{"id": "frame-09", "category": "frame", "reading": "こうぎをうける", "expected": ["講義を受ける"]}
+{"id": "frame-10", "category": "frame", "reading": "こうぎをきく", "expected": ["講義を聞く"]}
+{"id": "frame-11", "category": "frame", "reading": "こうぎをもうしこむ", "expected": ["抗議を申し込む"]}
+{"id": "frame-12", "category": "frame", "reading": "こうぎのこえ", "expected": ["抗議の声"]}
+{"id": "frame-13", "category": "frame", "reading": "いしをつたえる", "expected": ["意思を伝える"]}
+{"id": "frame-14", "category": "frame", "reading": "いしをひろう", "expected": ["石を拾う"]}
+{"id": "frame-15", "category": "frame", "reading": "いしにそうだんする", "expected": ["医師に相談する"]}
+{"id": "frame-16", "category": "frame", "reading": "いしのしんだん", "expected": ["医師の診断"]}
+{"id": "frame-17", "category": "frame", "reading": "はしをわたる", "expected": ["橋を渡る"]}
+{"id": "frame-18", "category": "frame", "reading": "はしをつかう", "expected": ["箸を使う"]}
+{"id": "frame-19", "category": "frame", "reading": "はしをかける", "expected": ["橋を架ける"]}
+{"id": "frame-20", "category": "frame", "reading": "きしゃにのる", "expected": ["汽車に乗る"]}
+{"id": "frame-21", "category": "frame", "reading": "きしゃにしつもんする", "expected": ["記者に質問する"]}
+{"id": "frame-22", "category": "frame", "reading": "きしゃがしゅざいする", "expected": ["記者が取材する"]}
+{"id": "frame-23", "category": "frame", "reading": "きかいをうごかす", "expected": ["機械を動かす"]}
+{"id": "frame-24", "category": "frame", "reading": "きかいをのがす", "expected": ["機会を逃す"]}
+{"id": "frame-25", "category": "frame", "reading": "あめをなめる", "expected": ["飴をなめる", "飴を舐める"]}
+{"id": "frame-26", "category": "frame", "reading": "あめがやむ", "expected": ["雨がやむ", "雨が止む"]}
+{"id": "frame-27", "category": "frame", "reading": "かぜをひく", "expected": ["風邪をひく", "風邪を引く"]}
+{"id": "frame-28", "category": "frame", "reading": "かぜがふく", "expected": ["風が吹く"]}
+{"id": "frame-29", "category": "frame", "reading": "なみだをながす", "expected": ["涙を流す"]}
+{"id": "frame-30", "category": "frame", "reading": "みちをきく", "expected": ["道を聞く"]}

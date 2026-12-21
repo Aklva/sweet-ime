@@ -1,7 +1,8 @@
 //! Keystroke typo correction.
 //!
-//! Variants of the typed romaji within one edit (a dropped, extra, swapped
+//! Single edits of the typed romaji (a dropped, extra, swapped
 //! or neighbouring key) are converted and compared with what was typed.
+//! V2 also searches a bounded dictionary of frequent inputs.
 //! A variant wins when its conversion is much more plausible than the
 //! original's, by more than a per-edit penalty.
 
@@ -29,6 +30,8 @@ impl Hasher for IdentityHasher {
     }
 }
 
+mod search;
+mod signatures;
 use crate::converter::ConverterApi;
 use crate::romaji::{self, Composer};
 
@@ -548,25 +551,47 @@ fn correct_with_typed(
     };
     variants.sort_by_key(|v| v.2.penalty());
 
-    let penalties: Vec<i32> = variants.iter().map(|(_, _, slip)| slip.penalty()).collect();
-    let min_gains: Vec<i64> = variants
-        .iter()
-        .map(|(_, kana, _)| {
-            if typed_unnatural && !has_unnatural_kana(kana) {
-                i64::from(margin.min(1800))
+    let indexed = crate::engine_v2::enabled()
+        && !romaji::HAS_CUSTOM.load(std::sync::atomic::Ordering::Acquire)
+        && raw.bytes().all(|b| b.is_ascii_lowercase());
+    let capacity = variants.len() + usize::from(indexed) * 4;
+    let mut penalties = Vec::with_capacity(capacity);
+    let mut readings = Vec::with_capacity(capacity);
+    let mut min_gains = Vec::with_capacity(capacity);
+    for (spec, kana, slip) in &mut variants {
+        let prior = if indexed {
+            search::prior(&raw_chars, *spec)
+        } else {
+            0
+        };
+        penalties.push(slip.penalty() + prior);
+        min_gains.push(i64::from(if typed_unnatural && !has_unnatural_kana(kana) {
+            margin.min(1800)
+        } else {
+            margin
+        }));
+        readings.push(std::mem::take(kana));
+    }
+    let mut extra_keys = Vec::new();
+    if indexed {
+        for (keys, kana, cost) in search::suggestions(raw, typed, unresolved) {
+            if let Some(index) = readings.iter().position(|s| s == kana) {
+                penalties[index] = penalties[index].min(cost);
             } else {
-                i64::from(margin)
+                extra_keys.push(keys);
+                readings.push(kana.to_owned());
+                penalties.push(cost);
+                min_gains.push(i64::from(margin));
             }
-        })
-        .collect();
-    let mut readings: Vec<_> = variants
-        .iter_mut()
-        .map(|(_, kana, _)| std::mem::take(kana))
-        .collect();
+        }
+    }
     let (index, gain) = conv.typo_choose(typed, &readings, &penalties, &min_gains, budget)?;
-    let spec = variants.get(index)?.0;
+    let raw = if let Some((spec, _, _)) = variants.get(index) {
+        spec.materialize(&raw_chars)
+    } else {
+        extra_keys.get(index - variants.len())?.to_string()
+    };
     let reading = readings.swap_remove(index);
-    let raw = spec.materialize(&raw_chars);
     let surface = conv.convert(&reading, &[], 1).into_iter().next()?.surface();
     Some((
         Correction {

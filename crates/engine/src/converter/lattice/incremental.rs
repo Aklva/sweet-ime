@@ -32,6 +32,9 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
         return false;
     };
     let rem = safe.saturating_sub(pos);
+    if rem <= super::frames::WINDOW && super::frames::cue("", rest).is_some() {
+        return true;
+    }
     // `ka_suffix_penalty`: `か` + `のように/のような/のようで` (max 15 bytes total).
     if c == 'か' && rem <= 15 && (rest.len() == 3 || rest[3..].starts_with('の')) {
         return true;
@@ -627,7 +630,9 @@ impl Converter {
                 };
                 let before = if pos == 0 { active_ctx } else { &text[..pos] };
                 let has_context_rule = super::has_context_rule_at(before, c, rest);
-                let compact = !has_context_rule
+                let cue = super::frames::cue(before, rest);
+                let compact = cue.is_none()
+                    && !has_context_rule
                     && !is_shi_input
                     && !repeated_vowel
                     && ka_suffix_penalty == 0
@@ -657,6 +662,9 @@ impl Converter {
                             return;
                         }
                         let mut wcost = i32::from(e.cost);
+                        if let Some(hint) = cue {
+                            wcost -= hint.bonus(l, e.surface_bytes());
+                        }
                         if has_context_rule {
                             let Some(surface) = e.surface() else {
                                 return;

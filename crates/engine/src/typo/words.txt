@@ -1,0 +1,62 @@
+# Common inputs and fragments in standard romaji. Alternate key sequences may
+# produce the same kana. This is a seed lexicon, not user conversion history.
+arigatou arigatougozaimasu arigatougozaimashita ohayou ohayougozaimasu
+konnichiha konbanha oyasumi oyasuminasai sayounara mataashita mataatode
+onegai onegaishimasu onegaiitashimasu yoroshiku yoroshikuonegaishimasu
+otsukaresama otsukaresamadesu otsukaresamadeshita osakini shitsureishimasu
+osewaninarimasu osewaninatteorimasu osewaninarimashita hajimemashite
+kashikomarimashita wakarimashita wakarimasen ryoukai ryoukaishimashita
+shouchi shouchishimashita shouchiitashimashita sumimasen suimasen gomen
+gomennasai moushiwake moushiwakearimasen moushiwakegozaimasen shitsurei
+daijoubu daijoubudesu daijoubudesuka mondainai mondaiarimasen kekkoudesu
+omedetou omedetougozaimasu itadakimasu gochisousama itterasshai tadaima
+okaeri okaerinasai hisashiburi ohisashiburidesu genkidesuka ogenki
+kyou kinou ashita asatte ototoi honjitsu sakujitsu myounichi kyoujuu
+konshuu senshuu raishuu saraishuu kongetsu sengetsu raigetsu kotoshi
+rainen kyonen maitoshi mainichi maishuu maiasa maiban getsuyoubi kayoubi
+suiyoubi mokuyoubi kinnyoubi doyoubi nichiyoubi shuumatsu
+shukujitsu kyuujitsu heijitsu nenmatsu nenshi tanjoubi kinenbi yasumi
+gozen gogo hiruma yuugata yoru kesa konya aiteru aiteimasu itsugoro
+jikan jikantai nichiji nittei yotei yoteihyou henkou chousei
+chokusetsu jizen saigo saisho saikin saishin konoato konomae korekara
+konoaida konnichi tokidoki tokuni kanarazu dekireba narubeku
+chotto mouichido mou sukoshi mousukoshi sukoshidake hontou hontouni
+zettai tabun yahari yappari souka sounandesu soudesune souomou
+douzo doumo douyatte doko desuka arimasu arimasen imasu imasen
+shimasu shimashita shimasen shiteiru shiteimasu shiteorimasu shitekudasai
+shiteitadaki shiteitadakemasu shiteitadakemasuka shiteokimasu shitai
+dekimasu dekimasen dekimashita dekiruyouni omotteimasu omoimasu
+kamoshirenai kamoshiremasen kudasai kudasaimase itashimasu itashimashita
+itadakimasu itadakimashita itadakereba itadakemasuka itadakemasuto
+saseteitadakimasu gozaimasu gozaimashita deshita deshouka desuyone
+natteimasu narimasu narimashita narimasen natteorimasu nitsuite
+nikanshite nitaishite nitotte nishite niyoru nado node desuga dakara
+sorede sorekara soshite shikashi tatoeba tsumari mataha tadashi chinamini
+kochira sochira achira dochira koreha soreha areha watashi watashino
+watashitachi anata minasan minasama kazoku kodomo tomodachi nakama
+sensei gakusei gakkou daigaku benkyou shukudai shiken jugyou kyoushitsu
+seikatsu shigoto kaisha shain kaigi uchiawase kaigishitsu shiryou shorui
+sakusei teishutsu houkoku renraku renrakusaki gouryuu soudan gosoudan
+kakunin kakuninn kakuninshimasu kakuninshimashita kakuninnshimasu
+gokakunin gokakuninkudasai okurimasu okurimashita ookurishimasu
+okutte okurenaoshimasu henshin hentou kaitou hoshou keiyaku seikyuu
+seikyuusho mitsumori mitsumorisho shiharai kounyuu hanbai kakaku
+nedan ryoukin muryou yuuryou soukin torihiki uketsuke tantou tantousha
+onegaigoto otoiawase shitsumon setsumei naiyou riyuu joukyou jouhou
+joutai genzai mokuteki seikou shippai mondai kaiketsu taiou
+taisaku hitsuyou hituyou hitsuyoudesu juuyou taisetsu kanousei kanou
+fukanou keikaku yoteidoori kanryou shuuryou kaishi jikkou shori
+touroku torikeshi sakujo hozon koushin tuika tsuika shuusei kaizen
+hyouji nyuuryoku shuppatsu shutsuryoku henkan nihongo eigo hiragana
+katakana kanji yomikata bunshou moji goji hosei henkanseido seido
+sokudo dousa settei sentaku kensaku kenshou kaihatsu kankyou kinou
+shiyou riyou houhou kakuchou anzen anshin sentaku shashin douga
+ongaku eiga ryouri ryokou kankou yoyaku toru torimashita denwa
+denwabangou juusho namae bangou densha shinkansen hikouki kuukou
+jidousha jitensha kuruma eki chikaku basho michi tsuuchi
+tsukimashita tsuitara okuremasu kaerimasu ikimasu kimasu demasu
+tabemasu nomimasu nemasu okimasu aimashou machiawase maniau
+tenki hare ame kumori yuki kaze samui atsui atatakai kion taichou
+byouin kusuri yasumimasu yasunde daijini kiwotsukete ganbatte
+atarashii furui tanoshii ureshii kanashii omoshiroi muzukashii
+kantan kawaii oishii subarashii sugoi hayai osoi takai ookii chiisai

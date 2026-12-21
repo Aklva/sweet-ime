@@ -188,6 +188,28 @@ fn edited_kana_costs_match_independent_lattices() {
 }
 
 #[test]
+fn unresolved_base_can_switch_to_a_complete_kana_candidate() {
+    let Some(conv) = converter() else { return };
+    let inputs = [
+        "きょkうのよてい",
+        "きょuのよてい",
+        "きょうのよてい",
+        "きょくのよてい",
+        "きょうのよていです",
+        "きのうのよてい",
+        "あす",
+        "",
+    ];
+    let expected = inputs.map(|input| conv.typo_cost(input));
+    conv.score_typos_bounded(|cost| {
+        for (input, exact) in inputs.into_iter().zip(expected) {
+            assert_eq!(cost(input, i32::MAX), exact, "{input}");
+            assert!(cost(input, exact - 1) >= exact - 1);
+        }
+    });
+}
+
+#[test]
 fn bounded_crossing_costs_match_independent_lattices() {
     let Some(conv) = converter() else { return };
     for original in ["とうきょうえき", "きょうはあめです", "きょーと", "カタカナ"]
@@ -633,6 +655,9 @@ fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
         ("", "きょうはいいてんきですね"),
         ("", "にほんごのへんかんこうほ"),
         ("", "いちにちにさんにんずつ"),
+        ("", "きしゃにのってきかいをうごかした"),
+        ("", "あめをなめていしをひろった"),
+        ("", "かみをやぶってびんをあける"),
         ("", "しがつついたちにいっかい"),
         ("", "わたしはにほんごのにゅうりょくほうしきをつくっています"),
         ("", "はしでたべるはしをわたる"),
