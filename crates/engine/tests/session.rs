@@ -27,6 +27,18 @@ fn type_str(s: &mut Session, c: &Converter, text: &str) {
     }
 }
 
+#[track_caller]
+fn type_and_convert(s: &mut Session, c: &Converter, input: &str) {
+    type_str(s, c, input);
+    assert!(s.handle(c, Key::Space));
+}
+
+#[track_caller]
+fn confirm(s: &mut Session, c: &Converter) -> String {
+    assert!(s.handle(c, Key::Enter));
+    s.take_commit()
+}
+
 fn typed(c: &Converter, input: &str) -> Session {
     let mut s = Session::new();
     type_str(&mut s, c, input);
@@ -221,8 +233,7 @@ fn symbol_suggestions_leave_room_for_predictions() {
 fn symbol_conversion_keeps_candidates_beyond_the_first_page() {
     let Some(c) = converter() else { return };
     let mut s = plain();
-    type_str(&mut s, &c, "まるつきすうじ");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "まるつきすうじ");
     assert!(s.handle(&c, Key::Space));
     let list = s.candidates().unwrap();
     let index = list.items.iter().position(|item| item == "⑳").unwrap();
@@ -240,11 +251,9 @@ fn question_conversion_keeps_punctuation_and_colloquial_kana() {
         ("konkaihanasika?", "今回はなしか？"),
     ] {
         let mut s = plain();
-        type_str(&mut s, &c, keys);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, keys);
         assert_eq!(s.preedit().text, expected);
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected);
+        assert_eq!(confirm(&mut s, &c), expected);
     }
 }
 
@@ -265,8 +274,7 @@ fn halfwidth_space_option_changes_inserted_spaces_without_disabling_conversion()
     s.options.halfwidth_space = true;
     assert!(s.handle(&c, Key::Space));
     assert_eq!(s.take_commit(), " ");
-    type_str(&mut s, &c, "nihongo");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "nihongo");
     assert_eq!(s.preedit().text, "日本語");
     assert_eq!(s.take_commit(), "");
     assert!(s.handle(&c, Key::HalfSpace));
@@ -318,8 +326,7 @@ fn backspace_reopens_romaji_after_a_mistyped_key() {
         }
         type_str(&mut s, &c, rest);
         assert_eq!(s.preedit().text, expected);
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected);
+        assert_eq!(confirm(&mut s, &c), expected);
     }
 
     let mut s = plain();
@@ -339,8 +346,7 @@ fn listed_english_word_preserves_a_following_japanese_ending() {
                 assert!(s.handle(&c, Key::Space));
             }
             assert_eq!(s.preedit().text, expected);
-            assert!(s.handle(&c, Key::Enter));
-            assert_eq!(s.take_commit(), expected);
+            assert_eq!(confirm(&mut s, &c), expected);
         }
     }
 }
@@ -356,10 +362,8 @@ fn lattice_prefers_currency_and_weather_homophones_in_context() {
         ("hatawofutteiru", "旗を振っている"),
     ] {
         let mut s = plain();
-        type_str(&mut s, &c, input);
-        assert!(s.handle(&c, Key::Space));
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected);
+        type_and_convert(&mut s, &c, input);
+        assert_eq!(confirm(&mut s, &c), expected);
     }
 }
 
@@ -458,8 +462,7 @@ fn shift_starts_english_until_space_or_enter() {
     assert!(s.handle(&c, Key::ShiftedLetter('I')));
     assert!(s.handle(&c, Key::ShiftedLetter('M')));
     assert!(s.handle(&c, Key::ShiftedLetter('E')));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "かなIME");
+    assert_eq!(confirm(&mut s, &c), "かなIME");
     assert!(!s.is_active());
 }
 
@@ -488,11 +491,9 @@ fn japanese_readings_convert_to_case_sensitive_technical_terms() {
     let Some(c) = converter() else { return };
     let mut s = plain();
     for (reading, spelling) in [("aiemui-", "IME"), ("gittohabu", "GitHub")] {
-        type_str(&mut s, &c, reading);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, reading);
         assert_eq!(s.preedit().text, spelling);
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), spelling);
+        assert_eq!(confirm(&mut s, &c), spelling);
     }
 }
 
@@ -525,11 +526,9 @@ fn japanese_readings_convert_to_game_names_and_music_genres() {
     ] {
         for typed in [romaji, katakana] {
             let mut s = plain();
-            type_str(&mut s, &c, typed);
-            assert!(s.handle(&c, Key::Space));
+            type_and_convert(&mut s, &c, typed);
             assert_eq!(s.preedit().text, expected, "{typed}");
-            assert!(s.handle(&c, Key::Enter));
-            assert_eq!(s.take_commit(), expected);
+            assert_eq!(confirm(&mut s, &c), expected);
         }
     }
 }
@@ -549,8 +548,7 @@ fn soundcloud_vocabulary_is_available_from_kana_and_romaji() {
     ] {
         for typed in [romaji, katakana] {
             let mut s = plain();
-            type_str(&mut s, &c, typed);
-            assert!(s.handle(&c, Key::Space));
+            type_and_convert(&mut s, &c, typed);
             assert_eq!(s.preedit().text, expected, "{typed}");
         }
     }
@@ -561,8 +559,7 @@ fn soundcloud_vocabulary_is_available_from_kana_and_romaji() {
         ("ぷらぐ", "プラグ", "plugg"),
     ] {
         let mut s = plain();
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, first, "{typed}");
         assert!(s.open_candidates(&c));
         assert!(
@@ -592,14 +589,12 @@ fn converts_ai_avatar_and_pc_vocabulary() {
         ("かんいすいれい", "簡易水冷"),
     ] {
         let mut s = plain();
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "{typed}");
     }
 
     let mut s = plain();
-    type_str(&mut s, &c, "ragu");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "ragu");
     assert_eq!(s.preedit().text, "ラグ");
     assert!(s.open_candidates(&c));
     assert!(
@@ -640,12 +635,10 @@ fn bundled_spellings_convert_live_from_letters_digits_and_symbols() {
         let mut s = Session::new();
         type_str(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "{typed}");
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected, "{typed}");
+        assert_eq!(confirm(&mut s, &c), expected, "{typed}");
 
         let mut s = plain();
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "{typed}");
     }
 }
@@ -676,15 +669,12 @@ fn lowercase_technical_terms_convert_to_their_canonical_spelling() {
     let Some(c) = converter() else { return };
     let mut s = Session::new();
     for (typed, expected) in [("ime", "IME"), ("ieee", "IEEE"), ("github", "GitHub")] {
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected);
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected);
+        assert_eq!(confirm(&mut s, &c), expected);
     }
 
-    type_str(&mut s, &c, "ime-ji");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "ime-ji");
     assert_eq!(s.preedit().text, "イメージ");
 }
 
@@ -701,15 +691,13 @@ fn technical_spellings_offer_ordered_kana_candidates() {
         ),
         ("sql", ["SQL", "エスキューエル", "シークェル"]),
     ] {
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected[0]);
         assert!(s.handle(&c, Key::Space));
         let list = s.candidates().expect("technical spelling candidates");
         assert_eq!(list.items[..expected.len()], expected, "{typed}");
         assert_eq!(s.preedit().text, expected[1]);
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected[1]);
+        assert_eq!(confirm(&mut s, &c), expected[1]);
     }
 }
 
@@ -729,11 +717,9 @@ fn technical_spellings_convert_from_kana_aliases() {
         ("ぽすぐれ", "PostgreSQL"),
         ("クベコン", "kubectl"),
     ] {
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "{typed}");
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected);
+        assert_eq!(confirm(&mut s, &c), expected);
     }
 
     for (key, kana) in [
@@ -745,8 +731,7 @@ fn technical_spellings_convert_from_kana_aliases() {
         assert_eq!(s.preedit().text, kana);
         assert!(s.handle(&c, Key::Space));
         assert_eq!(s.preedit().text, "Nginx");
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), "Nginx");
+        assert_eq!(confirm(&mut s, &c), "Nginx");
     }
 }
 
@@ -764,12 +749,10 @@ fn standalone_interjections_stay_in_hiragana_until_explicit_conversion() {
         type_str(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected);
         assert!(s.live_request().is_none());
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected);
+        assert_eq!(confirm(&mut s, &c), expected);
     }
 
-    type_str(&mut s, &c, "oo");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "oo");
     assert!(s.handle(&c, Key::Space));
     let list = s.candidates().expect("explicit conversion candidates");
     assert!(list.items.iter().any(|item| item == "大"));
@@ -796,21 +779,17 @@ fn vrchat_terms_convert_from_short_readings_and_ascii() {
         ("vrchat", "VRChat"),
         ("liltoon", "lilToon"),
     ] {
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "{typed}");
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected);
+        assert_eq!(confirm(&mut s, &c), expected);
     }
 
-    type_str(&mut s, &c, "fizubowoireru");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "fizubowoireru");
     assert!(s.preedit().text.starts_with("PhysBoneを"));
     assert!(s.handle(&c, Key::Enter));
     assert!(s.take_commit().starts_with("PhysBoneを"));
 
-    type_str(&mut s, &c, "buicha");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "buicha");
     assert!(s.handle(&c, Key::Space));
     let list = s.candidates().expect("VRChat conversion candidates");
     assert!(list.items.iter().any(|item| item == "VRChat"));
@@ -826,11 +805,9 @@ fn net_slang_converts_from_meme_readings() {
         ("dohakusinn", "（ド迫真）"),
         ("sui-toaiemui-", "Sweet IME"),
     ] {
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "{typed}");
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected);
+        assert_eq!(confirm(&mut s, &c), expected);
     }
 
     // Ordinary readings keep their ordinary first candidate.
@@ -839,15 +816,13 @@ fn net_slang_converts_from_meme_readings() {
         ("yarimasune", "やりますね"),
         ("hakusin", "迫真"),
     ] {
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, first, "{typed}");
         s.reset();
     }
 
     // 男の子 stays first; 男の娘 is the next candidate.
-    type_str(&mut s, &c, "otokonoko");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "otokonoko");
     assert_eq!(s.preedit().text, "男の子");
     assert!(s.handle(&c, Key::Space));
     assert_eq!(s.preedit().text, "男の娘");
@@ -977,8 +952,7 @@ fn extend_to_the_end(s: &mut Session, c: &Converter) {
 fn extending_the_first_segment_to_the_end_makes_one_segment() {
     let Some(c) = converter() else { return };
     let mut s = plain();
-    type_str(&mut s, &c, "aiueokaki");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "aiueokaki");
     assert!(s.preedit().spans.len() >= 2, "{:?}", s.preedit());
     extend_to_the_end(&mut s, &c);
     let p = s.preedit();
@@ -989,8 +963,7 @@ fn extending_the_first_segment_to_the_end_makes_one_segment() {
 fn extending_a_later_segment_to_the_end_joins_the_rest() {
     let Some(c) = converter() else { return };
     let mut s = plain();
-    type_str(&mut s, &c, "kyouhatenkigayoidesune");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "kyouhatenkigayoidesune");
     let before = s.preedit().spans.len();
     assert!(before >= 3, "{:?}", s.preedit());
     assert!(s.handle(&c, Key::Right));
@@ -1041,8 +1014,7 @@ fn undo_after_deleting_the_last_segment_restores_only_the_survivor() {
         assert!(s.handle(&c, key));
     }
     assert_eq!(s.preedit().text, "kyouha");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "kyouha");
+    assert_eq!(confirm(&mut s, &c), "kyouha");
     assert!(s.handle(&c, Key::UndoCommit));
     assert_eq!(s.preedit().text, "きょうは");
 }
@@ -1121,8 +1093,7 @@ fn an_unfinished_consonant_can_be_completed_after_moving_the_caret() {
     assert_eq!(&preedit.text[..preedit.caret], "ずっとぱっちだけ");
     assert_eq!(&preedit.text[preedit.caret..], "だ");
     assert!(s.handle(&c, Key::Space));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "ずっとパッチだけだ");
+    assert_eq!(confirm(&mut s, &c), "ずっとパッチだけだ");
 }
 
 #[test]
@@ -1167,8 +1138,7 @@ fn stepwise_transliteration_follows_microsoft_ime() {
             assert!(s.handle(&c, key));
             assert_eq!(s.preedit().text, *stage, "{key:?}");
         }
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), stages[stages.len() - 1], "{key:?}");
+        assert_eq!(confirm(&mut s, &c), stages[stages.len() - 1], "{key:?}");
     }
 }
 
@@ -1203,8 +1173,7 @@ fn kana_cycle_goes_through_katakana_half_katakana_and_hiragana() {
         assert!(s.handle(&c, Key::KanaCycle));
         assert_eq!(s.preedit().text, expected);
     }
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "カナ");
+    assert_eq!(confirm(&mut s, &c), "カナ");
 }
 
 #[test]
@@ -1212,8 +1181,7 @@ fn stepwise_transliteration_restarts_after_choosing_a_candidate() {
     let Some(c) = converter() else { return };
     let mut s = plain();
     s.options.stepwise_transliteration = true;
-    type_str(&mut s, &c, "watasihanihonjindesu");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "watasihanihonjindesu");
     let focused = |s: &Session| {
         let p = s.preedit();
         p.spans
@@ -1258,8 +1226,7 @@ fn kana_cycle_goes_on_from_the_form_shown() {
 fn expanding_the_list_keeps_a_transliteration_selected() {
     let Some(c) = converter() else { return };
     let mut s = plain();
-    type_str(&mut s, &c, "egao");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "egao");
     assert!(s.handle(&c, Key::ToKatakana));
     assert_eq!(s.preedit().text, "エガオ");
     // Space inserts 😊 and other specials after the first candidate, then
@@ -1267,8 +1234,7 @@ fn expanding_the_list_keeps_a_transliteration_selected() {
     assert!(s.handle(&c, Key::Space));
     assert!(s.handle(&c, Key::Up));
     assert_eq!(s.preedit().text, "エガオ");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "エガオ");
+    assert_eq!(confirm(&mut s, &c), "エガオ");
 }
 
 #[test]
@@ -1922,8 +1888,7 @@ fn email_addresses_and_localhost_ports_stay_ascii_in_japanese_mode() {
         let mut s = Session::new();
         type_str(&mut s, &c, input);
         assert_eq!(s.preedit().text, input);
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), input);
+        assert_eq!(confirm(&mut s, &c), input);
     }
 }
 
@@ -1933,8 +1898,7 @@ fn a_comma_can_precede_japanese_after_a_shift_started_word() {
     let mut s = Session::new();
     assert!(s.handle(&c, Key::ShiftedLetter('A')));
     type_str(&mut s, &c, "nthropic,kyouhadousuru");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "Anthropic、今日はどうする");
+    assert_eq!(confirm(&mut s, &c), "Anthropic、今日はどうする");
 }
 
 #[test]
@@ -1996,8 +1960,7 @@ fn live_typo_correction_survives_more_keys_and_punctuation() {
             assert!(s.expand_predictions(&c));
             assert_eq!(s.preedit().text, "最初の、");
         }
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), "最初の、");
+        assert_eq!(confirm(&mut s, &c), "最初の、");
     }
 
     let mut s = Session::new();
@@ -2007,8 +1970,7 @@ fn live_typo_correction_survives_more_keys_and_punctuation() {
         assert!(s.handle(&c, Key::Char(ch)));
         assert!(s.preedit().text.starts_with("確認"), "{}", s.preedit().text);
     }
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "確認しておきます。");
+    assert_eq!(confirm(&mut s, &c), "確認しておきます。");
 }
 
 #[test]
@@ -2044,8 +2006,7 @@ fn explicit_spellings_only_block_repairs_that_change_them() {
 
     for live in [false, true] {
         let mut s = if live { Session::new() } else { plain() };
-        type_str(&mut s, &c, "kyouhazigbeewotsukau");
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, "kyouhazigbeewotsukau");
         assert_eq!(s.preedit().text, "今日はZigbeeを使う");
     }
 
@@ -2054,8 +2015,7 @@ fn explicit_spellings_only_block_repairs_that_change_them() {
     let mut s = Session::new();
     type_str(&mut s, &c, "saisiylo,zigbee");
     assert_eq!(s.preedit().text, "最初、zigbee");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "最初、zigbee");
+    assert_eq!(confirm(&mut s, &c), "最初、zigbee");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2118,8 +2078,7 @@ fn space_applies_confident_typos_that_produce_valid_kana() {
     let Some(c) = converter() else { return };
     let mut s = plain();
     let keys = "kaiginnoshiryou";
-    type_str(&mut s, &c, keys);
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, keys);
     assert_eq!(s.preedit().text, "会議の資料");
     assert!(s.handle(&c, Key::Escape));
     assert_eq!(s.typed_input(), keys);
@@ -2136,8 +2095,7 @@ fn explicit_conversion_keeps_the_live_typo_fix_until_cancelled() {
 
     type_str(&mut s, &c, keys);
     assert_eq!(s.preedit().text, "ありがとうございます");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "ありがとうございます");
+    assert_eq!(confirm(&mut s, &c), "ありがとうございます");
 
     type_str(&mut s, &c, keys);
     assert_eq!(s.simeji_conversion_reading(Key::Space), None);
@@ -2507,11 +2465,9 @@ fn english_words_typed_by_spelling_show_as_words() {
         let mut s = Session::new();
         type_str(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "live {typed}");
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected, "enter {typed}");
+        assert_eq!(confirm(&mut s, &c), expected, "enter {typed}");
 
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "space {typed}");
         assert!(s.handle(&c, Key::Escape));
         assert!(s.handle(&c, Key::Escape));
@@ -2547,12 +2503,10 @@ fn english_words_stay_intact_before_punctuation() {
         let mut s = Session::new();
         type_str(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "{typed}");
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected);
+        assert_eq!(confirm(&mut s, &c), expected);
 
         let mut s = plain();
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "{typed}");
     }
 }
@@ -2585,8 +2539,7 @@ fn listed_english_words_convert_inside_sentences() {
     // The spelling is the next candidate, also for a word typed alone.
     for typed in ["best", "korehabestdesu"] {
         let mut s = Session::new();
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         if typed != "best" {
             assert!(s.handle(&c, Key::Right));
         }
@@ -2611,8 +2564,7 @@ fn listed_english_words_convert_inside_sentences() {
     ] {
         let mut s = Session::new();
         type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected, "{typed}");
+        assert_eq!(confirm(&mut s, &c), expected, "{typed}");
     }
     // Off: only bundled spellings are words.
     c.set_english_words(false, true);
@@ -2692,8 +2644,7 @@ fn a_word_ending_in_n_takes_the_n_row_kana() {
         ("designnoteian", "designの"),
     ] {
         let mut s = Session::new();
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert!(
             s.preedit().text.starts_with(want),
             "{typed}: {}",
@@ -2716,17 +2667,14 @@ fn english_words_not_on_the_list_are_learned() {
     // A typo fix reads it as 地下絵; F10 gives the keys back.
     type_str(&mut s, &c, "zigbee");
     assert!(s.handle(&c, Key::ToHalfAscii));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "zigbee");
+    assert_eq!(confirm(&mut s, &c), "zigbee");
     assert!(sentence(&c).contains("zigbee"), "{}", sentence(&c));
     // Romaji fixed with F10 is not learned as English.
     let mut s = Session::new();
     type_str(&mut s, &c, "kore");
     assert!(s.handle(&c, Key::ToHalfAscii));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "kore");
-    type_str(&mut s, &c, "kore");
-    assert!(s.handle(&c, Key::Space));
+    assert_eq!(confirm(&mut s, &c), "kore");
+    type_and_convert(&mut s, &c, "kore");
     assert_ne!(s.preedit().text, "kore");
 }
 
@@ -2737,16 +2685,14 @@ fn special_readings_offer_dates_emoji_and_arithmetic() {
     let list = |typed: &str, options: Options| {
         let mut s = Session::new();
         s.options = options;
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert!(s.handle(&c, Key::Space));
         s.candidates().map(|l| l.items).unwrap_or_default()
     };
     let commit = |typed: &str, options: Options| {
         let mut s = Session::new();
         s.options = options;
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert!(s.handle(&c, Key::Enter));
         s.take_commit()
     };
@@ -2814,10 +2760,8 @@ fn commit_all_resolves_pending_romaji_like_enter() {
 fn undo_commit_restores_the_reading() {
     let Some(c) = converter() else { return };
     let mut s = plain();
-    type_str(&mut s, &c, "kyou");
-    assert!(s.handle(&c, Key::Space));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "今日");
+    type_and_convert(&mut s, &c, "kyou");
+    assert_eq!(confirm(&mut s, &c), "今日");
     assert!(s.can_undo());
     assert!(s.handle(&c, Key::UndoCommit));
     assert_eq!(s.take_undo().as_deref(), Some("今日"));
@@ -2825,8 +2769,7 @@ fn undo_commit_restores_the_reading() {
     // Typing goes on from the reading.
     type_str(&mut s, &c, "ha");
     assert_eq!(s.preedit().text, "きょうは");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "きょうは");
+    assert_eq!(confirm(&mut s, &c), "きょうは");
 
     // Only right after the commit.
     type_str(&mut s, &c, "a");
@@ -2840,13 +2783,11 @@ fn undo_commit_restores_the_reading() {
     // Live conversion: the English word comes back as its keys.
     let mut s = Session::new();
     type_str(&mut s, &c, "github");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "GitHub");
+    assert_eq!(confirm(&mut s, &c), "GitHub");
     assert!(s.handle(&c, Key::UndoCommit));
     assert_eq!(s.take_undo().as_deref(), Some("GitHub"));
     assert!(s.handle(&c, Key::ToHalfAscii));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "github");
+    assert_eq!(confirm(&mut s, &c), "github");
 
     // Off in the settings.
     let mut s = plain();
@@ -2861,10 +2802,8 @@ fn undo_commit_restores_the_reading() {
 fn report_commit_records_the_reading_and_the_text() {
     let Some(c) = converter() else { return };
     let mut s = plain();
-    type_str(&mut s, &c, "kyou");
-    assert!(s.handle(&c, Key::Space));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "今日");
+    type_and_convert(&mut s, &c, "kyou");
+    assert_eq!(confirm(&mut s, &c), "今日");
     assert_eq!(s.reportable_commit(), Some("今日"));
     assert!(s.handle(&c, Key::ReportCommit));
     let report = s.take_report().unwrap();
@@ -2895,8 +2834,7 @@ fn feedback_records_a_selected_alternative_only_after_consent() {
     let Some(c) = converter() else { return };
     let mut s = plain();
     s.capture_feedback = true;
-    type_str(&mut s, &c, "kousya");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "kousya");
     let original = s.preedit().text;
     assert!(s.handle(&c, Key::Space));
     let alternate = s.preedit().text;
@@ -2911,8 +2849,7 @@ fn feedback_records_a_selected_alternative_only_after_consent() {
     assert!(s.conversion_feedback(&text).is_none());
 
     let mut s = plain();
-    type_str(&mut s, &c, "kyou");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "kyou");
     assert!(s.handle(&c, Key::Enter));
     let text = s.take_commit();
     s.capture_feedback = true;
@@ -2925,8 +2862,7 @@ fn picking_the_first_candidate_clears_the_previous_feedback_alternative() {
     for by_keyboard in [false, true] {
         let mut s = plain();
         s.capture_feedback = true;
-        type_str(&mut s, &c, "kisha");
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, "kisha");
         assert!(s.handle(&c, Key::Space));
         let list = s.candidates().expect("conversion window");
         assert_eq!(list.selected, 1);
@@ -2978,10 +2914,8 @@ fn private_mode_stops_reports_and_feedback() {
     let mut s = plain();
     s.options.private_mode = true;
     s.capture_feedback = true;
-    type_str(&mut s, &c, "kyou");
-    assert!(s.handle(&c, Key::Space));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "今日");
+    type_and_convert(&mut s, &c, "kyou");
+    assert_eq!(confirm(&mut s, &c), "今日");
     assert!(s.reportable_commit().is_none());
     assert!(!s.handle(&c, Key::ReportCommit));
     assert!(s.take_report().is_none());
@@ -2989,8 +2923,7 @@ fn private_mode_stops_reports_and_feedback() {
     let mut s = plain();
     s.options.private_mode = true;
     s.capture_feedback = true;
-    type_str(&mut s, &c, "kousya");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "kousya");
     assert!(s.handle(&c, Key::Space));
     assert!(s.handle(&c, Key::Enter));
     let text = s.take_commit();
@@ -3013,10 +2946,8 @@ fn text_typed_in_private_mode_stays_private_after_it_is_turned_off() {
     assert!(s.reportable_commit().is_none());
 
     // The next composition, typed after private mode ended, is not restricted.
-    type_str(&mut s, &c, "kyou");
-    assert!(s.handle(&c, Key::Space));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "今日");
+    type_and_convert(&mut s, &c, "kyou");
+    assert_eq!(confirm(&mut s, &c), "今日");
     assert!(s.reportable_commit().is_some());
 }
 
@@ -3026,29 +2957,24 @@ fn private_text_stays_private_through_undo_and_implicit_commits() {
     // Undoing a private commit restores a private reading.
     let mut s = plain();
     s.options.private_mode = true;
-    type_str(&mut s, &c, "kyou");
-    assert!(s.handle(&c, Key::Space));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "今日");
+    type_and_convert(&mut s, &c, "kyou");
+    assert_eq!(confirm(&mut s, &c), "今日");
     assert!(s.handle(&c, Key::UndoCommit));
     s.options.private_mode = false;
     assert!(s.handle(&c, Key::Space));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "今日");
+    assert_eq!(confirm(&mut s, &c), "今日");
     assert!(s.reportable_commit().is_none());
 
     // A key typed during a private conversion commits it and starts a new,
     // private composition.
     let mut s = plain();
     s.options.private_mode = true;
-    type_str(&mut s, &c, "kyou");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "kyou");
     type_str(&mut s, &c, "kyou");
     assert_eq!(s.take_commit(), "今日");
     s.options.private_mode = false;
     assert!(s.handle(&c, Key::Space));
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "今日");
+    assert_eq!(confirm(&mut s, &c), "今日");
     assert!(s.reportable_commit().is_none());
 }
 
@@ -3096,8 +3022,7 @@ fn spellings_typed_as_romaji_convert_at_the_start() {
     assert_eq!(live_text(&c, "ime"), "IME");
     let mut s = Session::new();
     type_str(&mut s, &c, "ime");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "IME");
+    assert_eq!(confirm(&mut s, &c), "IME");
     assert!(live_text(&c, "imewotsukau").starts_with("IMEを"));
     assert!(live_text(&c, "debiannoinsuto").starts_with("Debianの"));
     // Japanese that starts with the same kana stays Japanese.
@@ -3150,8 +3075,7 @@ fn marked_spellings_convert_inside_japanese_sentences() {
         ("kyouhawi-fiwotsukau", "今日はWi-Fiを使う"),
     ] {
         let mut s = Session::new();
-        type_str(&mut s, &c, typed);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, typed);
         assert_eq!(s.preedit().text, expected, "{typed}");
     }
 }
@@ -3169,8 +3093,7 @@ fn a_shift_word_ends_when_japanese_follows() {
     // A particle ends it at Enter or Space.
     let mut s = Session::new();
     shift_type(&c, &mut s, "Googleha");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "Googleは");
+    assert_eq!(confirm(&mut s, &c), "Googleは");
     // The word with a particle after it: Chrome + で, not Chromed + え.
     let mut s = Session::new();
     assert_eq!(shift_type(&c, &mut s, "Chromedehiraku").0, "Chrome");
@@ -3406,10 +3329,8 @@ fn merged_particle_english_spellings_and_punctuation_typos_convert_cleanly() {
         ("ashitnoasahaamerashiiyo.", "明日の朝は雨らしいよ。"),
     ] {
         let mut s = plain();
-        type_str(&mut s, &c, keys);
-        assert!(s.handle(&c, Key::Space));
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), expected, "{keys}");
+        type_and_convert(&mut s, &c, keys);
+        assert_eq!(confirm(&mut s, &c), expected, "{keys}");
     }
 }
 
@@ -3492,8 +3413,7 @@ fn converting_typed_corner_brackets_offers_alternative_brackets() {
         ("「」", ["【】", "（）", "()"]),
     ] {
         let mut s = Session::new();
-        type_str(&mut s, &c, input);
-        assert!(s.handle(&c, Key::Space));
+        type_and_convert(&mut s, &c, input);
         assert!(s.handle(&c, Key::Space));
         let items = s.candidates().map(|list| list.items).unwrap_or_default();
         for bracket in brackets {
@@ -3686,8 +3606,7 @@ fn backspace_reopens_a_commit_with_letters_left_between_kana() {
     s.options.undo_commit = true;
     // トークン typed as to-kn and committed as shown: とーkん.
     type_str(&mut s, &c, "to-kn");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "とーkん");
+    assert_eq!(confirm(&mut s, &c), "とーkん");
     assert!(s.backspace_reopens());
     assert!(s.handle(&c, Key::ReopenCommit));
     // The frontend deletes the commit and shows the reading without its
@@ -3763,8 +3682,7 @@ fn emoji_shortcodes_stay_ascii_and_convert_as_one_segment() {
     );
 
     // The shortcode is a segment of its own, with the name as the next candidate.
-    type_str(&mut s, &c, "hogehoge:hugging_face:fugafuga");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "hogehoge:hugging_face:fugafuga");
     let focused = |s: &Session| {
         let p = s.preedit();
         p.spans
@@ -3791,8 +3709,7 @@ fn unfinished_emoji_shortcodes_go_back_to_romaji() {
     let mut s = plain();
     type_str(&mut s, &c, "tyuui:tyuui");
     assert_eq!(s.preedit().text, "ちゅうい:tyuui");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "ちゅうい:ちゅうい");
+    assert_eq!(confirm(&mut s, &c), "ちゅうい:ちゅうい");
 
     // A key that cannot be in a name ends it as romaji too.
     type_str(&mut s, &c, "a:sore.");
@@ -3823,8 +3740,7 @@ fn enter_commits_an_emoji_shortcode_as_typed_with_live_conversion() {
     let commit = s.take_commit();
     assert!(commit.ends_with(":smile:"), "{commit}");
     // Space still gives the emoji.
-    type_str(&mut s, &c, "hoge:smile:");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "hoge:smile:");
     assert!(s.preedit().text.ends_with("😄"), "{}", s.preedit().text);
 }
 
@@ -3847,8 +3763,7 @@ fn symbol_keys_type_emoji_shortcodes() {
 fn resizing_segments_keeps_emoji_shortcodes() {
     let Some(c) = converter() else { return };
     let mut s = plain();
-    type_str(&mut s, &c, "kyouha:smile:tenki");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "kyouha:smile:tenki");
     assert!(s.preedit().text.contains("😄"), "{}", s.preedit().text);
     assert!(s.handle(&c, Key::ShrinkSegment));
     assert!(s.preedit().text.contains("😄"), "{}", s.preedit().text);
@@ -3867,8 +3782,7 @@ fn resizing_segments_keeps_emoji_shortcodes() {
         );
     }
     s.reset();
-    type_str(&mut s, &c, "kyouha:smile:tenki");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "kyouha:smile:tenki");
     assert!(s.handle(&c, Key::ExtendSegment));
     assert!(s.handle(&c, Key::Enter));
     let commit = s.take_commit();
@@ -3882,8 +3796,7 @@ fn resizing_segments_keeps_emoji_shortcodes() {
     );
 
     // A shortcode on its own: resizing it still shows the emoji first.
-    type_str(&mut s, &c, ":smile:");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, ":smile:");
     assert_eq!(s.preedit().text, "😄");
     assert!(s.handle(&c, Key::ShrinkSegment));
     assert!(s.handle(&c, Key::ExtendSegment));
@@ -3927,8 +3840,7 @@ fn punctuation_style_changes_typed_comma_and_period() {
             converted.contains(comma) && converted.ends_with(period),
             "{style:?}: {converted}"
         );
-        assert!(s.handle(&c, Key::Enter));
-        assert_eq!(s.take_commit(), converted);
+        assert_eq!(confirm(&mut s, &c), converted);
 
         // Between digits they stay a decimal point and a thousands separator.
         type_str(&mut s, &c, "1,000.5");
@@ -4028,18 +3940,15 @@ fn symbols_default_to_fullwidth_and_offer_both_widths_on_space() {
     assert_eq!(s.preedit().text, "10:30");
     s.reset();
     type_str(&mut s, &c, "koreha:");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "これは：");
-    type_str(&mut s, &c, ":smile:");
-    assert!(s.handle(&c, Key::Space));
+    assert_eq!(confirm(&mut s, &c), "これは：");
+    type_and_convert(&mut s, &c, ":smile:");
     assert_eq!(s.preedit().text, "😄");
 
     // With halfwidth_symbols enabled, a trailing colon stays ASCII `:`.
     let mut s = plain();
     s.options.halfwidth_symbols = true;
     type_str(&mut s, &c, "koreha:");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), "これは:");
+    assert_eq!(confirm(&mut s, &c), "これは:");
 }
 
 #[test]
@@ -4071,8 +3980,7 @@ fn katakana_loanwords_offer_their_english_word_after_the_katakana() {
     assert_eq!(&cands[k + 1..k + 3], ["light", "right"], "{cands:?}");
 
     let mut s = plain();
-    type_str(&mut s, &c, "tesuto");
-    assert!(s.handle(&c, Key::Space));
+    type_and_convert(&mut s, &c, "tesuto");
     assert!(s.handle(&c, Key::Space));
     let items = s.candidates().expect("candidate list").items;
     let k = items
@@ -4131,8 +4039,7 @@ fn abbreviations_convert_only_their_whole_reading_on_space() {
     let items = s.candidates().expect("candidate list").items;
     assert_eq!(items[0], abbreviation, "{items:?}");
     assert!(items.len() > 1, "{items:?}");
-    assert!(s.handle(&c, Key::Enter));
-    assert_eq!(s.take_commit(), items[1]);
+    assert_eq!(confirm(&mut s, &c), items[1]);
 
     // Picking it from a candidate list mid-sentence is learned, but does
     // not bring it into longer conversions.
