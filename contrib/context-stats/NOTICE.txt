@@ -1,0 +1,33 @@
+Sweet IME context statistics (system.ctx)
+
+system.ctx is a table of character n-gram counts and kanji co-occurrence
+counts. It contains no sentences from the source texts. Sweet IME built it
+with contrib/context-stats from JapaneseCorpus v2026.1123.29
+(https://github.com/KazumaProject/JapaneseCorpus), using its Japanese
+Wikipedia and Aozora Bunko shards. The table is not part of the Sweet IME
+installers or packages; the settings app downloads it on request.
+
+Japanese Wikipedia
+  Source: https://dumps.wikimedia.org/other/cirrus_search_index/
+  Project: https://ja.wikipedia.org/
+  Copyright: Wikimedia Foundation and Wikipedia contributors
+  License: CC BY-SA 4.0
+
+Aozora Bunko
+  Source: https://www.aozora.gr.jp/
+  Only works whose work and person copyright flags are all "なし"
+  (public domain) are included in JapaneseCorpus.
+
+JapaneseCorpus distributes the generated corpus under the Creative Commons
+Attribution-ShareAlike 4.0 International license.
+
+Changes: Sweet IME normalized the text (NFKC), dropped documents that
+overlap its evaluation sets, counted four-character sequences and kanji
+pairs at distances of 2 to 16 characters, pruned and hashed the counts, and
+quantized them into a fixed-size binary table.
+
+License: the table is distributed under the Creative Commons
+Attribution-ShareAlike 4.0 International license
+(https://creativecommons.org/licenses/by-sa/4.0/legalcode). The MIT license
+of the Sweet IME source code does not apply to it. It is provided as is,
+without warranties of any kind; see section 5 of the license.

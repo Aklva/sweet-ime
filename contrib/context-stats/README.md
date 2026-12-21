@@ -6,12 +6,21 @@ not included in the installers. Select it in the CLI with `SWEET_CONTEXT_STATS` 
 `Converter::with_context_stats` before starting a session. Leave the mapped file intact
 while it is in use.
 
-To enable the table in the IME, place it as `system.ctx` in the per-user
-data directory (on Windows, `%LOCALAPPDATA%\SweetIME`) and restart the
-application hosting the IME or its core server. A missing or invalid table
-leaves ordinary dictionary conversion available. To disable the table,
-close the hosts, remove the file and restart. The CLI still requires
-`SWEET_CONTEXT_STATS` for explicit, reproducible comparisons.
+The table is derived from CC BY-SA 4.0 text, so like the neural model it is not
+bundled. Users download it from **Dictionary → 文脈統計表** in the settings app. The app
+fetches `system.ctx` from a data release (tag `context-stats-*`, marked as a pre-release
+so the update check ignores it), checks the SHA-256 pinned in
+`crates/settings/src/context_stats.rs`, and saves the table in the per-user data
+directory (on Windows, `%LOCALAPPDATA%\SweetIME`) with a `system.ctx.sha256` record.
+The release also carries [NOTICE.txt](NOTICE.txt). To publish a new table, upload
+both files to a new data release, then update `TAG`, `SHA256` and `BYTES` together.
+
+The IME loads the table when its converter starts, so a new or removed table takes
+effect after the user signs in again (or the application hosting the IME and the core
+server restart). The AppContainer core receives read access to the file only if it
+exists when the core starts. A missing or invalid table leaves ordinary dictionary
+conversion available. The CLI still requires `SWEET_CONTEXT_STATS` for explicit,
+reproducible comparisons.
 
 The engine checks readings from eight characters onward, or from two if
 the last 16 characters of the current line include kanji. Joint search

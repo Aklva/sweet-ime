@@ -200,7 +200,7 @@ fn is_prerelease(version: &str) -> bool {
     version.split('+').next().unwrap_or_default().contains('-')
 }
 
-fn curl() -> std::process::Command {
+pub(crate) fn curl() -> std::process::Command {
     #[cfg(windows)]
     let mut command = crate::system::hidden_command(crate::system::windows_system_exe("curl.exe"));
     #[cfg(target_os = "macos")]
@@ -211,7 +211,7 @@ fn curl() -> std::process::Command {
     command
 }
 
-fn drain_stderr(stderr: std::process::ChildStderr) -> String {
+pub(crate) fn drain_stderr(stderr: std::process::ChildStderr) -> String {
     use std::io::Read;
     const MAX_STDERR_BYTES: u64 = 8 * 1024;
     let mut buf = Vec::new();
