@@ -770,12 +770,21 @@ impl Converter {
         &self,
         text: &str,
         boundaries: &[usize],
+        left_context: &str,
     ) -> Option<&super::context_stats::ContextStats> {
         self.stats.as_deref().filter(|_| {
             if !boundaries.is_empty() || text.len() > 1024 {
                 return false;
             }
+            // A short homophone still has a usable history when the
+            // preceding composition was already committed.
             text.chars().nth(7).is_some()
+                || (text.chars().nth(1).is_some()
+                    && active_context_line(left_context)
+                        .chars()
+                        .rev()
+                        .take(16)
+                        .any(|c| matches!(c, '一'..='鿿')))
         })
     }
 
@@ -862,7 +871,7 @@ impl Converter {
 
         // Context rescoring needs all spellings. Determine eligibility
         // before generating any nodes, including short live compositions.
-        let stats = self.active_context_stats(text, boundaries);
+        let stats = self.active_context_stats(text, boundaries, left_context);
         let mut seen_counters: Vec<(usize, &'static str)> = Vec::new();
         let trailing_vowel_start = text
             .chars()
@@ -1162,13 +1171,16 @@ impl Converter {
         let context = active_context_line(left);
         // Short standalone readings need only local comparisons. Save a
         // copy of the original costs only for joint search.
-        let original = (text.chars().nth(15).is_some() || !context.trim().is_empty()).then(|| {
+        let original = (text.chars().nth(15).is_some()
+            || (text.chars().nth(7).is_some() && !context.trim().is_empty()))
+        .then(|| {
             let costs: Vec<i32> = lat.nodes.iter().map(|n| n.wcost).collect();
             let best: Vec<i32> = lat.nodes.iter().map(|n| n.best).collect();
             (costs, best, lat.nodes[EOS as usize].best)
         });
-        let from = context.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+        let from = context.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
         append(&mut line, &context[from..]);
+        let ctx_end = line.len();
         for &id in &path {
             offsets.push(line.len());
             append(&mut line, lat.nodes[id as usize].surface());
@@ -1177,7 +1189,7 @@ impl Converter {
         let mut temp = Vec::new();
         let mut changes = Vec::new();
         let mut branch = Vec::with_capacity(6);
-        let mut outside = Vec::new();
+
         for (i, &id) in path.iter().enumerate() {
             let base = &lat.nodes[id as usize];
             if base.origin.is_some() {
@@ -1241,16 +1253,12 @@ impl Converter {
                         }
                         temp.extend_from_slice(&line[b..end]);
                         let new = stats.score(&temp, start);
-                        outside.clear();
-                        outside.extend_from_slice(&line[a.saturating_sub(15)..a.saturating_sub(1)]);
-                        if b + 1 < line.len() {
-                            outside.extend_from_slice(&line[b + 1..(b + 15).min(line.len())]);
-                        }
+                        let pairs =
+                            |word: &[u16]| stats.span_connection(&line, ctx_end, a, b, word, false);
                         let orig = *old[i - start_word].get_or_insert_with(|| {
-                            stats.score(&line[..end], a) + stats.connection(&line[a..b], &outside)
+                            stats.score(&line[..end], a) + pairs(&line[a..b])
                         });
-                        let gain =
-                            new + stats.connection(&temp[start..last], &outside) - orig - 0.5;
+                        let gain = new + pairs(&temp[start..last]) - orig - 0.5;
                         if gain > 0.0 {
                             changes.push((alt, (240.0 * gain).min(WINDOW as f32) as i32));
                         }
@@ -1278,7 +1286,7 @@ impl Converter {
                 &orig_best,
                 orig_eos_best,
                 stats,
-                left,
+                &line[..ctx_end],
                 &weigh_path,
             );
         }

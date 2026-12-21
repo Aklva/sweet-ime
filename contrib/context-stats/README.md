@@ -13,9 +13,10 @@ leaves ordinary dictionary conversion available. To disable the table,
 close the hosts, remove the file and restart. The CLI still requires
 `SWEET_CONTEXT_STATS` for explicit, reproducible comparisons.
 
-The engine checks readings from eight characters onward. For standalone
-readings of 8–15 characters it uses local comparisons only. Longer readings
-and those with preceding text also use joint search. Explicit segmentation
+The engine checks readings from eight characters onward, or from two if
+the last 16 characters of the current line include kanji. Joint search
+starts at 16 characters for standalone readings or eight with preceding
+text. Shorter eligible readings use local comparisons only. Explicit segmentation
 boundaries and readings over 1024 bytes bypass both passes.
 
 The first dictionary path supplies the boundaries of a series of local comparisons.

@@ -155,6 +155,37 @@ impl ContextStats {
         self.score(&buf[..hlen + wlen], hlen)
     }
 
+    /// Score the same outside window for an original span and its alternatives.
+    /// Committed characters never get a reverse pass. In a full path only
+    /// pairs internal to the composition are counted from both ends.
+    pub(super) fn span_connection(
+        &self,
+        line: &[u16],
+        ctx_end: usize,
+        a: usize,
+        b: usize,
+        word: &[u16],
+        full_path: bool,
+    ) -> f32 {
+        const RADIUS: usize = 16;
+        let left = &line[a.saturating_sub(RADIUS)..a.saturating_sub(1)];
+        let committed = ctx_end
+            .saturating_sub(a.saturating_sub(RADIUS))
+            .min(left.len());
+        let (history, local) = left.split_at(committed);
+        let right = &line[(b + 1).min(line.len())..(b + RADIUS).min(line.len())];
+        let mut outside = [0; 2 * RADIUS];
+        outside[..local.len()].copy_from_slice(local);
+        outside[local.len()..local.len() + right.len()].copy_from_slice(right);
+        let nearby = self.connection(word, &outside[..local.len() + right.len()]);
+        let previous = if history.is_empty() {
+            0.0
+        } else {
+            self.connection(word, history)
+        };
+        previous + if full_path { nearby * 0.5 } else { nearby }
+    }
+
     /// Combine the strongest association with the aggregate of weaker ones.
     pub(super) fn connection(&self, word: &[u16], context: &[u16]) -> f32 {
         let mut score = 0.0;
