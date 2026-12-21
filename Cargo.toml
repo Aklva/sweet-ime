@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/engine", "crates/dictc", "crates/cli", "crates/server", "crates/tsf", "crates/tsf-shim", "crates/zenz", "crates/settings", "crates/ui", "crates/installer", "crates/fcitx5", "crates/android", "crates/macos", "crates/sign", "crates/core-ipc", "crates/core-server", "crates/core-client", "crates/core-broker"]
 
 [workspace.package]
-version = "2.3.2"
+version = "2.4.0"
 edition = "2024"
 license = "MIT"
 
