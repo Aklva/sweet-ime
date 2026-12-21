@@ -15,29 +15,37 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
 
-/** Fetches face-mark candidates for a reading explicitly submitted from the keyboard. */
-final class SimejiCloud {
-    private static final String ENDPOINT =
-            "https://cloud.simeji.me/py?ol=1&switch=2&section=0&ver=10.7&api_version=2&web=1&py=";
+/** Lookups explicitly submitted from the keyboard. Results use U+001E separators. */
+enum CloudCandidates {
+    GOOGLE("Google", "https://www.google.com/transliterate?langpair=ja-Hira%7Cja&text="),
+    SIMEJI("Simeji", "https://cloud.simeji.me/py?ol=1&switch=2&section=0&ver=10.7&api_version=2&web=1&py=");
+
+    private final String provider;
+    private final String endpoint;
     private static final int TIMEOUT_MS = 3000;
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
     private static final int MAX_CANDIDATES = 12;
 
-    private SimejiCloud() {}
+    CloudCandidates(String provider, String endpoint) {
+        this.provider = provider;
+        this.endpoint = endpoint;
+    }
 
-    static String lookup(String reading) throws IOException, JSONException {
+    String lookup(String reading) throws IOException, JSONException {
         if (Thread.currentThread().isInterrupted()) throw new IOException("Lookup cancelled");
-        URL url = new URL(ENDPOINT + URLEncoder.encode(reading, StandardCharsets.UTF_8.name()));
+        // The trailing comma keeps Google from splitting the reading.
+        String query = this == GOOGLE ? reading + "," : reading;
+        URL url = new URL(endpoint + URLEncoder.encode(query, StandardCharsets.UTF_8.name()));
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setConnectTimeout(TIMEOUT_MS);
         connection.setReadTimeout(TIMEOUT_MS);
         connection.setInstanceFollowRedirects(false);
         connection.setUseCaches(false);
-        connection.setRequestProperty("Accept", "application/json");
+        if (this == SIMEJI) connection.setRequestProperty("Accept", "application/json");
         long deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS * 2L;
         try {
             if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) {
-                throw new IOException("Simeji request failed");
+                throw new IOException(provider + " request failed");
             }
             try (InputStream in = connection.getInputStream()) {
                 ByteArrayOutputStream body = new ByteArrayOutputStream();
@@ -46,18 +54,34 @@ final class SimejiCloud {
                     if (body.size() + n > MAX_RESPONSE_BYTES
                             || SystemClock.elapsedRealtime() >= deadline
                             || Thread.currentThread().isInterrupted()) {
-                        throw new IOException("Simeji response limit exceeded");
+                        throw new IOException(provider + " response limit exceeded");
                     }
                     body.write(buffer, 0, n);
                 }
-                return parse(reading, body.toString(StandardCharsets.UTF_8.name()));
+                String response = body.toString(StandardCharsets.UTF_8.name());
+                return this == GOOGLE ? parseGoogle(reading, response) : parseSimeji(reading, response);
             }
         } finally {
             connection.disconnect();
         }
     }
 
-    private static String parse(String reading, String response) throws JSONException {
+    /** The candidates of a response with exactly the one segment asked for. */
+    private static String parseGoogle(String reading, String response) throws JSONException {
+        JSONArray segments = new JSONArray(response);
+        LinkedHashSet<String> words = new LinkedHashSet<>();
+        if (segments.length() != 1) return "";
+        JSONArray segment = segments.optJSONArray(0);
+        if (segment == null || !reading.equals(segment.optString(0))) return "";
+        JSONArray candidates = segment.optJSONArray(1);
+        for (int i = 0; candidates != null && i < candidates.length()
+                && words.size() < MAX_CANDIDATES; i++) {
+            addWord(words, candidates.opt(i));
+        }
+        return String.join("\u001e", words);
+    }
+
+    private static String parseSimeji(String reading, String response) throws JSONException {
         JSONArray data = new JSONObject(response).optJSONArray("data");
         LinkedHashSet<String> words = new LinkedHashSet<>();
         for (int i = 0; data != null && i < data.length() && words.size() < MAX_CANDIDATES; i++) {
@@ -69,15 +93,18 @@ final class SimejiCloud {
                 JSONObject candidate = candidates.optJSONObject(j);
                 if (candidate == null) continue;
                 int type = candidate.optInt("type");
-                Object value = candidate.opt("word");
-                if (!(value instanceof String)) continue;
-                String word = (String) value;
-                if ((type == 9 || type == 10) && !word.trim().isEmpty() && word.length() <= 160
-                        && word.codePoints().noneMatch(Character::isISOControl)) {
-                    words.add(word);
-                }
+                if (type == 9 || type == 10) addWord(words, candidate.opt("word"));
             }
         }
         return String.join("\u001e", words);
+    }
+
+    private static void addWord(LinkedHashSet<String> words, Object value) {
+        if (!(value instanceof String)) return;
+        String word = (String) value;
+        if (!word.trim().isEmpty() && word.length() <= 160
+                && word.codePoints().noneMatch(Character::isISOControl)) {
+            words.add(word);
+        }
     }
 }

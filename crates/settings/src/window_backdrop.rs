@@ -5,23 +5,12 @@ use std::mem::size_of;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
+use crate::appearance::BackdropMode;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sweet_engine::theme::{AcrylicBlur, Rgb};
 use sweet_ui::eframe;
-use windows::Foundation::{IPropertyValue, PropertyValue};
-use windows::Graphics::Effects::{
-    IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
-};
 use windows::System::{DispatcherQueue, DispatcherQueueController};
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{CompositionEffectSourceParameter, Compositor};
-use windows::Win32::Foundation::{
-    COLORREF, E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
-};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
-use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
@@ -31,10 +20,6 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
-use windows::Win32::System::WinRT::Graphics::Direct2D::{
-    GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
-};
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
 };
@@ -49,10 +34,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
-use windows_core::{BOOL, GUID, HSTRING, Interface, PCWSTR, Result, implement};
-use windows_numerics::Vector2;
-
-use crate::appearance::BackdropMode;
+use windows_core::{BOOL, PCWSTR, Result};
+// Share the effect implementation while keeping dispatcher lifetime local to each host.
+#[path = "../../windows-common/blur.rs"]
+mod blur;
+use blur::BlurComposition;
 
 // Distinct from single_instance::SUBCLASS_ID (1).
 const BACKDROP_SUBCLASS_ID: usize = 2;
@@ -89,94 +75,6 @@ impl Drop for BlurQueue {
     fn drop(&mut self) {
         let _ = self.0.ShutdownQueueAsync();
     }
-}
-
-#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
-struct GaussianBlur {
-    name: RefCell<HSTRING>,
-    source: IGraphicsEffectSource,
-    deviation: f32,
-}
-
-impl IGraphicsEffectSource_Impl for GaussianBlur_Impl {}
-
-impl IGraphicsEffect_Impl for GaussianBlur_Impl {
-    fn Name(&self) -> Result<HSTRING> {
-        Ok(self.name.borrow().clone())
-    }
-
-    fn SetName(&self, name: &HSTRING) -> Result<()> {
-        self.name.replace(name.clone());
-        Ok(())
-    }
-}
-
-impl IGraphicsEffectD2D1Interop_Impl for GaussianBlur_Impl {
-    fn GetEffectId(&self) -> Result<GUID> {
-        Ok(CLSID_D2D1GaussianBlur)
-    }
-
-    fn GetNamedPropertyMapping(
-        &self,
-        _: &PCWSTR,
-        _: *mut u32,
-        _: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
-    ) -> Result<()> {
-        Err(E_INVALIDARG.into())
-    }
-
-    fn GetPropertyCount(&self) -> Result<u32> {
-        Ok(3)
-    }
-
-    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
-        match index {
-            0 => PropertyValue::CreateSingle(self.deviation),
-            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32),
-            2 => PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD.0 as u32),
-            _ => return Err(E_INVALIDARG.into()),
-        }?
-        .cast()
-    }
-
-    fn GetSourceCount(&self) -> Result<u32> {
-        Ok(1)
-    }
-
-    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
-        match index {
-            0 => Ok(self.source.clone()),
-            _ => Err(E_INVALIDARG.into()),
-        }
-    }
-}
-
-struct BlurComposition {
-    _target: DesktopWindowTarget,
-    _compositor: Compositor,
-}
-
-fn custom_blur(hwnd: HWND, deviation: f32) -> Result<BlurComposition> {
-    let compositor = Compositor::new()?;
-    let desktop: ICompositorDesktopInterop = compositor.cast()?;
-    let target = unsafe { desktop.CreateDesktopWindowTarget(hwnd, false)? };
-    let parameter = HSTRING::from("Backdrop");
-    let effect: IGraphicsEffect = GaussianBlur {
-        name: RefCell::new(HSTRING::new()),
-        source: CompositionEffectSourceParameter::Create(&parameter)?.cast()?,
-        deviation,
-    }
-    .into();
-    let brush = compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
-    brush.SetSourceParameter(&parameter, &compositor.CreateBackdropBrush()?)?;
-    let visual = compositor.CreateSpriteVisual()?;
-    visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-    visual.SetBrush(&brush)?;
-    target.SetRoot(&visual)?;
-    Ok(BlurComposition {
-        _target: target,
-        _compositor: compositor,
-    })
 }
 
 fn module_instance() -> HINSTANCE {
@@ -289,7 +187,7 @@ impl BackdropWindow {
                 AcrylicBlur::Standard => 24.0,
                 AcrylicBlur::Coarse => 48.0,
             };
-            win.composition = Some(custom_blur(hwnd, deviation)?);
+            win.composition = Some(blur::custom_blur(hwnd, deviation, |_, _| {})?);
             Ok(win)
         }
     }
