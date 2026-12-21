@@ -22,6 +22,24 @@ Windows（`x86_64` AVX2+FMA 環境）での Q8 量子化 `zenz` 実測値:
 
 Mozc `evaluation.tsv`（397 件）では、ラティスのみ **76.8%** に対し `zenz` 併用で **89.7%**（参考: Mozc OSS **74.6%**）を達成しています。[AJIMEE-Bench](https://github.com/azooKey/AJIMEE-Bench) の評価も `sweet-cli data/system.dict eval-ajimee <evaluation_items.json>`（`SWEET_ZENZ` 指定可）で実行できます。
 
+#### Capitata IME Benchmark System
+
+[公開キット](https://github.com/Capitata-dev/ime-benchmark-system) の c3 を使い、通常入力とライブ変換を別々に測定できます。Python 3.10 以上と、信頼できるキットのチェックアウトが必要です。次は Windows での実行例です。
+
+```powershell
+git clone https://github.com/Capitata-dev/ime-benchmark-system target/capitata
+git -C target/capitata checkout 9ef7f83271df1d1d0534a4d4b2d320ba6efe5d54
+cargo build --locked --release -p sweet-engine --example replay_keys
+python scripts/eval-capitata.py target/capitata target/release/examples/replay_keys.exe data/system.dict
+python scripts/eval-capitata.py target/capitata target/release/examples/replay_keys.exe data/system.dict --groups ja --live
+```
+
+各行で新しいセッションを作り、前文とキー列だけを渡します。学習、予測候補、ニューラル変換を無効にし、通常は Space と Enter、ライブ変換は Enter で確定します。英語も同一の入力モードで測ります。環境変数 `SWEET_CONTEXT_STATS` を設定するとローカル統計表を読み込みます。
+
+`ja`、`mix`（空白あり）、`mixrun`（空白なし）、`en` ごとに公開キットの採点処理と既存の判定を使います。`exact_pct` はサイト基準の一致率、`fair_bounds_pct` は未判定の全件を不正解または正解とした下限・上限です。AJIMEE の独自基準は `sets.ajimee.acc1`（正解数）と `mincer` にも出力します。
+
+この測定は開発用です。Windows のキー配送、入力欄からの前文取得、非同期処理の待ち時間は再現しません。[公開順位](https://capitata-dev.github.io/ime-benchmark-system/)との正式な比較にはキットの ImeBench を使い、未判定の出力の審査も受けてください。
+
 ## プラットフォーム別の補足
 
 ### Windows

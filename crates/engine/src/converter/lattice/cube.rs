@@ -11,7 +11,7 @@ use std::collections::{BinaryHeap, HashSet};
 
 use super::super::Converter;
 use super::super::context_stats::{ContextStats, append};
-use super::{BOS, EOS, Lattice, NONE, active_context_line};
+use super::{BOS, EOS, Lattice, NONE};
 
 const CUBE_WINDOW: i32 = 4_000;
 const CUBE_BEAM: usize = 8;
@@ -69,7 +69,7 @@ impl Converter {
         orig_best: &[i32],
         orig_eos_best: i32,
         stats: &ContextStats,
-        left: &str,
+        ctx_u16: &[u16],
         weigh_path: &[u32],
     ) {
         let len = lat.end_head.len() - 1;
@@ -175,11 +175,6 @@ impl Converter {
             node_kanji_range[id as usize] = (k_off, k_len);
         }
 
-        // Initial left context state (matching `weigh_context`'s 8-char context window).
-        let context = active_context_line(left);
-        let from = context.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
-        let mut ctx_u16 = Vec::with_capacity(16);
-        append(&mut ctx_u16, &context[from..]);
         let mut init_last3 = [0u16; 3];
         let init_last3_len = ctx_u16.len().min(3);
         if init_last3_len > 0 {
@@ -188,7 +183,7 @@ impl Converter {
         }
         let mut init_kanji = [0u16; CUBE_MAX_KANJI];
         let mut init_kanji_len = 0usize;
-        for &c in &ctx_u16 {
+        for &c in ctx_u16 {
             let kid = stats.kanji_id(c);
             if kid != 0 {
                 if init_kanji_len == CUBE_MAX_KANJI {
@@ -369,7 +364,7 @@ impl Converter {
             let mut dict_cost = 0i32;
             let mut rid = bos_rid;
             let mut line = Vec::with_capacity(ctx_u16.len() + len);
-            line.extend_from_slice(&ctx_u16);
+            line.extend_from_slice(ctx_u16);
             let ctx_end = line.len();
             let mut word_spans: Vec<(usize, usize)> = Vec::with_capacity(path.len());
             let mut has_kanji_diff_ok = true;
@@ -390,21 +385,10 @@ impl Converter {
 
             let ngram = stats.score(&line, ctx_end);
             let mut pair_total = 0.0f32;
-            let mut outside = Vec::with_capacity(30);
             for &(a, b) in &word_spans {
-                if a == b {
-                    continue;
-                }
-                outside.clear();
-                outside.extend_from_slice(&line[a.saturating_sub(15)..a.saturating_sub(1)]);
-                if b + 1 < line.len() {
-                    outside.extend_from_slice(&line[b + 1..(b + 15).min(line.len())]);
-                }
-                pair_total += stats.connection(&line[a..b], &outside);
+                pair_total += stats.span_connection(&line, ctx_end, a, b, &line[a..b], true);
             }
-            // Bidirectional pair lift counts each kanji pair from both ends,
-            // so halve its weight to keep scale parity with `weigh_context`.
-            let total = dict_cost as f32 - ALPHA_4GRAM * ngram - (ALPHA_PAIR * 0.5) * pair_total;
+            let total = dict_cost as f32 - ALPHA_4GRAM * ngram - ALPHA_PAIR * pair_total;
             (total, has_kanji_diff_ok)
         };
 
