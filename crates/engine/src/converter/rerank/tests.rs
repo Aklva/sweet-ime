@@ -734,3 +734,46 @@ fn fast_decisions_recheck_spelling_before_reuse() {
     assert_eq!(run("あずみの", None), Some(FastDecision::Pick(1)));
     assert_eq!(spelling.0.load(Ordering::SeqCst), 26);
 }
+
+#[test]
+fn contextual_ranking_preserves_personal_choices_and_other_model_edits() {
+    let sentence = |noun: &str, verb: &str, cost| {
+        let mut c = sample_conversion(noun, cost, cost);
+        let seg = &mut c.segments[0];
+        seg.surface = format!("{noun}を{verb}");
+        seg.reading = "かみをやぶる".into();
+        let mut particle = seg.words[0].clone();
+        particle.reading = "を".into();
+        particle.surface = "を".into();
+        let mut predicate = particle.clone();
+        predicate.reading = "やぶる".into();
+        predicate.surface = verb.into();
+        seg.words[0].reading = "かみ".into();
+        seg.words.extend([particle, predicate]);
+        c
+    };
+    let draft = sentence("紙", "破る", 100);
+    let ai = sentence("神", "破る", 200);
+    let mut choices = [ai.clone(), draft.clone()];
+    reconcile_frame("かみをやぶる", &mut choices);
+    assert_eq!(
+        choices[0].cost,
+        if crate::engine_v2::enabled() {
+            100
+        } else {
+            200
+        }
+    );
+    for personal in [true, false] {
+        let mut chosen = ai.clone();
+        let word = &mut chosen.segments[0].words[0];
+        word.user = personal;
+        word.learned = !personal;
+        let mut choices = [chosen.clone(), draft.clone()];
+        reconcile_frame("かみをやぶる", &mut choices);
+        assert_eq!(choices[0], chosen);
+    }
+    let mut choices = [sentence("神", "やぶる", 200), draft];
+    reconcile_frame("かみをやぶる", &mut choices);
+    assert_eq!(choices[0].cost, 200);
+}

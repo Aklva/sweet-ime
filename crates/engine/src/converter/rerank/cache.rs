@@ -309,7 +309,7 @@ impl RerankState {
         self.coalesced_cache(
             key,
             memoize,
-            RERANK_CACHE,
+            crate::engine_v2::cache_slots(RERANK_CACHE),
             |d| (&mut d.cache, &mut d.running),
             |_| true,
             |generation| {
@@ -364,7 +364,7 @@ impl RerankState {
         self.coalesced_cache(
             key,
             memoize,
-            RERANK_CACHE,
+            crate::engine_v2::cache_slots(RERANK_CACHE),
             |d| (&mut d.gen_cache, &mut d.gen_running),
             |_| true,
             |_| r.generate_spelled(text, left_context, best, spelled_cost),

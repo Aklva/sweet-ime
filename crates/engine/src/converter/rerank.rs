@@ -291,6 +291,9 @@ impl Converter {
         still_needed: impl Fn() -> bool,
     ) -> Vec<Conversion> {
         let mut res = self.convert_best_inner(text, boundaries, left_context, still_needed);
+        if crate::engine_v2::enabled() && boundaries.is_empty() && res.len() > 1 {
+            reconcile_frame(text, &mut res);
+        }
         widen_conversions_for_context(text, left_context, &mut res);
         res
     }
@@ -637,6 +640,51 @@ impl Converter {
             }
         }
         res
+    }
+}
+
+/// Keep a supported homophone when the lowest-cost dictionary path and
+/// the model differ on that word alone. Never undo a personal choice,
+/// resegment the model output or override its other edits.
+fn reconcile_frame(text: &str, candidates: &mut [Conversion]) {
+    let Some((index, draft)) = candidates.iter().enumerate().min_by_key(|(_, c)| c.cost) else {
+        return;
+    };
+    if index == 0 || text.len() > 48 || super::lattice::frames::cue("", text).is_none() {
+        return;
+    }
+    let mut changed = false;
+    let mut ai = spans(&candidates[0]);
+    for (start, end, word) in spans(draft) {
+        let Some((a, b, chosen)) = ai.next() else {
+            return;
+        };
+        if (a, b) != (start, end)
+            || chosen.reading != word.reading
+            || chosen.user
+            || chosen.learned
+            || word.user
+            || word.learned
+        {
+            return;
+        }
+        if chosen.surface == word.surface {
+            continue;
+        }
+        let Some((before, rest)) = text.split_at_checked(start) else {
+            return;
+        };
+        if changed
+            || !super::lattice::frames::cue(before, rest)
+                .is_some_and(|cue| cue.bonus(word.reading.len(), word.surface.as_bytes()) > 0)
+        {
+            return;
+        }
+        changed = true;
+    }
+    if changed && ai.next().is_none() {
+        drop(ai);
+        candidates[..=index].rotate_right(1);
     }
 }
 

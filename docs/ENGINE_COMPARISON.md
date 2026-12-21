@@ -1,0 +1,30 @@
+# 変換エンジンの比較
+
+実験版を試すには変換プロセスの起動前に環境変数 `SWEET_ENGINE=v2` を設定する。未指定または `v1` の場合は既存方式で動作する。起動後は選択を固定し、同一プロセス内のキャッシュに両方式を混在させない。AI の有効化、モデル選択、学習、プライベートモードは従来どおり独立している。
+
+## 実験版の範囲
+
+- 通常変換と入力中の差分変換の両方で、名詞・助詞・述語のパターンから辞書コストを調整する。先読みが変わる編集では影響を受ける位置から再計算する。
+- AI が有効なら従来の再評価も使用する。短い入力で辞書候補と AI の語境界が一致し、違いが文脈に合う同音語1語だけなら、辞書候補を優先できる。ユーザー登録語や学習語を含む場合、手動で区切った場合はこの処理を行わない。
+- 変換候補と生成結果のキャッシュ件数を利用可能な並列度と負荷に応じて調整する。各16件を基準に、2スレッド以下は8件、8スレッド以上またはCPU高負荷時は32件。メモリ逼迫時は4件を優先する。これは件数の目安であり、プロセス全体のメモリ上限ではない。自動負荷検出を無効化すると並列度だけを使う。
+- 高負荷時もライブ変換の再評価を要求できる。実行を継続する分、CPU使用率や消費電力が増える可能性がある。
+
+## 再現手順
+
+Windows PowerShell でリポジトリ直下から実行する。事前に辞書とローカルモデルを用意する。各条件で別プロセスを起動する。
+
+```powershell
+cargo build --locked --release -p sweet-cli --bin sweet-cli --example live_latency
+foreach ($mode in 'v1','v2') {
+    $env:SWEET_ENGINE = $mode
+    foreach ($ai in $false,$true) {
+        if ($ai) { $env:SWEET_ZENZ = 'data/zenz-v3.1-small.swz' }
+        else { Remove-Item Env:SWEET_ZENZ -ErrorAction SilentlyContinue }
+        & ./target/release/sweet-cli.exe data/system.dict eval-practical eval/frames.jsonl
+        & ./target/release/sweet-cli.exe data/system.dict eval third_party/mozc-data/src/data/dictionary_oss/evaluation.tsv
+        & ./target/release/examples/live_latency.exe
+    }
+}
+```
+
+`frames.jsonl` は対象パターンを含む回帰用の例。未調整データでの精度も比較する。打鍵の同期処理は `keys`、AI の再評価は `refinements` で別々に確認する。再評価を直列に完了させる測定で、画面描画や OS の待ち時間は含まない。

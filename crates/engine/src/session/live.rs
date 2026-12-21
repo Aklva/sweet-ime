@@ -137,7 +137,10 @@ impl Session {
     /// The reading and left context of the live conversion shown now, for
     /// refining it in the background (e.g. with a neural reranker).
     pub fn live_request(&self) -> Option<(String, String)> {
-        if self.options.auto_low_load && crate::system_load::state().is_low_load() {
+        if self.options.auto_low_load
+            && !crate::engine_v2::enabled()
+            && crate::system_load::state().is_low_load()
+        {
             return None;
         }
         let live = self

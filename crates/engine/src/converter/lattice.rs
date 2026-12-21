@@ -12,6 +12,7 @@ use super::{Converter, Word};
 mod context;
 mod convert;
 mod cube;
+pub(super) mod frames;
 mod incremental;
 mod phrases;
 mod suffix;
@@ -934,11 +935,13 @@ impl Converter {
             } else {
                 &text[..pos]
             };
+            let cue = frames::cue(before, rest);
             let has_context_rule = has_context_rule_at(before, c, rest);
             // Only collapse spellings when every surface with the same POS
             // receives the same adjustment. Context rescoring needs all paths.
             let compact = single
                 && stats.is_none()
+                && cue.is_none()
                 && !has_context_rule
                 && !is_shi_input
                 && !repeated_vowel
@@ -960,6 +963,9 @@ impl Converter {
                     return;
                 }
                 let mut wcost = i32::from(e.cost);
+                if let Some(hint) = cue {
+                    wcost -= hint.bonus(l, e.surface_bytes());
+                }
                 if has_context_rule {
                     let Some(surface) = e.surface() else {
                         return;
