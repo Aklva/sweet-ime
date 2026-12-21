@@ -651,6 +651,15 @@ impl Converter {
                     {
                         continue;
                     }
+                    // A registered or learned spelling already resolves the
+                    // ambiguity. Also protect longer personal dictionary words.
+                    if out.iter().any(|x| {
+                        x.start < end
+                            && start < x.end
+                            && matches!(x.origin, Origin::User | Origin::Learned | Origin::External)
+                    }) {
+                        continue;
+                    }
                     if let Some(entry) = self.dict.lookup_entries(&text[start..end]).find(|e| {
                         e.lid == family
                             && e.rid == family
