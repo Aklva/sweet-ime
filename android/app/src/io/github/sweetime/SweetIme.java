@@ -1577,7 +1577,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             boolean answered = false;
             if (google) {
                 try {
-                    addItems(words, GoogleCloud.lookup(reading));
+                    addItems(words, CloudCandidates.GOOGLE.lookup(reading));
                     answered = true;
                 } catch (java.io.IOException | org.json.JSONException error) {
                     Log.d(TAG, "Google lookup failed: " + error.getClass().getSimpleName());
@@ -1586,7 +1586,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             if (requestId != cloudRequestId) return;
             if (simeji) {
                 try {
-                    addItems(words, SimejiCloud.lookup(reading));
+                    addItems(words, CloudCandidates.SIMEJI.lookup(reading));
                     answered = true;
                 } catch (java.io.IOException | org.json.JSONException error) {
                     Log.d(TAG, "Simeji lookup failed: " + error.getClass().getSimpleName());

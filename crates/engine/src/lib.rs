@@ -39,7 +39,7 @@ pub use learning::UserHistory;
 pub use session::{
     AnimationSpeed, AppIconStyle, CandidateFontWeight, CandidateList, CandidateListRef,
     CandidateNumberLabelStyle, KanaForm, Key, ListKind, ModeIconStyle, Options, Preedit,
-    PunctuationStyle, ReadingColor, Session, SpanAttr,
+    PunctuationStyle, ReadingColor, Session, SpanAttr, TypedInputStyle,
 };
 pub use theme::{Theme, UserTheme};
 pub use user_dict::UserDictionary;

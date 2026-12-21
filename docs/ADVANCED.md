@@ -5,9 +5,9 @@
 ## アーキテクチャと動作要件
 
 - **辞書エンジン**: Mozc OSS 辞書＋SudachiDict 語彙のラティス探索（Viterbi / N-best、平均 約 0.13 ms）。
-- **オンデバイス AI 変換（`zenz` / `sweet-zenz`）**: Rust ネイティブの GPT-2 推論。INT8（Q8）量子化行列積、AVX2+FMA / NEON カーネル、プレフィックス KV キャッシュ、読みガード付きニューラル生成ハイブリッドを採用し、ライブ変換中はバックグラウンドで動作します。
+- **オンデバイス AI 変換（`zenz` / `sweet-zenz`）**: Rust ネイティブの GPT-2 推論。INT8（Q8）量子化行列積、AVX2+FMA / SSE4.1 / SSE2 / NEON カーネル、プレフィックス KV キャッシュ、読みガード付きニューラル生成ハイブリッドを採用し、ライブ変換中はバックグラウンドで動作します。
 - **GGUF 互換**: F32/F16/BF16、Q8_0、Q4/Q5 系、Q4_K/Q5_K/Q6_K、IQ4_XS を読み込めます。GPT-2 の FFN 幅は `gpt2.feed_forward_length` に従うため、Wanda などで 2560 に枝刈りしたモデルも扱えます。IQ4_XS と Q8_0 は F32 展開や `.q8` キャッシュを介さずネイティブの量子化ブロックのまま推論でき、その他の量子化形式は読み込み後に既存の INT8（Q8）推論形式へ変換されます。
-- **推奨 CPU**: 64bit CPU（`x86_64` / `aarch64`）全般で動作しますが、ライブ変換を低遅延で使うには 4 コア以上・**AVX2 + FMA**（Intel Haswell / AMD Excavator 以降）または **ARM64 NEON** 対応 CPU を推奨します。
+- **推奨 CPU**: 64bit CPU（`x86_64` / `aarch64`）全般で動作しますが、ライブ変換を低遅延で使うには 4 コア以上・**AVX2 + FMA**（Intel Haswell / AMD Excavator 以降）または **ARM64 NEON** 対応 CPU を推奨します。x86_64 の GPT-2 Q8 行列積では、CPU に応じて SSE2、SSSE3、SSE4.1、AVX、AVX2 + FMA、AVX-VNNI、AVX-512BW、AVX-512 VNNI を自動選択します。AVX-512 対応 CPU でも、処理する行が少ない場合は 256 ビットの命令を使います。GGUF の Q8_0・IQ4_XS のネイティブ推論は、AVX2 がないと SIMD を使いません。環境変数 `SWEET_ZENZ_SIMD`（`generic`・`sse2`・`ssse3`・`sse41`（`sse`）・`avx`・`avx2`・`avx512bw`・`avxvnni`・`avx512`）で、使う命令セットを CPU の上限より下げて試せます。
 - **メモリ・ストレージ目安**: 辞書のみ空き約 100 MB、`xsmall` はメモリ約 250 MB / ストレージ約 200 MB、`sweet-zenz-v1.2-small` はメモリ空き 512 MB 以上 / ストレージ約 500 MB。
 
 ### 変換精度・速度ベンチマーク
@@ -165,7 +165,8 @@ punctuation_style = "japanese"  # 句読点: "japanese" (、。), "fullwidth" (�
 always_show_suggestions = false # 1 文字入力時などにも予測候補を表示
 google_cloud = false            # Space 変換に Google CGI API の変換候補を追加 (プライベート時は無効)
 simeji_cloud = false            # Space 変換に Simeji 顔文字候補を追加 (プライベート時は無効)
-show_typed_input = false        # 打ったローマ字を近くに表示 (Windows / Linux)
+show_typed_input = false        # 入力した文字を近くに表示 (Windows / Linux)
+typed_input_style = "romaji"    # romaji はローマ字、reading はひらがなの読み
 neural = true                   # zenz モデルによる並べ替え
 learning = true                 # 選んだ候補の学習
 private_mode = false            # 学習・ユーザー辞書・外部辞書を使わず、入力内容を保存しない

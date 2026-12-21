@@ -27,13 +27,12 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
-    use std::collections::VecDeque;
     use std::ffi::OsStr;
     use std::fs::File;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
     use sweet_core_ipc::sandbox::{
@@ -41,81 +40,12 @@ mod win {
         windows_app_container::{AppContainerProcess, spawn_app_container},
     };
     use sweet_core_ipc::{
-        CALL_TIMEOUT, Connection, CoreOptions, READ_TIMEOUT, ReaderSlot, Request, Response, Server,
-        deadline_after, deadline_handle, is_app_container_process, read_json, write_json,
+        CALL_TIMEOUT, CoreOptions, READ_TIMEOUT, ReaderSlot, Request, RequestQueue, Response,
+        Server, deadline_after, deadline_handle, is_app_container_process, read_json, write_json,
     };
 
     const MAX_DESKTOP_READERS: usize = 16;
     const MAX_APP_CONTAINER_READERS: usize = 4;
-    const MAX_QUEUED_REQUESTS: usize = 16;
-
-    #[derive(Default)]
-    struct BrokerQueueState {
-        items: VecDeque<(Connection, Request)>,
-        shutdown: Option<Connection>,
-        closed: bool,
-    }
-
-    struct BrokerQueue {
-        lock: Mutex<BrokerQueueState>,
-        cv: Condvar,
-    }
-
-    impl BrokerQueue {
-        fn new() -> Self {
-            Self {
-                lock: Mutex::new(BrokerQueueState::default()),
-                cv: Condvar::new(),
-            }
-        }
-
-        fn push_normal(
-            &self,
-            conn: Connection,
-            req: Request,
-        ) -> Result<(), (Connection, &'static str)> {
-            let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if state.closed || state.shutdown.is_some() {
-                return Err((conn, "core broker is shutting down"));
-            }
-            if state.items.len() >= MAX_QUEUED_REQUESTS {
-                return Err((conn, "core broker queue is full"));
-            }
-            state.items.push_back((conn, req));
-            self.cv.notify_one();
-            Ok(())
-        }
-
-        fn push_shutdown(&self, conn: Connection) {
-            let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if state.shutdown.is_none() {
-                state.shutdown = Some(conn);
-            }
-            self.cv.notify_all();
-        }
-
-        fn close(&self) {
-            let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.closed = true;
-            self.cv.notify_all();
-        }
-
-        fn pop(&self) -> Option<(Connection, Request)> {
-            let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(conn) = state.shutdown.take() {
-                    return Some((conn, Request::Shutdown));
-                }
-                if let Some(item) = state.items.pop_front() {
-                    return Some(item);
-                }
-                if state.closed {
-                    return None;
-                }
-                state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-        }
-    }
 
     fn parse_args() -> Result<Option<PathBuf>, String> {
         let mut dict = None;
@@ -152,7 +82,7 @@ mod win {
         let waker = server.waker();
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
-        let queue = Arc::new(BrokerQueue::new());
+        let queue = Arc::new(RequestQueue::broker());
         let cancel_sink: Arc<Mutex<Option<Arc<Mutex<File>>>>> = Arc::new(Mutex::new(None));
         let core_poisoned = Arc::new(AtomicBool::new(false));
         let active_cancel_id = Arc::new(AtomicU64::new(0));
