@@ -304,6 +304,22 @@ fn typed_input_keeps_romaji_after_editing_the_reading() {
 }
 
 #[test]
+fn typed_input_display_switches_between_romaji_and_reading() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    s.options.live_conversion = true;
+    s.options.show_typed_input = true;
+    type_str(&mut s, &c, "konnnitiha");
+    assert_eq!(s.typed_input_display(), "konnnitiha");
+    s.options.typed_input_style = sweet_engine::TypedInputStyle::Reading;
+    assert_eq!(s.typed_input_display(), "こんにちは");
+    assert!(s.handle(&c, Key::Backspace));
+    assert_eq!(s.typed_input_display(), "こんにち");
+    assert!(s.handle(&c, Key::Enter));
+    assert!(s.typed_input_display().is_empty());
+}
+
+#[test]
 fn backspace_reopens_romaji_after_a_mistyped_key() {
     let Some(c) = converter() else { return };
     for (mistyped, deletes, rest, expected) in [

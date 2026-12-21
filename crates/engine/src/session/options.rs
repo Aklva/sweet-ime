@@ -72,6 +72,38 @@ impl CandidateNumberLabelStyle {
     }
 }
 
+/// What `show_typed_input` displays near the composition (#396).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TypedInputStyle {
+    /// Original romaji keystrokes (`konnnitiha`).
+    #[default]
+    Romaji,
+    /// Hiragana reading (`こんにちは`), matching what Backspace deletes.
+    Reading,
+}
+
+impl TypedInputStyle {
+    pub const ALL: [Self; 2] = [Self::Romaji, Self::Reading];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Romaji => "romaji",
+            Self::Reading => "reading",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Romaji => "ローマ字",
+            Self::Reading => "ひらがな読み",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+}
+
 /// The font weight used for the candidate window's text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CandidateFontWeight {
@@ -277,6 +309,8 @@ pub struct Options {
     pub google_cloud: bool,
     /// Show the original input alongside the Windows composition.
     pub show_typed_input: bool,
+    /// Whether `show_typed_input` shows romaji keystrokes or the hiragana reading.
+    pub typed_input_style: TypedInputStyle,
     /// Rerank conversions with the neural model when it is installed.
     pub neural: bool,
     /// Learn from chosen candidates and prefer them later.
@@ -371,6 +405,7 @@ impl Default for Options {
             simeji_cloud: false,
             google_cloud: false,
             show_typed_input: false,
+            typed_input_style: TypedInputStyle::Romaji,
             neural: true,
             learning: true,
             private_mode: false,
@@ -451,6 +486,9 @@ impl Options {
                 "simeji_cloud" => o.simeji_cloud = on,
                 "google_cloud" => o.google_cloud = on,
                 "show_typed_input" => o.show_typed_input = on,
+                "typed_input_style" => {
+                    o.typed_input_style = TypedInputStyle::from_id(v).unwrap_or_default()
+                }
                 "neural" => o.neural = on,
                 "learning" => o.learning = on,
                 "private_mode" => o.private_mode = on,
@@ -562,6 +600,7 @@ impl Options {
              simeji_cloud = {}
              google_cloud = {}
              show_typed_input = {}
+             typed_input_style = {}
              neural = {}
              learning = {}
              private_mode = {}
@@ -609,6 +648,7 @@ impl Options {
             b(self.simeji_cloud),
             b(self.google_cloud),
             b(self.show_typed_input),
+            self.typed_input_style.id(),
             b(self.neural),
             b(self.learning),
             b(self.private_mode),
@@ -650,7 +690,7 @@ impl Options {
 
 #[cfg(test)]
 mod tests {
-    use super::Options;
+    use super::{Options, TypedInputStyle};
 
     #[test]
     fn parse_options() {
@@ -677,6 +717,7 @@ mod tests {
             simeji_cloud: true,
             google_cloud: true,
             show_typed_input: true,
+            typed_input_style: TypedInputStyle::Reading,
             neural: false,
             learning: true,
             private_mode: false,

@@ -648,7 +648,7 @@ impl SweetContext {
             self.report_feedback(&commit);
         }
         let typed = if self.shows_typed_input() && self.session.is_active() {
-            cs(&self.session.typed_input())
+            cs(&self.session.typed_input_display())
         } else {
             CString::default()
         };

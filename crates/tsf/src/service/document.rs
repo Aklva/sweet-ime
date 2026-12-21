@@ -446,7 +446,7 @@ fn refresh_candidates_with(
     }
     let list = st.session.candidates();
     let input = (st.session.options.show_typed_input && st.typed_input_allowed)
-        .then(|| st.session.typed_input());
+        .then(|| st.session.typed_input_display());
     let input = input.as_deref().filter(|text| !text.is_empty());
     let Some(comp) = st
         .composition
