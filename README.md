@@ -159,3 +159,4 @@ IBus は再ビルド後に再ログインし、入力ソースに追加します
 - **設定アプリのアイコン**: [Lucide](https://lucide.dev)（ISC、[lucide.txt](assets/licenses/lucide.txt)）
 - **Wayland プロトコル（Linux）**: [wayland-protocols.txt](assets/licenses/wayland-protocols.txt)
 - **AI モデル（任意・非同梱）**: `zenz`（Miwa Keita 氏）・`sweet-zenz`（[モデルカード](https://huggingface.co/haruuuuu-1256/sweet-zenz-v1.2-small-gguf)）、CC BY-SA 4.0
+- **文脈統計表（任意・非同梱）**: 日本語版 Wikipedia と青空文庫から [JapaneseCorpus](https://github.com/KazumaProject/JapaneseCorpus) を経て集計した `system.ctx`、CC BY-SA 4.0（[NOTICE.txt](contrib/context-stats/NOTICE.txt)）。設定アプリの「辞書」ページからダウンロードできます

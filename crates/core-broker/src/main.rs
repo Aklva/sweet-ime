@@ -406,6 +406,9 @@ mod win {
         };
         push_ro(dictionary.clone());
         push_ro(sweet_engine::trust::sidecar_path(&dictionary));
+        // Optional context statistics downloaded into the data directory
+        // (see paths::with_user_data).
+        push_ro(data.join("system.ctx"));
         if let Some(dir) = core.parent() {
             push_ro(dir.to_path_buf());
         }

@@ -8,6 +8,7 @@
 
 mod appearance;
 mod apps_page;
+mod context_stats;
 #[cfg(windows)]
 mod core_status;
 mod dict_page;
@@ -1710,6 +1711,7 @@ impl App {
             "絵文字の名前: gemoji (GitHub, Inc.) と emoji-data (Cal Henderson)、MIT License",
             "設定アプリのアイコン: Lucide (Lucide Icons and Contributors)、ISC License",
             "AI 変換モデル(任意・別途ダウンロード): zenz by Miwa Keita, CC BY-SA 4.0",
+            "文脈統計表(任意・別途ダウンロード): JapaneseCorpus(日本語版 Wikipedia の執筆者、青空文庫)から集計、CC BY-SA 4.0",
         ] {
             ui.label(RichText::new(line).small().weak());
         }

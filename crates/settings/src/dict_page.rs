@@ -53,6 +53,7 @@ pub struct DictPage {
     /// every few seconds and after each change.
     external: Vec<(String, Option<usize>, bool)>,
     external_read: Option<Instant>,
+    context_stats: crate::context_stats::ContextStatsCard,
 }
 
 impl DictPage {
@@ -69,6 +70,7 @@ impl DictPage {
             external_file: String::new(),
             external: Vec::new(),
             external_read: None,
+            context_stats: Default::default(),
         }
     }
 
@@ -316,6 +318,7 @@ impl DictPage {
         });
 
         self.external_ui(ui, status);
+        self.context_stats.ui(ui, status);
     }
 
     fn external_ui(&mut self, ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
