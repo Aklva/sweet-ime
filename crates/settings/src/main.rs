@@ -959,12 +959,9 @@ impl App {
                         |ui| {
                             let options =
                                 sweet_engine::TypedInputStyle::ALL.map(|s| (s, s.label()));
-                            changed |= sweet_ui::segmented(
-                                ui,
-                                &mut self.opts.typed_input_style,
-                                &options,
-                            )
-                            .changed();
+                            changed |=
+                                sweet_ui::segmented(ui, &mut self.opts.typed_input_style, &options)
+                                    .changed();
                         },
                     );
                 }

@@ -31,8 +31,7 @@ use crate::keymap::{ACTIONS, Binding, Chord, KEYMAP_VERSION, Keymap, WHENS, When
 use crate::session::options::{DEFAULT_LIVE_DEBOUNCE_MS, MAX_LIVE_DEBOUNCE_MS};
 use crate::session::{
     AnimationSpeed, CandidateFontWeight, CandidateNumberLabelStyle, Options, PunctuationStyle,
-    TypedInputStyle,
-    ReadingColor,
+    ReadingColor, TypedInputStyle,
 };
 use crate::theme::{
     AcrylicBlur, MAX_PANEL_PADDING, MIN_BG_ALPHA, MIN_PANEL_PADDING, SavedUserTheme, Theme,
