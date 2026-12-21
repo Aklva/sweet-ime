@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use sweet_core_ipc::{Client, Endpoint, Request, Response};
-use sweet_ui::card;
+use sweet_ui::card_frame;
 use sweet_ui::eframe::egui::{self, RichText};
 
 /// How often the card asks whether the core answers.
@@ -46,19 +46,16 @@ impl CoreStatus {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        card(ui, "変換コア", description(mode), |ui| match &status {
-            Some(status) => {
-                ui.label(format!("実行中です (バージョン {})。", status.version));
-                if status.reranker {
-                    ui.label("AI 変換も有効です。");
-                }
-            }
-            None => {
-                ui.label("停止しています。入力時に自動で起動します。");
-                if mode == Mode::AppContainer {
-                    ui.label("AppContainer 隔離モードでは、ログイン時にブローカーが起動します。");
-                }
-            }
+        // The status goes under the description, not beside it: a card's
+        // control column does not wrap, so long status lines pushed the
+        // page past the sidebar in a narrow window.
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = sweet_ui::metrics::XS;
+            ui.label(RichText::new("変換コア").size(15.5));
+            ui.label(RichText::new(description(mode)).small().weak());
+            ui.add_space(sweet_ui::metrics::XS);
+            ui.label(status_text(mode, status.as_ref()));
         });
         if status.is_none()
             && let Some(log) = core_log()
@@ -114,6 +111,21 @@ impl CoreStatus {
             thread_ctx.request_repaint();
         });
         ctx.request_repaint_after(PROBE_INTERVAL);
+    }
+}
+
+fn status_text(mode: Mode, status: Option<&Status>) -> String {
+    match status {
+        Some(status) if status.reranker => format!(
+            "実行中です (バージョン {})。AI 変換も有効です。",
+            status.version
+        ),
+        Some(status) => format!("実行中です (バージョン {})。", status.version),
+        None if mode == Mode::AppContainer => {
+            "停止しています。入力時に自動で起動します。AppContainer 隔離モードでは、ログイン時にブローカーが起動します。"
+                .to_owned()
+        }
+        None => "停止しています。入力時に自動で起動します。".to_owned(),
     }
 }
 

@@ -141,11 +141,23 @@ fn is_absent_error(
     false
 }
 
+/// The icon the settings app chose for the language profile: the first icon
+/// in `profile-icon.ico` in the install folder, one level above the `x64` or
+/// `x86` folder of this DLL. Without it, the profile uses this DLL's icon.
+fn profile_icon_file(dll: &std::path::Path) -> Option<std::path::PathBuf> {
+    let icon = dll.parent()?.parent()?.join(PROFILE_ICON_FILE);
+    icon.is_file().then_some(icon)
+}
+
+/// Kept in sync with `sweet-settings`, which writes the file.
+const PROFILE_ICON_FILE: &str = "profile-icon.ico";
+
 pub fn register() -> Result<()> {
     let _com = init_com()?;
     register_server()?;
     let path = dll_path().ok_or_else(|| windows_core::Error::from(E_FAIL))?;
-    let path: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+    let icon = profile_icon_file(&path).unwrap_or(path);
+    let icon: Vec<u16> = icon.to_string_lossy().encode_utf16().collect();
     let name: Vec<u16> = DISPLAY_NAME.encode_utf16().collect();
     unsafe {
         let profiles: ITfInputProcessorProfileMgr =
@@ -155,7 +167,7 @@ pub fn register() -> Result<()> {
             LANGID_JAPANESE,
             &GUID_PROFILE,
             &name,
-            &path,
+            &icon,
             0,
             HKL::default(),
             0,
