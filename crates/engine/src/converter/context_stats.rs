@@ -20,7 +20,8 @@ impl Converter {
         Ok(self)
     }
 
-    pub(crate) fn load_context_stats(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+    /// Replace the context statistics, leaving the converter unchanged on error.
+    pub fn load_context_stats(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         self.stats = Some(Box::new(ContextStats::open(path)?));
         self.rerank = super::RerankState::default();
         Ok(())

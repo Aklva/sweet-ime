@@ -9,8 +9,9 @@
 //! the per-user data directory, its bundled dictionary and the system data directories.
 //! It listens on 127.0.0.1:3000 by default. The zenz model is MODEL,
 //! $SWEET_IME_ZENZ / $SWEET_ZENZ, or the one installed for
-//! Sweet IME (paths::zenz_file()); without one it converts with the
-//! dictionary only. Nothing is learned and nothing it is sent is logged.
+//! Sweet IME (paths::zenz_file()). Context statistics come from
+//! $SWEET_CONTEXT_STATS (empty disables them) or system.ctx in the user
+//! data directory. Nothing is learned and nothing it is sent is logged.
 //!
 //!   POST /api/kanji/convert
 //!   {"hiragana": "かんじ", "context": "text before it", "num_candidates": 3}
@@ -170,14 +171,32 @@ fn main() -> Result<()> {
         let model = sweet_zenz::Zenz::load(path).with_context(|| path.display().to_string())?;
         conv = conv.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model)));
     }
+    let stats = match std::env::var_os("SWEET_CONTEXT_STATS") {
+        Some(path) if path.is_empty() => None,
+        Some(path) => Some(PathBuf::from(path)),
+        None => sweet_engine::paths::data_dir()
+            .map(|dir| dir.join("system.ctx"))
+            .filter(|path| path.is_file()),
+    };
+    let loaded_stats = stats.filter(|path| match conv.load_context_stats(path) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!(
+                "sweet-server: cannot load context stats {}: {err}",
+                path.display()
+            );
+            false
+        }
+    });
     // Reranked with the model (when there is one), and nothing learned.
     conv.configure(true, false);
     eprintln!(
-        "sweet-server: {} ({} entries), model {}, in {:.2?}",
+        "sweet-server: {} ({} entries), model {}, context stats {}, in {:.2?}",
         dict.display(),
         conv.dictionary().entry_count(),
         zenz.as_ref()
             .map_or("none".into(), |p| p.display().to_string()),
+        loaded_stats.map_or("none".into(), |p| p.display().to_string()),
         t.elapsed()
     );
 

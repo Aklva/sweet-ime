@@ -105,7 +105,8 @@ target/release/sweet-server [<system.dict>] [--listen 127.0.0.1:3000] [--zenz <.
   target/release/sweet-dictc third_party/mozc-data/src/data/dictionary_oss data/system.dict third_party/sudachidict
   ```
 - **待ち受け**: 既定は `127.0.0.1:3000`（karukan-server と同じ）です。`--listen` で変えられます。ループバック以外を指定すると、起動時に警告を出します。
-- **zenz モデル（任意）**: `--zenz`、環境変数 `SWEET_ZENZ`、インストール済みのもの（`scripts/get-zenz.sh` で入る `~/.local/share/sweet-ime/zenz.swz` など）の順に探し、見つからなければ辞書だけで変換します。
+- **zenz モデル（任意）**: `--zenz`、環境変数 `SWEET_ZENZ`、インストール済みのもの（`scripts/get-zenz.sh` で入る `~/.local/share/sweet-ime/zenz.swz` など）の順に探し、見つからなければモデルなしで変換します。
+- **文脈統計表（任意）** は IME と同じデータディレクトリの `system.ctx`（Linux では通常 `~/.local/share/sweet-ime/system.ctx`）を読み込みます。環境変数 `SWEET_CONTEXT_STATS` に別のファイルのパスを指定できます。空文字を指定した場合や読み込めない場合は、統計表なしで変換します。起動ログの `context stats` に読み込んだパスまたは `none` が表示されます。
 
 systemd のユーザーユニットにする例:
 ```ini
