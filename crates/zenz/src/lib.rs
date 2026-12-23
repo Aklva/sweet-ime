@@ -1886,6 +1886,15 @@ impl ZenzReranker {
         }
     }
 
+    fn is_confident_lattice(
+        &self,
+        reading: &str,
+        left_context: &str,
+        cands: &[sweet_engine::Conversion],
+    ) -> bool {
+        is_confident_lattice_candidates(reading, left_context, cands)
+    }
+
     fn choose_inner(
         &self,
         reading: &str,
@@ -1893,6 +1902,9 @@ impl ZenzReranker {
         cands: &[sweet_engine::Conversion],
         allow_check_greedy: bool,
     ) -> Option<usize> {
+        if self.is_confident_lattice(reading, left_context, cands) {
+            return Some(0);
+        }
         // Preserve dictionary spellings such as IME and UdonSharp when the model
         // prefers spelling them phonetically. Still rerank the surrounding text.
         let coverage = |c: &sweet_engine::Conversion| -> usize {
@@ -2240,6 +2252,44 @@ fn repeated_homophone_in<'a>(
     } else {
         None
     }
+}
+
+/// Whether the lattice top-1 conversion is clearly ahead of the runner-up
+/// and free of high-cost, repeated-homophone, or synthesized-digit warning
+/// signs, allowing neural reranking and generation to be skipped.
+fn is_confident_lattice_candidates(
+    reading: &str,
+    left_context: &str,
+    cands: &[sweet_engine::Conversion],
+) -> bool {
+    if sweet_engine::rerank_scores::enabled() || cands.len() < 2 || is_mid_sentence(left_context) {
+        return false;
+    }
+    let first = &cands[0];
+    let reading_chars = reading.chars().count();
+    if reading_chars == 0 || repeated_homophone_in(reading, first).is_some() {
+        return false;
+    }
+    let reading_has_digit = reading.bytes().any(|b| b.is_ascii_digit());
+    if first.cost > (reading_chars as i32).saturating_mul(1_900) {
+        return false;
+    }
+    for w in first.segments.iter().flat_map(|s| &s.words) {
+        if w.cost >= 7_000 || (!reading_has_digit && w.surface.bytes().any(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+    }
+    let Some(second_cost) = cands[1..].iter().map(|c| c.cost).min() else {
+        return false;
+    };
+    let delta = second_cost.saturating_sub(first.cost);
+    let gate = if reading_chars >= SHORT_READING_CHARS {
+        1_800
+    } else {
+        1_400
+    };
+    delta >= gate
 }
 
 /// Conservative check for disjoint changes at aligned character positions.
@@ -2882,6 +2932,9 @@ impl sweet_engine::Reranker for ZenzReranker {
                 .any(is_protected_word)
         {
             return None;
+        }
+        if self.is_confident_lattice(reading, left_context, cands) {
+            return Some(FastDecision::Pick(0));
         }
         let best_surface = first.surface();
         let prompt = self.zenz.prompt_for(reading, left_context);
@@ -3863,5 +3916,94 @@ mod tests {
                 "{reading}"
             );
         }
+    }
+
+    #[test]
+    fn confident_lattice_gate_respects_margin_context_and_health() {
+        use sweet_engine::{Conversion, Segment, Word};
+        let make = |words: &[(&str, &str, i32)], cost: i32| Conversion {
+            segments: vec![Segment {
+                reading: words.iter().map(|(r, _, _)| *r).collect(),
+                surface: words.iter().map(|(_, s, _)| *s).collect(),
+                words: words
+                    .iter()
+                    .map(|&(r, s, c)| Word {
+                        reading: r.into(),
+                        surface: s.into(),
+                        lid: 0,
+                        rid: 0,
+                        cost: c,
+                        learned: false,
+                        user: false,
+                    })
+                    .collect(),
+            }],
+            cost,
+        };
+        let gate = super::is_confident_lattice_candidates;
+        // < 16 chars require delta >= 1400.
+        let c0 = make(
+            &[("きょうは", "今日は", 2000), ("はれ", "晴れ", 2500)],
+            6000,
+        );
+        assert!(gate(
+            "きょうははれ",
+            "",
+            &[c0.clone(), make(&[("きょうは", "今日は", 2000)], 7400)]
+        ));
+        assert!(!gate(
+            "きょうははれ",
+            "",
+            &[c0.clone(), make(&[("きょうは", "今日は", 2000)], 7399)]
+        ));
+        let short = make(&[("あめ", "雨", 2000)], 3500);
+        assert!(!gate(
+            "あめ",
+            "",
+            &[short.clone(), make(&[("あめ", "飴", 3000)], 4899)]
+        ));
+        assert!(gate(
+            "あめ",
+            "",
+            &[short.clone(), make(&[("あめ", "飴", 3000)], 4900)]
+        ));
+        // >= 16 chars require delta >= 1800.
+        let long_reading = "あ".repeat(16);
+        let long0 = make(&[(&long_reading, "あ", 2000)], 10_000);
+        assert!(!gate(
+            &long_reading,
+            "",
+            &[long0.clone(), make(&[(&long_reading, "い", 3000)], 11_799)]
+        ));
+        assert!(gate(
+            &long_reading,
+            "",
+            &[long0.clone(), make(&[(&long_reading, "い", 3000)], 11_800)]
+        ));
+        // Mid-sentence left context never skips even with large delta.
+        assert!(!gate(
+            "きょうははれ",
+            "日本語の",
+            &[c0.clone(), make(&[("きょうは", "今日は", 2000)], 9000)]
+        ));
+        // Unhealthy top-1 candidates never skip.
+        let rare = make(&[("いっぴょう", "一瓢", 7000)], 8000);
+        assert!(!gate(
+            "いっぴょう",
+            "",
+            &[rare, make(&[("いっぴょう", "一票", 9000)], 11_000)]
+        ));
+        let high_total = make(&[("きったん", "切ったん", 3000)], 7601);
+        assert!(!gate(
+            "きったん",
+            "",
+            &[high_total, make(&[("きったん", "契丹", 5000)], 10_601)]
+        ));
+        let synth_digit = make(&[("もう", "もう", 2000), ("ご", "5", 2000)], 5000);
+        assert!(!gate(
+            "もうご",
+            "",
+            &[synth_digit, make(&[("もうご", "網語", 4000)], 8000)]
+        ));
     }
 }
