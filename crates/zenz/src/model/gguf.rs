@@ -2010,6 +2010,143 @@ mod tests {
     }
 
     #[test]
+    fn q8_0_forward_matches_across_batch_sizes_and_kv_prefix() {
+        const QE: usize = 32;
+        const QFF: usize = 64;
+        const QV: usize = 8;
+        const QP: usize = 16;
+        const QH: u32 = 4;
+
+        let f32_vals = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 7 + seed) % 23) as f32 - 11.0) * 0.02)
+                .collect()
+        };
+        let specs: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+            ("token_embd.weight", vec![QE, QV], f32_vals(QV * QE, 1)),
+            ("position_embd.weight", vec![QE, QP], f32_vals(QP * QE, 2)),
+            ("blk.0.attn_norm.weight", vec![QE], vec![1.0; QE]),
+            ("blk.0.attn_norm.bias", vec![QE], vec![0.0; QE]),
+            (
+                "blk.0.attn_qkv.weight",
+                vec![QE, 3 * QE],
+                f32_vals(3 * QE * QE, 3),
+            ),
+            ("blk.0.attn_qkv.bias", vec![3 * QE], vec![0.0; 3 * QE]),
+            (
+                "blk.0.attn_output.weight",
+                vec![QE, QE],
+                f32_vals(QE * QE, 4),
+            ),
+            ("blk.0.attn_output.bias", vec![QE], vec![0.0; QE]),
+            ("blk.0.ffn_norm.weight", vec![QE], vec![1.0; QE]),
+            ("blk.0.ffn_norm.bias", vec![QE], vec![0.0; QE]),
+            ("blk.0.ffn_up.weight", vec![QE, QFF], f32_vals(QE * QFF, 5)),
+            ("blk.0.ffn_up.bias", vec![QFF], vec![0.0; QFF]),
+            (
+                "blk.0.ffn_down.weight",
+                vec![QFF, QE],
+                f32_vals(QFF * QE, 6),
+            ),
+            ("blk.0.ffn_down.bias", vec![QE], vec![0.0; QE]),
+            ("output_norm.weight", vec![QE], vec![1.0; QE]),
+            ("output_norm.bias", vec![QE], vec![0.0; QE]),
+        ];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&8u64.to_le_bytes());
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&META_STRING.to_le_bytes());
+        push_str(&mut buf, "gpt2");
+        for (k, v) in [
+            ("gpt2.embedding_length", QE as u32),
+            ("gpt2.attention.head_count", QH),
+            ("gpt2.feed_forward_length", QFF as u32),
+            ("gpt2.block_count", 1u32),
+            ("gpt2.context_length", QP as u32),
+        ] {
+            push_str(&mut buf, k);
+            buf.extend_from_slice(&META_U32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        push_str(&mut buf, "tokenizer.ggml.tokens");
+        buf.extend_from_slice(&META_ARRAY.to_le_bytes());
+        buf.extend_from_slice(&META_STRING.to_le_bytes());
+        buf.extend_from_slice(&(QV as u64).to_le_bytes());
+        for tok in ["a", "b", "c", "d", "e", "f", "g", "</s>"] {
+            push_str(&mut buf, tok);
+        }
+        push_str(&mut buf, "tokenizer.ggml.merges");
+        buf.extend_from_slice(&META_ARRAY.to_le_bytes());
+        buf.extend_from_slice(&META_STRING.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut buf, "a b");
+        let mut data_section = Vec::new();
+        for (name, dims, vals) in &specs {
+            let off = data_section.len();
+            for &v in vals {
+                data_section.extend_from_slice(&v.to_le_bytes());
+            }
+            let pad = (32 - data_section.len() % 32) % 32;
+            data_section.resize(data_section.len() + pad, 0);
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&(d as u64).to_le_bytes());
+            }
+            buf.extend_from_slice(&GGML_TYPE_F32.to_le_bytes());
+            buf.extend_from_slice(&(off as u64).to_le_bytes());
+        }
+        let pad = (32 - buf.len() % 32) % 32;
+        buf.resize(buf.len() + pad, 0);
+        buf.extend_from_slice(&data_section);
+
+        let (model, vocab, merges) = Model::load_gguf_bytes(&buf).unwrap();
+        let swz_path = std::env::temp_dir().join(format!(
+            "sweet-zenz-q8-parity-test-{}.swz",
+            std::process::id()
+        ));
+        model.pack_q8_0(&vocab, &merges, &swz_path).unwrap();
+        let (packed, _, _) = Model::load_packed(&swz_path, None).unwrap();
+        let _ = std::fs::remove_file(&swz_path);
+
+        for t in [1usize, 2, 3, 5, 6, 7, 15] {
+            let tokens: Vec<u32> = (0..t).map(|i| (i % QV) as u32).collect();
+            let mut ref_cache = model.new_cache();
+            let ref_logits = model.forward(&tokens, &mut ref_cache, false);
+            let mut q_cache = packed.new_cache();
+            let q_logits = packed.forward(&tokens, &mut q_cache, false);
+            for (a, b) in ref_logits.iter().zip(&q_logits) {
+                assert!(
+                    (a - b).abs() < 0.05,
+                    "q8_0 forward mismatch (t={t}): {a} vs {b}"
+                );
+            }
+            let mut all_cache = packed.new_cache();
+            let all_logits = packed.forward(&tokens, &mut all_cache, true);
+            for (a, b) in all_logits[(t - 1) * QV..].iter().zip(&q_logits) {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "q8_0 want_all vs want_last mismatch (t={t}): {a} vs {b}"
+                );
+            }
+            if t >= 3 {
+                let mut split_cache = packed.new_cache();
+                let _ = packed.forward(&tokens[..2], &mut split_cache, false);
+                let tail_logits = packed.forward(&tokens[2..], &mut split_cache, false);
+                for (a, b) in tail_logits.iter().zip(&q_logits) {
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "q8_0 kv-prefix mismatch (t={t}): {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn uses_untied_output_weight_for_lm_head() {
         let mut specs = base_tensors();
         let out: Vec<f32> = (0..V * E).map(|i| i as f32).collect();

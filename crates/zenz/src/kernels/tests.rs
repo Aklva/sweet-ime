@@ -278,6 +278,82 @@ fn check_tiled_projection(m: usize, shift: bool) {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tiled_projection_matches_separate_for_q8_0_and_iq4xs() {
+    if !has_avx2_fma() {
+        return;
+    }
+    let (k, n) = (256, 96);
+    let q80 =
+        WeightMatrix::Q8_0(Q8_0Matrix::from_f32_row_major(&test_matrix(1, k, n).1, k, n).unwrap());
+    let mut raw_iq4 = vec![0u8; n * IQ4_XS_BLOCK_BYTES];
+    for j in 0..n {
+        let off = j * IQ4_XS_BLOCK_BYTES;
+        raw_iq4[off..off + 2]
+            .copy_from_slice(&crate::kernels::quantized::f32_to_f16(0.02).to_le_bytes());
+        for ib in 0..8 {
+            let ls = ((j * 7 + ib * 5) % 63) as u8;
+            raw_iq4[off + 4 + ib / 2] |= (ls & 0x0f) << (4 * (ib % 2));
+            let sh = u16::from_le_bytes([raw_iq4[off + 2], raw_iq4[off + 3]])
+                | (u16::from((ls >> 4) & 3) << (2 * ib));
+            raw_iq4[off + 2..off + 4].copy_from_slice(&sh.to_le_bytes());
+            for t in 0..16 {
+                let lo = ((j + ib + t) * 3) & 0x0f;
+                let hi = ((j * 5 + ib + t * 7) + 1) & 0x0f;
+                raw_iq4[off + 8 + ib * 16 + t] = (lo | (hi << 4)) as u8;
+            }
+        }
+    }
+    let iq4 = WeightMatrix::Iq4Xs(Iq4XsMatrix::from_owned(k, n, Arc::from(raw_iq4)).unwrap());
+
+    for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 15] {
+        let (x, _, b) = test_matrix(m, k, n);
+        let mut a = QuantizedRows::default();
+        a.quantize(&x, m, k);
+        for (label, w) in [("q8_0", &q80), ("iq4xs", &iq4)] {
+            let p = Product {
+                act: &a,
+                w,
+                bias: Some(&b),
+                rows: m,
+                accumulate: false,
+            };
+            let mut fp = vec![0.0; m * n];
+            let mut other = fp.clone();
+            let mut q = vec![0i8; m * n];
+            let mut scales = vec![0.0; m * n / GROUP];
+            let mut q2 = q.clone();
+            let mut s2 = scales.clone();
+            let counter = std::sync::atomic::AtomicUsize::new(0);
+            unsafe {
+                assert!(project_gelu_tiles(
+                    p,
+                    fp.as_mut_ptr(),
+                    q.as_mut_ptr(),
+                    scales.as_mut_ptr(),
+                    false,
+                    &counter
+                ));
+                matmul_weight_prequantized(&a, w, Some(&b), &mut other, m, false);
+                quantize_gelu_team(
+                    other.as_mut_ptr(),
+                    n,
+                    n,
+                    n / GROUP,
+                    q2.as_mut_ptr(),
+                    s2.as_mut_ptr(),
+                    0,
+                    m,
+                    false,
+                );
+            }
+            assert_eq!(q, q2, "{label} tiled q mismatch (m={m})");
+            assert_eq!(scales, s2, "{label} tiled scales mismatch (m={m})");
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn gelu_worker_splits_match_individual_rows() {
     for (active, k) in [(1, GROUP), (1, 3072), (5, 3 * GROUP), (5, 77)] {
         let groups = k.div_ceil(GROUP);
