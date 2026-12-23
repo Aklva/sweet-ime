@@ -459,7 +459,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         if: needs.changes.outputs.linux == 'true'
 
       - name: Enable the public Cachix cache
@@ -1051,7 +1051,7 @@ jobs:
           bash scripts/build-linux-repos.sh "${args[@]}"
 
       - name: Upload GitHub Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
 

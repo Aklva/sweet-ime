@@ -81,11 +81,17 @@ pub(crate) fn check_server_image(stream: &Stream, expected: &Path) -> Result<(),
 
 #[cfg(windows)]
 fn same_path(a: &Path, b: &Path) -> bool {
-    let clean = |p: &Path| {
-        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let text = resolved.to_string_lossy().replace('/', "\\");
+    let normalize = |text: String| {
+        let text = text.replace('/', "\\");
         let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
         text.to_ascii_lowercase()
+    };
+    if normalize(a.to_string_lossy().into_owned()) == normalize(b.to_string_lossy().into_owned()) {
+        return true;
+    }
+    let clean = |p: &Path| {
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        normalize(resolved.to_string_lossy().into_owned())
     };
     clean(a) == clean(b)
 }
@@ -207,9 +213,15 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 #[cfg(windows)]
 fn current_process_session_id() -> io::Result<u32> {
+    use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenSessionId};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    static SESSION_ID: OnceLock<u32> = OnceLock::new();
+    if let Some(&session) = SESSION_ID.get() {
+        return Ok(session);
+    }
 
     let mut token = std::ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -230,12 +242,13 @@ fn current_process_session_id() -> io::Result<u32> {
     if ok == 0 {
         Err(io::Error::last_os_error())
     } else {
+        let _ = SESSION_ID.set(session);
         Ok(session)
     }
 }
 
 #[cfg(windows)]
-fn token_user_buffer(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Vec<u8>> {
+fn token_user_buffer(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Box<[u8]>> {
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser};
 
     let mut needed = 0u32;
@@ -245,7 +258,9 @@ fn token_user_buffer(token: windows_sys::Win32::Foundation::HANDLE) -> io::Resul
     if needed == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut buffer = vec![0u8; needed as usize];
+    // Allocate the boxed slice before filling it so the self-referential
+    // `TOKEN_USER.User.Sid` pointer inside the buffer never moves.
+    let mut buffer = vec![0u8; needed as usize].into_boxed_slice();
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -262,6 +277,28 @@ fn token_user_buffer(token: windows_sys::Win32::Foundation::HANDLE) -> io::Resul
 }
 
 #[cfg(windows)]
+fn current_process_user_buffer() -> io::Result<&'static [u8]> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    static USER_BUF: OnceLock<Box<[u8]>> = OnceLock::new();
+    if let Some(buf) = USER_BUF.get() {
+        return Ok(buf);
+    }
+
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let buffer = token_user_buffer(token);
+    unsafe { CloseHandle(token) };
+    let buffer = buffer?;
+    Ok(USER_BUF.get_or_init(|| buffer))
+}
+
+#[cfg(windows)]
 pub(crate) fn authenticate_windows_pipe_peer(
     pipe: std::os::windows::io::RawHandle,
 ) -> io::Result<PeerAuth> {
@@ -270,9 +307,7 @@ pub(crate) fn authenticate_windows_pipe_peer(
         EqualSid, GetTokenInformation, RevertToSelf, TOKEN_QUERY, TOKEN_USER, TokenIsAppContainer,
     };
     use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
@@ -294,12 +329,7 @@ pub(crate) fn authenticate_windows_pipe_peer(
         }
     }
 
-    let mut self_token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut self_token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let self_token = HandleGuard(self_token);
-    let our_user = token_user_buffer(self_token.0)?;
+    let our_user = current_process_user_buffer()?;
 
     if unsafe { ImpersonateNamedPipeClient(pipe as HANDLE) } == 0 {
         return Err(io::Error::last_os_error());
@@ -349,18 +379,17 @@ pub(crate) fn authenticate_windows_pipe_peer(
 
 #[cfg(windows)]
 pub(crate) fn current_user_sid() -> io::Result<String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::Security::TOKEN_USER;
 
-    let mut token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
+    static USER_SID: OnceLock<String> = OnceLock::new();
+    if let Some(sid) = USER_SID.get() {
+        return Ok(sid.clone());
     }
-    let buffer = token_user_buffer(token);
-    unsafe { CloseHandle(token) };
-    let buffer = buffer?;
+
+    let buffer = current_process_user_buffer()?;
     let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
     let mut sid_string = std::ptr::null_mut();
     if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_string) } == 0 {
@@ -368,7 +397,7 @@ pub(crate) fn current_user_sid() -> io::Result<String> {
     }
     let sid = unsafe { widestring::U16CStr::from_ptr_str(sid_string) }.to_string_lossy();
     unsafe { LocalFree(sid_string as *mut _) };
-    Ok(sid)
+    Ok(USER_SID.get_or_init(|| sid).clone())
 }
 
 #[cfg(windows)]

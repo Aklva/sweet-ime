@@ -278,6 +278,82 @@ fn check_tiled_projection(m: usize, shift: bool) {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tiled_projection_matches_separate_for_q8_0_and_iq4xs() {
+    if !has_avx2_fma() {
+        return;
+    }
+    let (k, n) = (256, 96);
+    let q80 =
+        WeightMatrix::Q8_0(Q8_0Matrix::from_f32_row_major(&test_matrix(1, k, n).1, k, n).unwrap());
+    let mut raw_iq4 = vec![0u8; n * IQ4_XS_BLOCK_BYTES];
+    for j in 0..n {
+        let off = j * IQ4_XS_BLOCK_BYTES;
+        raw_iq4[off..off + 2]
+            .copy_from_slice(&crate::kernels::quantized::f32_to_f16(0.02).to_le_bytes());
+        for ib in 0..8 {
+            let ls = ((j * 7 + ib * 5) % 63) as u8;
+            raw_iq4[off + 4 + ib / 2] |= (ls & 0x0f) << (4 * (ib % 2));
+            let sh = u16::from_le_bytes([raw_iq4[off + 2], raw_iq4[off + 3]])
+                | (u16::from((ls >> 4) & 3) << (2 * ib));
+            raw_iq4[off + 2..off + 4].copy_from_slice(&sh.to_le_bytes());
+            for t in 0..16 {
+                let lo = ((j + ib + t) * 3) & 0x0f;
+                let hi = ((j * 5 + ib + t * 7) + 1) & 0x0f;
+                raw_iq4[off + 8 + ib * 16 + t] = (lo | (hi << 4)) as u8;
+            }
+        }
+    }
+    let iq4 = WeightMatrix::Iq4Xs(Iq4XsMatrix::from_owned(k, n, Arc::from(raw_iq4)).unwrap());
+
+    for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 15] {
+        let (x, _, b) = test_matrix(m, k, n);
+        let mut a = QuantizedRows::default();
+        a.quantize(&x, m, k);
+        for (label, w) in [("q8_0", &q80), ("iq4xs", &iq4)] {
+            let p = Product {
+                act: &a,
+                w,
+                bias: Some(&b),
+                rows: m,
+                accumulate: false,
+            };
+            let mut fp = vec![0.0; m * n];
+            let mut other = fp.clone();
+            let mut q = vec![0i8; m * n];
+            let mut scales = vec![0.0; m * n / GROUP];
+            let mut q2 = q.clone();
+            let mut s2 = scales.clone();
+            let counter = std::sync::atomic::AtomicUsize::new(0);
+            unsafe {
+                assert!(project_gelu_tiles(
+                    p,
+                    fp.as_mut_ptr(),
+                    q.as_mut_ptr(),
+                    scales.as_mut_ptr(),
+                    false,
+                    &counter
+                ));
+                matmul_weight_prequantized(&a, w, Some(&b), &mut other, m, false);
+                quantize_gelu_team(
+                    other.as_mut_ptr(),
+                    n,
+                    n,
+                    n / GROUP,
+                    q2.as_mut_ptr(),
+                    s2.as_mut_ptr(),
+                    0,
+                    m,
+                    false,
+                );
+            }
+            assert_eq!(q, q2, "{label} tiled q mismatch (m={m})");
+            assert_eq!(scales, s2, "{label} tiled scales mismatch (m={m})");
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn gelu_worker_splits_match_individual_rows() {
     for (active, k) in [(1, GROUP), (1, 3072), (5, 3 * GROUP), (5, 77)] {
         let groups = k.div_ceil(GROUP);
@@ -547,6 +623,82 @@ fn q8_shifted_kernels_match_generic() {
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn q8_shifted_1x32_matches_generic_and_f32_ref() {
+    if !has_avx2_fma() {
+        return;
+    }
+    for (k, n) in [
+        (32, 32),
+        (64, 33),
+        (65, 48),
+        (128, 63),
+        (768, 80),
+        (4128, 37),
+    ] {
+        let (x, w, b) = test_matrix(1, k, n);
+        let q = Q8Matrix::from_f32(&w, k, n);
+        let mut a = QuantizedRows::default();
+        a.quantize(&x, 1, k);
+        a.qmax = 63;
+        for v in &mut a.q {
+            *v /= 2;
+        }
+        for accumulate in [false, true] {
+            for use_bias in [false, true] {
+                let bias = use_bias.then_some(b.as_slice());
+                let mut expected = vec![2.25f32; n];
+                let mut actual = expected.clone();
+                unsafe {
+                    matmul_q8_generic(
+                        &Product {
+                            act: &a,
+                            w: &q,
+                            bias,
+                            rows: 1,
+                            accumulate,
+                        },
+                        expected.as_mut_ptr(),
+                        0..q.n_blocks,
+                    );
+                }
+                for v in &mut a.q {
+                    *v = v.wrapping_add(64);
+                }
+                a.shifted = true;
+                unsafe {
+                    matmul_q8_avx2(
+                        &Product {
+                            act: &a,
+                            w: &q,
+                            bias,
+                            rows: 1,
+                            accumulate,
+                        },
+                        actual.as_mut_ptr(),
+                        0..q.n_blocks,
+                    );
+                }
+                a.shifted = false;
+                for v in &mut a.q {
+                    *v = v.wrapping_sub(64);
+                }
+                for idx in 0..n {
+                    let diff = (actual[idx] - expected[idx]).abs();
+                    let tol = 1e-4 * (1.0 + expected[idx].abs());
+                    assert!(
+                        diff <= tol,
+                        "1x32 k={k} n={n} acc={accumulate} bias={use_bias} idx={idx}: got {} vs want {}",
+                        actual[idx],
+                        expected[idx]
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn q8_matmul_stays_close_to_the_float_product() {
     for (m, k, n) in SHAPES {
@@ -687,4 +839,141 @@ fn drop_prefix_rows_matches_tail_quantization() {
     for r in 0..tail.rows {
         assert_eq!(full.row(r), tail.row(r), "row {r}");
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn argmax_with_max_preserves_ties_and_edges() {
+    for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 6000] {
+        let mut data: Vec<f32> = (0..len).map(|i| -10.0 + (i % 19) as f32).collect();
+        let expected = |s: &[f32]| -> (usize, f32) {
+            let Some(&first) = s.first() else {
+                return (0, f32::NEG_INFINITY);
+            };
+            let mut best = 0;
+            let mut best_val = first;
+            for (i, &v) in s.iter().enumerate().skip(1) {
+                if v > best_val {
+                    best = i;
+                    best_val = v;
+                }
+            }
+            (best, best_val)
+        };
+        assert_eq!(argmax_with_max_f32(&data), expected(&data), "len={len}");
+        if len >= 20 {
+            // Tie across low/high lanes and across 16-element boundaries.
+            data[3] = 99.0;
+            data[11] = 99.0;
+            data[19] = 99.0;
+            assert_eq!(argmax_with_max_f32(&data), (3, 99.0), "tie len={len}");
+            data.fill(f32::NEG_INFINITY);
+            assert_eq!(
+                argmax_with_max_f32(&data),
+                (0, f32::NEG_INFINITY),
+                "neginf len={len}"
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn attention_head64_matches_scalar_reference() {
+    if !has_avx2_fma() {
+        return;
+    }
+    let (nh, past, batch) = (4usize, 13usize, 7usize);
+    let e = nh * 64;
+    let qkv: Vec<f32> = (0..batch * 3 * e)
+        .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let kc: Vec<f32> = (0..past * e)
+        .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.05)
+        .collect();
+    let vc: Vec<f32> = (0..past * e)
+        .map(|i| ((i * 11 % 19) as f32 - 9.0) * 0.05)
+        .collect();
+    let att = Attention {
+        qkv: &qkv,
+        kc: &kc,
+        vc: &vc,
+        past,
+        e,
+        nh,
+        n_kv_head: nh,
+        hd: 64,
+        scale: 0.125,
+    };
+    let anc: Vec<usize> = (0..batch).collect();
+    let mut scores_ref = vec![0.0f32; past + batch];
+    let mut scores_simd = vec![0.0f32; past + batch];
+    let mut out_ref = vec![0.0f32; e];
+    let mut out_simd = vec![0.0f32; e];
+    let mut out_q_row = vec![0i8; e];
+    let mut out_s_row = vec![0.0f32; e / GROUP];
+    // Reference scalar attention (same math as attention_row_gqa_f32).
+    for hh in 0..nh {
+        let off = hh * 64;
+        let q = &qkv[(batch - 1) * 3 * e + off..][..64];
+        let mut mx = f32::NEG_INFINITY;
+        for j in 0..past {
+            let s = dot_f32(q, &kc[j * e + off..][..64]) * 0.125;
+            scores_ref[j] = s;
+            mx = mx.max(s);
+        }
+        for (t, &a) in anc.iter().enumerate() {
+            let s = dot_f32(q, &qkv[a * 3 * e + e + off..][..64]) * 0.125;
+            scores_ref[past + t] = s;
+            mx = mx.max(s);
+        }
+        let mut sum = 0.0;
+        for s in &mut scores_ref {
+            *s = (*s - mx).exp();
+            sum += *s;
+        }
+        let inv = sum.recip();
+        for d in 0..64 {
+            let mut acc = 0.0;
+            for j in 0..past {
+                acc += scores_ref[j] * vc[j * e + off + d];
+            }
+            for (t, &a) in anc.iter().enumerate() {
+                acc += scores_ref[past + t] * qkv[a * 3 * e + 2 * e + off + d];
+            }
+            out_ref[off + d] = acc * inv;
+        }
+    }
+    att.row(batch - 1, &anc, &mut out_simd, &mut scores_simd);
+    for (i, (&g, &w)) in out_simd.iter().zip(&out_ref).enumerate() {
+        assert!((g - w).abs() < 1e-5, "idx {i}: got={g} want={w}");
+    }
+    let mut out_q_row_b = vec![0i8; e];
+    let mut out_s_row_b = vec![0.0f32; e / GROUP];
+    unsafe {
+        att.row_quantized(
+            batch - 1,
+            &anc,
+            &mut scores_simd,
+            out_q_row.as_mut_ptr(),
+            out_s_row.as_mut_ptr(),
+            0,
+            e,
+            e / GROUP,
+            true,
+        );
+        att.row_quantized(
+            batch - 1,
+            &anc,
+            &mut scores_simd,
+            out_q_row_b.as_mut_ptr(),
+            out_s_row_b.as_mut_ptr(),
+            0,
+            e,
+            e / GROUP,
+            true,
+        );
+    }
+    assert_eq!(out_q_row, out_q_row_b);
+    assert_eq!(out_s_row, out_s_row_b);
 }

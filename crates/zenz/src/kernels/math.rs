@@ -948,50 +948,64 @@ unsafe fn argmax_with_max_avx2(logits: &[f32]) -> (usize, f32) {
     let len = logits.len();
     let ptr = logits.as_ptr();
     unsafe {
-        let mut vmax0 = _mm256_set1_ps(f32::NEG_INFINITY);
-        let mut vmax1 = _mm256_set1_ps(f32::NEG_INFINITY);
+        let mut best = 0usize;
+        let mut best_val = *ptr;
         let mut i = 0usize;
-        while i + 16 <= len {
-            vmax0 = _mm256_max_ps(vmax0, _mm256_loadu_ps(ptr.add(i)));
-            vmax1 = _mm256_max_ps(vmax1, _mm256_loadu_ps(ptr.add(i + 8)));
-            i += 16;
+        if len >= 16 {
+            let base = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            let step8 = _mm256_set1_epi32(8);
+            let step16 = _mm256_set1_epi32(16);
+            let mut cur0 = base;
+            let mut cur1 = _mm256_add_epi32(base, step8);
+            let mut vmax0 = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut vmax1 = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut vidx0 = cur0;
+            let mut vidx1 = cur1;
+            while i + 16 <= len {
+                let v0 = _mm256_loadu_ps(ptr.add(i));
+                let gt0 = _mm256_cmp_ps::<_CMP_GT_OQ>(v0, vmax0);
+                vmax0 = _mm256_blendv_ps(vmax0, v0, gt0);
+                vidx0 = _mm256_blendv_epi8(vidx0, cur0, _mm256_castps_si256(gt0));
+                let v1 = _mm256_loadu_ps(ptr.add(i + 8));
+                let gt1 = _mm256_cmp_ps::<_CMP_GT_OQ>(v1, vmax1);
+                vmax1 = _mm256_blendv_ps(vmax1, v1, gt1);
+                vidx1 = _mm256_blendv_epi8(vidx1, cur1, _mm256_castps_si256(gt1));
+                cur0 = _mm256_add_epi32(cur0, step16);
+                cur1 = _mm256_add_epi32(cur1, step16);
+                i += 16;
+            }
+            if i + 8 <= len {
+                let v0 = _mm256_loadu_ps(ptr.add(i));
+                let gt0 = _mm256_cmp_ps::<_CMP_GT_OQ>(v0, vmax0);
+                vmax0 = _mm256_blendv_ps(vmax0, v0, gt0);
+                vidx0 = _mm256_blendv_epi8(vidx0, cur0, _mm256_castps_si256(gt0));
+                i += 8;
+            }
+            let mut vals = [0.0f32; 16];
+            let mut idxs = [0i32; 16];
+            _mm256_storeu_ps(vals.as_mut_ptr(), vmax0);
+            _mm256_storeu_ps(vals.as_mut_ptr().add(8), vmax1);
+            _mm256_storeu_si256(idxs.as_mut_ptr().cast(), vidx0);
+            _mm256_storeu_si256(idxs.as_mut_ptr().add(8).cast(), vidx1);
+            for (&v, &idx) in vals.iter().zip(&idxs) {
+                let u = idx as usize;
+                if v > best_val || (v == best_val && u < best) {
+                    best_val = v;
+                    best = u;
+                }
+            }
+        } else {
+            i = 1;
         }
-        vmax0 = _mm256_max_ps(vmax0, vmax1);
-        while i + 8 <= len {
-            vmax0 = _mm256_max_ps(vmax0, _mm256_loadu_ps(ptr.add(i)));
-            i += 8;
-        }
-        let hi = _mm256_extractf128_ps(vmax0, 1);
-        let lo = _mm256_castps256_ps128(vmax0);
-        let m128 = _mm_max_ps(lo, hi);
-        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-        let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
-        let mut mx = _mm_cvtss_f32(m32);
         while i < len {
             let v = *ptr.add(i);
-            if v > mx {
-                mx = v;
+            if v > best_val {
+                best_val = v;
+                best = i;
             }
             i += 1;
         }
-        // Locate the first index matching `mx` with SIMD equality.
-        let vmx = _mm256_set1_ps(mx);
-        let mut j = 0usize;
-        while j + 8 <= len {
-            let eq = _mm256_cmp_ps::<_CMP_EQ_OQ>(_mm256_loadu_ps(ptr.add(j)), vmx);
-            let mask = _mm256_movemask_ps(eq);
-            if mask != 0 {
-                return (j + mask.trailing_zeros() as usize, mx);
-            }
-            j += 8;
-        }
-        while j < len {
-            if *ptr.add(j) == mx {
-                return (j, mx);
-            }
-            j += 1;
-        }
-        (0, *ptr)
+        (best, best_val)
     }
 }
 
@@ -1167,13 +1181,17 @@ unsafe fn log_normalizer_avx2(logits: &[f32]) -> (f32, f32) {
     let mut i = 0;
     let mut vmax0 = _mm256_set1_ps(f32::NEG_INFINITY);
     let mut vmax1 = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut vmax2 = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut vmax3 = _mm256_set1_ps(f32::NEG_INFINITY);
     unsafe {
-        while i + 16 <= len {
+        while i + 32 <= len {
             vmax0 = _mm256_max_ps(vmax0, _mm256_loadu_ps(ptr.add(i)));
             vmax1 = _mm256_max_ps(vmax1, _mm256_loadu_ps(ptr.add(i + 8)));
-            i += 16;
+            vmax2 = _mm256_max_ps(vmax2, _mm256_loadu_ps(ptr.add(i + 16)));
+            vmax3 = _mm256_max_ps(vmax3, _mm256_loadu_ps(ptr.add(i + 24)));
+            i += 32;
         }
-        vmax0 = _mm256_max_ps(vmax0, vmax1);
+        vmax0 = _mm256_max_ps(_mm256_max_ps(vmax0, vmax1), _mm256_max_ps(vmax2, vmax3));
         while i + 8 <= len {
             vmax0 = _mm256_max_ps(vmax0, _mm256_loadu_ps(ptr.add(i)));
             i += 8;

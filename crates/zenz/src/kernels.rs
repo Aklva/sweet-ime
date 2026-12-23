@@ -947,38 +947,129 @@ pub(crate) unsafe fn project_gelu_tiles(
     counter: &std::sync::atomic::AtomicUsize,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let WeightMatrix::Q8(w) = p.w else {
-        return false;
-    };
-    if !has_avx2_fma() || !w.n.is_multiple_of(GROUP) {
+    if !has_avx2_fma() {
         return false;
     }
-    let groups = w.n / GROUP;
-    let product = p.with(w);
+    let n = p.w.n();
+    if !n.is_multiple_of(GROUP) || p.act.k_pad != p.w.k() || p.rows > p.act.rows {
+        return false;
+    }
+    let groups = n / GROUP;
     // Larger batches amortize a claim with a single group. Keeping both
     // strips on one worker avoids a team barrier before GELU at every layer.
     let step = if p.rows > 3 { 1 } else { 2 };
-    loop {
-        let first = counter.fetch_add(step, Relaxed);
-        if first >= groups {
-            break;
-        }
-        let end = (first + step).min(groups);
-        let len = (end - first) * GROUP;
-        // Two 16-column blocks per quantization group. Each claim owns
-        // these columns for every row of all three buffers.
-        unsafe {
-            matmul_q8_blocks(&product, fp, first * 2..end * 2);
-            for row in 0..p.rows {
-                let g = row * groups + first;
-                let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
-                let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
-                let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
-                quantize_gelu_group_range_avx2(src, len, dst, scales, 0, end - first, shift);
+    match p.w {
+        WeightMatrix::Q8(w) => {
+            let product = p.with(w);
+            loop {
+                let first = counter.fetch_add(step, Relaxed);
+                if first >= groups {
+                    break;
+                }
+                let end = (first + step).min(groups);
+                let len = (end - first) * GROUP;
+                // Two 16-column blocks per quantization group. Each claim owns
+                // these columns for every row of all three buffers.
+                unsafe {
+                    matmul_q8_blocks(&product, fp, first * 2..end * 2);
+                    for row in 0..p.rows {
+                        let g = row * groups + first;
+                        let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
+                        let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
+                        let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
+                        quantize_gelu_group_range_avx2(
+                            src,
+                            len,
+                            dst,
+                            scales,
+                            0,
+                            end - first,
+                            shift,
+                        );
+                    }
+                }
             }
+            true
+        }
+        WeightMatrix::Q8_0(w) => {
+            let product = p.with(w);
+            let q_step = 4;
+            quantized::with_scales_t(p.act, p.rows, |scales_t, m_pad| {
+                loop {
+                    let first = counter.fetch_add(q_step, Relaxed);
+                    if first >= groups {
+                        break;
+                    }
+                    let end = (first + q_step).min(groups);
+                    let len = (end - first) * GROUP;
+                    unsafe {
+                        quantized::matmul_q8_0_cols_single(
+                            &product,
+                            scales_t,
+                            m_pad,
+                            fp,
+                            first * GROUP..end * GROUP,
+                        );
+                        for row in 0..p.rows {
+                            let g = row * groups + first;
+                            let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
+                            let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
+                            let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
+                            quantize_gelu_group_range_avx2(
+                                src,
+                                len,
+                                dst,
+                                scales,
+                                0,
+                                end - first,
+                                shift,
+                            );
+                        }
+                    }
+                }
+            });
+            true
+        }
+        WeightMatrix::Iq4Xs(w) => {
+            let product = p.with(w);
+            let q_step = 4;
+            quantized::with_scales_t(p.act, p.rows, |scales_t, m_pad| {
+                loop {
+                    let first = counter.fetch_add(q_step, Relaxed);
+                    if first >= groups {
+                        break;
+                    }
+                    let end = (first + q_step).min(groups);
+                    let len = (end - first) * GROUP;
+                    unsafe {
+                        quantized::matmul_iq4xs_cols_single(
+                            &product,
+                            scales_t,
+                            m_pad,
+                            fp,
+                            first * GROUP..end * GROUP,
+                        );
+                        for row in 0..p.rows {
+                            let g = row * groups + first;
+                            let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
+                            let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
+                            let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
+                            quantize_gelu_group_range_avx2(
+                                src,
+                                len,
+                                dst,
+                                scales,
+                                0,
+                                end - first,
+                                shift,
+                            );
+                        }
+                    }
+                }
+            });
+            true
         }
     }
-    true
 }
 
 /// Fused GELU + per-group INT8 quantization parallelized across `(row, group)`

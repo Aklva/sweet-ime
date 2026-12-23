@@ -468,21 +468,57 @@ fn fill_scales_t(act: &QuantizedRows, m: usize, out: &mut [f32], m_pad: usize) {
     }
 }
 
-fn with_scales_t<R>(act: &QuantizedRows, m: usize, f: impl FnOnce(&[f32], usize) -> R) -> R {
-    if m < 4 {
+pub(super) fn with_scales_t<R>(
+    act: &QuantizedRows,
+    m: usize,
+    f: impl FnOnce(&[f32], usize) -> R,
+) -> R {
+    let bulk = m & !3;
+    if bulk == 0 {
         return f(&[], 0);
     }
-    let m_pad = m.div_ceil(8) * 8;
-    let len = act.groups * m_pad;
+    let m_pad = bulk.div_ceil(8) * 8;
+    let groups = act.groups;
+    let len = groups * m_pad;
     if len <= SCALES_T_STACK {
-        let mut stack = [0.0f32; SCALES_T_STACK];
-        fill_scales_t(act, m, &mut stack[..len], m_pad);
-        f(&stack[..len], m_pad)
+        let mut stack = [std::mem::MaybeUninit::<f32>::uninit(); SCALES_T_STACK];
+        for g in 0..groups {
+            let base = g * m_pad;
+            for i in 0..bulk {
+                stack[base + i].write(act.scales[i * groups + g]);
+            }
+            for i in bulk..m_pad {
+                stack[base + i].write(0.0);
+            }
+        }
+        // SAFETY: every element in `0..len` was initialized above.
+        let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<f32>(), len) };
+        f(slice, m_pad)
     } else {
         let mut heap = vec![0.0f32; len];
-        fill_scales_t(act, m, &mut heap, m_pad);
+        fill_scales_t(act, bulk, &mut heap, m_pad);
         f(&heap, m_pad)
     }
+}
+
+pub(super) unsafe fn matmul_iq4xs_cols_single(
+    p: &Product<Iq4XsMatrix>,
+    scales_t: &[f32],
+    m_pad: usize,
+    y: *mut f32,
+    cols: Range<usize>,
+) {
+    unsafe { matmul_iq4xs_dispatch(p, scales_t, m_pad, y, cols) };
+}
+
+pub(super) unsafe fn matmul_q8_0_cols_single(
+    p: &Product<Q8_0Matrix>,
+    scales_t: &[f32],
+    m_pad: usize,
+    y: *mut f32,
+    cols: Range<usize>,
+) {
+    unsafe { matmul_q8_0_dispatch(p, scales_t, m_pad, y, cols) };
 }
 
 /// Runs `run_chunk` over the columns `cols` of `p`'s output (`k` x `n`
@@ -1267,10 +1303,10 @@ mod x86_simd {
             }
         }
 
-        // Tail rows (1..3, including m == 1): process 8 columns at once!
-        for i in bulk_rows..m {
-            let (xq, xs) = a.row(i);
-            let xq_ptr = xq.as_ptr();
+        // Tail rows (1..3, including m == 1): single-pass 8-column vectorized
+        // kernel sharing `d8`, `ls`, and L1d-hot weight blocks across all tail rows.
+        let rem = m - bulk_rows;
+        if rem > 0 {
             let mut j = c0;
             while j + 8 <= c1 {
                 let cp0 = unsafe { raw.as_ptr().add(j * row_bytes) };
@@ -1281,7 +1317,20 @@ mod x86_simd {
                 let cp5 = unsafe { cp4.add(row_bytes) };
                 let cp6 = unsafe { cp5.add(row_bytes) };
                 let cp7 = unsafe { cp6.add(row_bytes) };
-                let mut acc = _mm256_setzero_ps();
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                let mut acc2 = _mm256_setzero_ps();
+                let (xq0, xs0) = a.row(bulk_rows);
+                let (xq1, xs1) = if rem >= 2 {
+                    a.row(bulk_rows + 1)
+                } else {
+                    (xq0, xs0)
+                };
+                let (xq2, xs2) = if rem >= 3 {
+                    a.row(bulk_rows + 2)
+                } else {
+                    (xq0, xs0)
+                };
 
                 for b in 0..k_blocks {
                     let boff = b * IQ4_XS_BLOCK_BYTES;
@@ -1305,48 +1354,91 @@ mod x86_simd {
 
                     for ib in 0..8 {
                         let g = b * 8 + ib;
-                        let xv =
-                            unsafe { _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i) };
                         let sl_off = 4 + ib / 2;
                         let sl_sh = 4 * (ib % 2);
                         let sh_sh = 2 * ib;
                         let qoff = 8 + ib * 16;
 
-                        macro_rules! col_p16 {
-                            ($blk:expr, $sh:expr) => {{
-                                let wv =
-                                    unpack_iq4xs_subblock(unsafe { $blk.add(qoff) }, lut, mask_0f);
-                                let ls = i32::from((unsafe { *$blk.add(sl_off) } >> sl_sh) & 0x0f)
-                                    | (i32::from(($sh >> sh_sh) & 3) << 4);
-                                (
-                                    _mm256_maddubs_epi16(
-                                        _mm256_abs_epi8(wv),
-                                        _mm256_sign_epi8(xv, wv),
-                                    ),
-                                    ls - 32,
-                                )
+                        macro_rules! col_ls {
+                            ($blk:expr, $sh:expr) => {
+                                (i32::from((unsafe { *$blk.add(sl_off) } >> sl_sh) & 0x0f)
+                                    | (i32::from(($sh >> sh_sh) & 3) << 4))
+                                    - 32
+                            };
+                        }
+                        let ls8 = _mm256_setr_epi32(
+                            col_ls!(b0, sh0),
+                            col_ls!(b1, sh1),
+                            col_ls!(b2, sh2),
+                            col_ls!(b3, sh3),
+                            col_ls!(b4, sh4),
+                            col_ls!(b5, sh5),
+                            col_ls!(b6, sh6),
+                            col_ls!(b7, sh7),
+                        );
+
+                        macro_rules! accum_row {
+                            ($acc:expr, $xq:expr, $xs:expr) => {{
+                                let xv = unsafe {
+                                    _mm256_loadu_si256($xq.as_ptr().add(g * 32) as *const __m256i)
+                                };
+                                macro_rules! col_p16 {
+                                    ($blk:expr) => {{
+                                        let wv = unpack_iq4xs_subblock(
+                                            unsafe { $blk.add(qoff) },
+                                            lut,
+                                            mask_0f,
+                                        );
+                                        _mm256_maddubs_epi16(
+                                            _mm256_abs_epi8(wv),
+                                            _mm256_sign_epi8(xv, wv),
+                                        )
+                                    }};
+                                }
+                                let h03 = reduce4_p16_half::<QMAX63>(
+                                    col_p16!(b0),
+                                    col_p16!(b1),
+                                    col_p16!(b2),
+                                    col_p16!(b3),
+                                    ones16,
+                                );
+                                let h47 = reduce4_p16_half::<QMAX63>(
+                                    col_p16!(b4),
+                                    col_p16!(b5),
+                                    col_p16!(b6),
+                                    col_p16!(b7),
+                                    ones16,
+                                );
+                                let dots = _mm256_cvtepi32_ps(_mm256_mullo_epi32(
+                                    combine8_halves(h03, h47),
+                                    ls8,
+                                ));
+                                $acc = _mm256_fmadd_ps(
+                                    dots,
+                                    _mm256_mul_ps(d8, _mm256_set1_ps($xs[g])),
+                                    $acc,
+                                );
                             }};
                         }
-                        let (p0, l0) = col_p16!(b0, sh0);
-                        let (p1, l1) = col_p16!(b1, sh1);
-                        let (p2, l2) = col_p16!(b2, sh2);
-                        let (p3, l3) = col_p16!(b3, sh3);
-                        let h03 = reduce4_p16_half::<QMAX63>(p0, p1, p2, p3, ones16);
-
-                        let (p4, l4) = col_p16!(b4, sh4);
-                        let (p5, l5) = col_p16!(b5, sh5);
-                        let (p6, l6) = col_p16!(b6, sh6);
-                        let (p7, l7) = col_p16!(b7, sh7);
-                        let h47 = reduce4_p16_half::<QMAX63>(p4, p5, p6, p7, ones16);
-
-                        let ls8 = _mm256_setr_epi32(l0, l1, l2, l3, l4, l5, l6, l7);
-                        let dots =
-                            _mm256_cvtepi32_ps(_mm256_mullo_epi32(combine8_halves(h03, h47), ls8));
-                        let sx = _mm256_set1_ps(xs[g]);
-                        acc = _mm256_fmadd_ps(dots, _mm256_mul_ps(d8, sx), acc);
+                        if rem == 1 {
+                            accum_row!(acc0, xq0, xs0);
+                        } else if rem == 2 {
+                            accum_row!(acc0, xq0, xs0);
+                            accum_row!(acc1, xq1, xs1);
+                        } else {
+                            accum_row!(acc0, xq0, xs0);
+                            accum_row!(acc1, xq1, xs1);
+                            accum_row!(acc2, xq2, xs2);
+                        }
                     }
                 }
-                store_8_cols(acc, bp, y, i, j, n, accumulate);
+                store_8_cols(acc0, bp, y, bulk_rows, j, n, accumulate);
+                if rem >= 2 {
+                    store_8_cols(acc1, bp, y, bulk_rows + 1, j, n, accumulate);
+                }
+                if rem >= 3 {
+                    store_8_cols(acc2, bp, y, bulk_rows + 2, j, n, accumulate);
+                }
                 j += 8;
             }
             while j < c1 {
@@ -1356,7 +1448,20 @@ mod x86_simd {
                 } else {
                     unsafe { *bp.add(j) }
                 };
-                let mut acc = _mm256_setzero_ps();
+                let (xq0, xs0) = a.row(bulk_rows);
+                let (xq1, xs1) = if rem >= 2 {
+                    a.row(bulk_rows + 1)
+                } else {
+                    (xq0, xs0)
+                };
+                let (xq2, xs2) = if rem >= 3 {
+                    a.row(bulk_rows + 2)
+                } else {
+                    (xq0, xs0)
+                };
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                let mut acc2 = _mm256_setzero_ps();
                 for b in 0..k_blocks {
                     let blk = unsafe { col_ptr.add(b * IQ4_XS_BLOCK_BYTES) };
                     let d = f16_scalar(blk);
@@ -1365,23 +1470,57 @@ mod x86_simd {
                         let sl_byte = unsafe { *blk.add(4 + ib / 2) };
                         let ls = i32::from((sl_byte >> (4 * (ib % 2))) & 0x0f)
                             | (i32::from((sh >> (2 * ib)) & 3) << 4);
+                        let dl = d * (ls - 32) as f32;
                         let g = b * 8 + ib;
                         let wv =
                             unpack_iq4xs_subblock(unsafe { blk.add(8 + ib * 16) }, lut, mask_0f);
-                        let xv =
-                            unsafe { _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i) };
-                        let p = _mm256_madd_epi16(
-                            _mm256_maddubs_epi16(_mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv)),
-                            ones16,
+                        let wa = _mm256_abs_epi8(wv);
+                        macro_rules! accum_s {
+                            ($acc:expr, $xq:expr, $xs:expr) => {{
+                                let xv = unsafe {
+                                    _mm256_loadu_si256($xq.as_ptr().add(g * 32) as *const __m256i)
+                                };
+                                let p = _mm256_madd_epi16(
+                                    _mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)),
+                                    ones16,
+                                );
+                                $acc = _mm256_fmadd_ps(
+                                    _mm256_cvtepi32_ps(p),
+                                    _mm256_set1_ps(dl * $xs[g]),
+                                    $acc,
+                                );
+                            }};
+                        }
+                        accum_s!(acc0, xq0, xs0);
+                        if rem >= 2 {
+                            accum_s!(acc1, xq1, xs1);
+                        }
+                        if rem >= 3 {
+                            accum_s!(acc2, xq2, xs2);
+                        }
+                    }
+                }
+                unsafe {
+                    write_out(y, bulk_rows * n + j, hsum256_ps(acc0), bval, accumulate);
+                    if rem >= 2 {
+                        write_out(
+                            y,
+                            (bulk_rows + 1) * n + j,
+                            hsum256_ps(acc1),
+                            bval,
+                            accumulate,
                         );
-                        acc = _mm256_fmadd_ps(
-                            _mm256_cvtepi32_ps(p),
-                            _mm256_set1_ps(d * (ls - 32) as f32 * xs[g]),
-                            acc,
+                    }
+                    if rem >= 3 {
+                        write_out(
+                            y,
+                            (bulk_rows + 2) * n + j,
+                            hsum256_ps(acc2),
+                            bval,
+                            accumulate,
                         );
                     }
                 }
-                unsafe { write_out(y, i * n + j, hsum256_ps(acc), bval, accumulate) };
                 j += 1;
             }
         }
@@ -1625,10 +1764,10 @@ mod x86_simd {
             }
         }
 
-        // Tail rows (1..3, including m == 1): 8 columns at once with 8-wide F16C!
-        for i in bulk_rows..m {
-            let (xq, xs) = a.row(i);
-            let xq_ptr = xq.as_ptr();
+        // Tail rows (1..3, including m == 1): single-pass 8-column vectorized
+        // kernel sharing `d8` and L1d-hot weight blocks across all tail rows.
+        let rem = m - bulk_rows;
+        if rem > 0 {
             let mut j = c0;
             while j + 8 <= c1 {
                 let cp0 = unsafe { raw.as_ptr().add(j * row_bytes) };
@@ -1639,9 +1778,22 @@ mod x86_simd {
                 let cp5 = unsafe { cp4.add(row_bytes) };
                 let cp6 = unsafe { cp5.add(row_bytes) };
                 let cp7 = unsafe { cp6.add(row_bytes) };
-                let mut acc = _mm256_setzero_ps();
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                let mut acc2 = _mm256_setzero_ps();
+                let (xq0, xs0) = a.row(bulk_rows);
+                let (xq1, xs1) = if rem >= 2 {
+                    a.row(bulk_rows + 1)
+                } else {
+                    (xq0, xs0)
+                };
+                let (xq2, xs2) = if rem >= 3 {
+                    a.row(bulk_rows + 2)
+                } else {
+                    (xq0, xs0)
+                };
 
-                for (g, &xs_val) in xs.iter().enumerate().take(k_groups) {
+                for g in 0..k_groups {
                     let boff = g * Q8_0_BLOCK_BYTES;
                     let b0 = unsafe { cp0.add(boff) };
                     let b1 = unsafe { cp1.add(boff) };
@@ -1652,33 +1804,63 @@ mod x86_simd {
                     let b6 = unsafe { cp6.add(boff) };
                     let b7 = unsafe { cp7.add(boff) };
                     let d8 = f16_x8(b0, b1, b2, b3, b4, b5, b6, b7);
-                    let xv = unsafe { _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i) };
 
-                    macro_rules! col_p16 {
-                        ($blk:expr) => {{
-                            let wv = unsafe { _mm256_loadu_si256($blk.add(2) as *const __m256i) };
-                            _mm256_maddubs_epi16(_mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv))
+                    macro_rules! accum_row {
+                        ($acc:expr, $xq:expr, $xs:expr) => {{
+                            let xv = unsafe {
+                                _mm256_loadu_si256($xq.as_ptr().add(g * 32) as *const __m256i)
+                            };
+                            macro_rules! col_p16 {
+                                ($blk:expr) => {{
+                                    let wv = unsafe {
+                                        _mm256_loadu_si256($blk.add(2) as *const __m256i)
+                                    };
+                                    _mm256_maddubs_epi16(
+                                        _mm256_abs_epi8(wv),
+                                        _mm256_sign_epi8(xv, wv),
+                                    )
+                                }};
+                            }
+                            let h03 = reduce4_p16_half::<QMAX63>(
+                                col_p16!(b0),
+                                col_p16!(b1),
+                                col_p16!(b2),
+                                col_p16!(b3),
+                                ones16,
+                            );
+                            let h47 = reduce4_p16_half::<QMAX63>(
+                                col_p16!(b4),
+                                col_p16!(b5),
+                                col_p16!(b6),
+                                col_p16!(b7),
+                                ones16,
+                            );
+                            let dots = _mm256_cvtepi32_ps(combine8_halves(h03, h47));
+                            $acc = _mm256_fmadd_ps(
+                                dots,
+                                _mm256_mul_ps(d8, _mm256_set1_ps($xs[g])),
+                                $acc,
+                            );
                         }};
                     }
-                    let h03 = reduce4_p16_half::<QMAX63>(
-                        col_p16!(b0),
-                        col_p16!(b1),
-                        col_p16!(b2),
-                        col_p16!(b3),
-                        ones16,
-                    );
-                    let h47 = reduce4_p16_half::<QMAX63>(
-                        col_p16!(b4),
-                        col_p16!(b5),
-                        col_p16!(b6),
-                        col_p16!(b7),
-                        ones16,
-                    );
-                    let dots = _mm256_cvtepi32_ps(combine8_halves(h03, h47));
-                    let sx = _mm256_set1_ps(xs_val);
-                    acc = _mm256_fmadd_ps(dots, _mm256_mul_ps(d8, sx), acc);
+                    if rem == 1 {
+                        accum_row!(acc0, xq0, xs0);
+                    } else if rem == 2 {
+                        accum_row!(acc0, xq0, xs0);
+                        accum_row!(acc1, xq1, xs1);
+                    } else {
+                        accum_row!(acc0, xq0, xs0);
+                        accum_row!(acc1, xq1, xs1);
+                        accum_row!(acc2, xq2, xs2);
+                    }
                 }
-                store_8_cols(acc, bp, y, i, j, n, accumulate);
+                store_8_cols(acc0, bp, y, bulk_rows, j, n, accumulate);
+                if rem >= 2 {
+                    store_8_cols(acc1, bp, y, bulk_rows + 1, j, n, accumulate);
+                }
+                if rem >= 3 {
+                    store_8_cols(acc2, bp, y, bulk_rows + 2, j, n, accumulate);
+                }
                 j += 8;
             }
             while j < c1 {
@@ -1688,19 +1870,70 @@ mod x86_simd {
                 } else {
                     unsafe { *bp.add(j) }
                 };
-                let mut acc = _mm256_setzero_ps();
-                for (g, &xs_val) in xs.iter().enumerate().take(k_groups) {
+                let (xq0, xs0) = a.row(bulk_rows);
+                let (xq1, xs1) = if rem >= 2 {
+                    a.row(bulk_rows + 1)
+                } else {
+                    (xq0, xs0)
+                };
+                let (xq2, xs2) = if rem >= 3 {
+                    a.row(bulk_rows + 2)
+                } else {
+                    (xq0, xs0)
+                };
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                let mut acc2 = _mm256_setzero_ps();
+                for g in 0..k_groups {
                     let blk = unsafe { col_ptr.add(g * Q8_0_BLOCK_BYTES) };
                     let d = f16_scalar(blk);
                     let wv = unsafe { _mm256_loadu_si256(blk.add(2) as *const __m256i) };
-                    let xv = unsafe { _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i) };
-                    let p = _mm256_madd_epi16(
-                        _mm256_maddubs_epi16(_mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv)),
-                        ones16,
-                    );
-                    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * xs_val), acc);
+                    let wa = _mm256_abs_epi8(wv);
+                    macro_rules! accum_s {
+                        ($acc:expr, $xq:expr, $xs:expr) => {{
+                            let xv = unsafe {
+                                _mm256_loadu_si256($xq.as_ptr().add(g * 32) as *const __m256i)
+                            };
+                            let p = _mm256_madd_epi16(
+                                _mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)),
+                                ones16,
+                            );
+                            $acc = _mm256_fmadd_ps(
+                                _mm256_cvtepi32_ps(p),
+                                _mm256_set1_ps(d * $xs[g]),
+                                $acc,
+                            );
+                        }};
+                    }
+                    accum_s!(acc0, xq0, xs0);
+                    if rem >= 2 {
+                        accum_s!(acc1, xq1, xs1);
+                    }
+                    if rem >= 3 {
+                        accum_s!(acc2, xq2, xs2);
+                    }
                 }
-                unsafe { write_out(y, i * n + j, hsum256_ps(acc), bval, accumulate) };
+                unsafe {
+                    write_out(y, bulk_rows * n + j, hsum256_ps(acc0), bval, accumulate);
+                    if rem >= 2 {
+                        write_out(
+                            y,
+                            (bulk_rows + 1) * n + j,
+                            hsum256_ps(acc1),
+                            bval,
+                            accumulate,
+                        );
+                    }
+                    if rem >= 3 {
+                        write_out(
+                            y,
+                            (bulk_rows + 2) * n + j,
+                            hsum256_ps(acc2),
+                            bval,
+                            accumulate,
+                        );
+                    }
+                }
                 j += 1;
             }
         }
@@ -1853,9 +2086,8 @@ mod x86_simd {
                     }
                 }
 
-                for i in bulk_rows..m {
-                    let (xq, xs) = a.row(i);
-                    let xq_ptr = xq.as_ptr();
+                let rem = m - bulk_rows;
+                if rem > 0 {
                     let mut j = c0;
                     while j + 8 <= c1 {
                         let cp0 = unsafe { raw.as_ptr().add(j * row_bytes) };
@@ -1866,7 +2098,20 @@ mod x86_simd {
                         let cp5 = unsafe { cp4.add(row_bytes) };
                         let cp6 = unsafe { cp5.add(row_bytes) };
                         let cp7 = unsafe { cp6.add(row_bytes) };
-                        let mut acc = _mm256_setzero_ps();
+                        let mut acc0 = _mm256_setzero_ps();
+                        let mut acc1 = _mm256_setzero_ps();
+                        let mut acc2 = _mm256_setzero_ps();
+                        let (xq0, xs0) = a.row(bulk_rows);
+                        let (xq1, xs1) = if rem >= 2 {
+                            a.row(bulk_rows + 1)
+                        } else {
+                            (xq0, xs0)
+                        };
+                        let (xq2, xs2) = if rem >= 3 {
+                            a.row(bulk_rows + 2)
+                        } else {
+                            (xq0, xs0)
+                        };
                         for b in 0..k_blocks {
                             let boff = b * IQ4_XS_BLOCK_BYTES;
                             let b0 = unsafe { cp0.add(boff) };
@@ -1888,56 +2133,90 @@ mod x86_simd {
                             let sh7 = unsafe { (b7.add(2) as *const u16).read_unaligned() };
                             for ib in 0..8 {
                                 let g = b * 8 + ib;
-                                let xv = unsafe {
-                                    _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i)
-                                };
                                 let sl_off = 4 + ib / 2;
                                 let sl_sh = 4 * (ib % 2);
                                 let sh_sh = 2 * ib;
                                 let qoff = 8 + ib * 16;
-                                macro_rules! col_dp {
-                                    ($blk:expr, $sh:expr) => {{
-                                        let wv = unpack_iq4xs_subblock(
-                                            unsafe { $blk.add(qoff) },
-                                            lut,
-                                            mask_0f,
+                                macro_rules! col_ls {
+                                    ($blk:expr, $sh:expr) => {
+                                        (i32::from((unsafe { *$blk.add(sl_off) } >> sl_sh) & 0x0f)
+                                            | (i32::from(($sh >> sh_sh) & 3) << 4))
+                                            - 32
+                                    };
+                                }
+                                let ls8 = _mm256_setr_epi32(
+                                    col_ls!(b0, sh0),
+                                    col_ls!(b1, sh1),
+                                    col_ls!(b2, sh2),
+                                    col_ls!(b3, sh3),
+                                    col_ls!(b4, sh4),
+                                    col_ls!(b5, sh5),
+                                    col_ls!(b6, sh6),
+                                    col_ls!(b7, sh7),
+                                );
+                                macro_rules! accum_row {
+                                    ($acc:expr, $xq:expr, $xs:expr) => {{
+                                        let xv = unsafe {
+                                            _mm256_loadu_si256(
+                                                $xq.as_ptr().add(g * 32) as *const __m256i
+                                            )
+                                        };
+                                        macro_rules! col_dp {
+                                            ($blk:expr) => {{
+                                                let wv = unpack_iq4xs_subblock(
+                                                    unsafe { $blk.add(qoff) },
+                                                    lut,
+                                                    mask_0f,
+                                                );
+                                                $dpbusd(
+                                                    zero,
+                                                    _mm256_abs_epi8(wv),
+                                                    _mm256_sign_epi8(xv, wv),
+                                                )
+                                            }};
+                                        }
+                                        let s03 = reduce4_i32(
+                                            col_dp!(b0),
+                                            col_dp!(b1),
+                                            col_dp!(b2),
+                                            col_dp!(b3),
                                         );
-                                        let ls = i32::from(
-                                            (unsafe { *$blk.add(sl_off) } >> sl_sh) & 0x0f,
-                                        ) | (i32::from(($sh >> sh_sh) & 3) << 4);
-                                        (
-                                            $dpbusd(
-                                                zero,
-                                                _mm256_abs_epi8(wv),
-                                                _mm256_sign_epi8(xv, wv),
-                                            ),
-                                            ls - 32,
-                                        )
+                                        let s47 = reduce4_i32(
+                                            col_dp!(b4),
+                                            col_dp!(b5),
+                                            col_dp!(b6),
+                                            col_dp!(b7),
+                                        );
+                                        let dots = _mm256_cvtepi32_ps(_mm256_mullo_epi32(
+                                            _mm256_set_m128i(s47, s03),
+                                            ls8,
+                                        ));
+                                        $acc = _mm256_fmadd_ps(
+                                            dots,
+                                            _mm256_mul_ps(d8, _mm256_set1_ps($xs[g])),
+                                            $acc,
+                                        );
                                     }};
                                 }
-                                let (q0, l0) = col_dp!(b0, sh0);
-                                let (q1, l1) = col_dp!(b1, sh1);
-                                let (q2, l2) = col_dp!(b2, sh2);
-                                let (q3, l3) = col_dp!(b3, sh3);
-                                let s03 = reduce4_i32(q0, q1, q2, q3);
-                                let (q4, l4) = col_dp!(b4, sh4);
-                                let (q5, l5) = col_dp!(b5, sh5);
-                                let (q6, l6) = col_dp!(b6, sh6);
-                                let (q7, l7) = col_dp!(b7, sh7);
-                                let s47 = reduce4_i32(q4, q5, q6, q7);
-                                let ls8 = _mm256_setr_epi32(l0, l1, l2, l3, l4, l5, l6, l7);
-                                let dots = _mm256_cvtepi32_ps(_mm256_mullo_epi32(
-                                    _mm256_set_m128i(s47, s03),
-                                    ls8,
-                                ));
-                                acc = _mm256_fmadd_ps(
-                                    dots,
-                                    _mm256_mul_ps(d8, _mm256_set1_ps(xs[g])),
-                                    acc,
-                                );
+                                if rem == 1 {
+                                    accum_row!(acc0, xq0, xs0);
+                                } else if rem == 2 {
+                                    accum_row!(acc0, xq0, xs0);
+                                    accum_row!(acc1, xq1, xs1);
+                                } else {
+                                    accum_row!(acc0, xq0, xs0);
+                                    accum_row!(acc1, xq1, xs1);
+                                    accum_row!(acc2, xq2, xs2);
+                                }
                             }
                         }
-                        store_8_cols(acc, bp, y, i, j, n, accumulate);
+                        store_8_cols(acc0, bp, y, bulk_rows, j, n, accumulate);
+                        if rem >= 2 {
+                            store_8_cols(acc1, bp, y, bulk_rows + 1, j, n, accumulate);
+                        }
+                        if rem >= 3 {
+                            store_8_cols(acc2, bp, y, bulk_rows + 2, j, n, accumulate);
+                        }
                         j += 8;
                     }
                     while j < c1 {
@@ -1947,7 +2226,20 @@ mod x86_simd {
                         } else {
                             unsafe { *bp.add(j) }
                         };
-                        let mut acc = _mm256_setzero_ps();
+                        let (xq0, xs0) = a.row(bulk_rows);
+                        let (xq1, xs1) = if rem >= 2 {
+                            a.row(bulk_rows + 1)
+                        } else {
+                            (xq0, xs0)
+                        };
+                        let (xq2, xs2) = if rem >= 3 {
+                            a.row(bulk_rows + 2)
+                        } else {
+                            (xq0, xs0)
+                        };
+                        let mut acc0 = _mm256_setzero_ps();
+                        let mut acc1 = _mm256_setzero_ps();
+                        let mut acc2 = _mm256_setzero_ps();
                         for b in 0..k_blocks {
                             let blk = unsafe { col_ptr.add(b * IQ4_XS_BLOCK_BYTES) };
                             let d = f16_scalar(blk);
@@ -1956,25 +2248,59 @@ mod x86_simd {
                                 let sl_byte = unsafe { *blk.add(4 + ib / 2) };
                                 let ls = i32::from((sl_byte >> (4 * (ib % 2))) & 0x0f)
                                     | (i32::from((sh >> (2 * ib)) & 3) << 4);
+                                let dl = d * (ls - 32) as f32;
                                 let g = b * 8 + ib;
                                 let wv = unpack_iq4xs_subblock(
                                     unsafe { blk.add(8 + ib * 16) },
                                     lut,
                                     mask_0f,
                                 );
-                                let xv = unsafe {
-                                    _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i)
-                                };
-                                let p =
-                                    $dpbusd(zero, _mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv));
-                                acc = _mm256_fmadd_ps(
-                                    _mm256_cvtepi32_ps(p),
-                                    _mm256_set1_ps(d * (ls - 32) as f32 * xs[g]),
-                                    acc,
+                                let wa = _mm256_abs_epi8(wv);
+                                macro_rules! accum_s {
+                                    ($acc:expr, $xq:expr, $xs:expr) => {{
+                                        let xv = unsafe {
+                                            _mm256_loadu_si256(
+                                                $xq.as_ptr().add(g * 32) as *const __m256i
+                                            )
+                                        };
+                                        let p = $dpbusd(zero, wa, _mm256_sign_epi8(xv, wv));
+                                        $acc = _mm256_fmadd_ps(
+                                            _mm256_cvtepi32_ps(p),
+                                            _mm256_set1_ps(dl * $xs[g]),
+                                            $acc,
+                                        );
+                                    }};
+                                }
+                                accum_s!(acc0, xq0, xs0);
+                                if rem >= 2 {
+                                    accum_s!(acc1, xq1, xs1);
+                                }
+                                if rem >= 3 {
+                                    accum_s!(acc2, xq2, xs2);
+                                }
+                            }
+                        }
+                        unsafe {
+                            write_out(y, bulk_rows * n + j, hsum256_ps(acc0), bval, accumulate);
+                            if rem >= 2 {
+                                write_out(
+                                    y,
+                                    (bulk_rows + 1) * n + j,
+                                    hsum256_ps(acc1),
+                                    bval,
+                                    accumulate,
+                                );
+                            }
+                            if rem >= 3 {
+                                write_out(
+                                    y,
+                                    (bulk_rows + 2) * n + j,
+                                    hsum256_ps(acc2),
+                                    bval,
+                                    accumulate,
                                 );
                             }
                         }
-                        unsafe { write_out(y, i * n + j, hsum256_ps(acc), bval, accumulate) };
                         j += 1;
                     }
                 }
@@ -2088,9 +2414,8 @@ mod x86_simd {
                     }
                 }
 
-                for i in bulk_rows..m {
-                    let (xq, xs) = a.row(i);
-                    let xq_ptr = xq.as_ptr();
+                let rem = m - bulk_rows;
+                if rem > 0 {
                     let mut j = c0;
                     while j + 8 <= c1 {
                         let cp0 = unsafe { raw.as_ptr().add(j * row_bytes) };
@@ -2101,7 +2426,20 @@ mod x86_simd {
                         let cp5 = unsafe { cp4.add(row_bytes) };
                         let cp6 = unsafe { cp5.add(row_bytes) };
                         let cp7 = unsafe { cp6.add(row_bytes) };
-                        let mut acc = _mm256_setzero_ps();
+                        let mut acc0 = _mm256_setzero_ps();
+                        let mut acc1 = _mm256_setzero_ps();
+                        let mut acc2 = _mm256_setzero_ps();
+                        let (xq0, xs0) = a.row(bulk_rows);
+                        let (xq1, xs1) = if rem >= 2 {
+                            a.row(bulk_rows + 1)
+                        } else {
+                            (xq0, xs0)
+                        };
+                        let (xq2, xs2) = if rem >= 3 {
+                            a.row(bulk_rows + 2)
+                        } else {
+                            (xq0, xs0)
+                        };
                         for g in 0..k_groups {
                             let boff = g * Q8_0_BLOCK_BYTES;
                             let b0 = unsafe { cp0.add(boff) };
@@ -2113,28 +2451,63 @@ mod x86_simd {
                             let b6 = unsafe { cp6.add(boff) };
                             let b7 = unsafe { cp7.add(boff) };
                             let d8 = f16_x8(b0, b1, b2, b3, b4, b5, b6, b7);
-                            let xv =
-                                unsafe { _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i) };
-                            macro_rules! col_dp {
-                                ($blk:expr) => {{
-                                    let wv = unsafe {
-                                        _mm256_loadu_si256($blk.add(2) as *const __m256i)
+                            macro_rules! accum_row {
+                                ($acc:expr, $xq:expr, $xs:expr) => {{
+                                    let xv = unsafe {
+                                        _mm256_loadu_si256(
+                                            $xq.as_ptr().add(g * 32) as *const __m256i
+                                        )
                                     };
-                                    $dpbusd(zero, _mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv))
+                                    macro_rules! col_dp {
+                                        ($blk:expr) => {{
+                                            let wv = unsafe {
+                                                _mm256_loadu_si256($blk.add(2) as *const __m256i)
+                                            };
+                                            $dpbusd(
+                                                zero,
+                                                _mm256_abs_epi8(wv),
+                                                _mm256_sign_epi8(xv, wv),
+                                            )
+                                        }};
+                                    }
+                                    let s03 = reduce4_i32(
+                                        col_dp!(b0),
+                                        col_dp!(b1),
+                                        col_dp!(b2),
+                                        col_dp!(b3),
+                                    );
+                                    let s47 = reduce4_i32(
+                                        col_dp!(b4),
+                                        col_dp!(b5),
+                                        col_dp!(b6),
+                                        col_dp!(b7),
+                                    );
+                                    let dots = _mm256_cvtepi32_ps(_mm256_set_m128i(s47, s03));
+                                    $acc = _mm256_fmadd_ps(
+                                        dots,
+                                        _mm256_mul_ps(d8, _mm256_set1_ps($xs[g])),
+                                        $acc,
+                                    );
                                 }};
                             }
-                            let s03 =
-                                reduce4_i32(col_dp!(b0), col_dp!(b1), col_dp!(b2), col_dp!(b3));
-                            let s47 =
-                                reduce4_i32(col_dp!(b4), col_dp!(b5), col_dp!(b6), col_dp!(b7));
-                            let dots = _mm256_cvtepi32_ps(_mm256_set_m128i(s47, s03));
-                            acc = _mm256_fmadd_ps(
-                                dots,
-                                _mm256_mul_ps(d8, _mm256_set1_ps(xs[g])),
-                                acc,
-                            );
+                            if rem == 1 {
+                                accum_row!(acc0, xq0, xs0);
+                            } else if rem == 2 {
+                                accum_row!(acc0, xq0, xs0);
+                                accum_row!(acc1, xq1, xs1);
+                            } else {
+                                accum_row!(acc0, xq0, xs0);
+                                accum_row!(acc1, xq1, xs1);
+                                accum_row!(acc2, xq2, xs2);
+                            }
                         }
-                        store_8_cols(acc, bp, y, i, j, n, accumulate);
+                        store_8_cols(acc0, bp, y, bulk_rows, j, n, accumulate);
+                        if rem >= 2 {
+                            store_8_cols(acc1, bp, y, bulk_rows + 1, j, n, accumulate);
+                        }
+                        if rem >= 3 {
+                            store_8_cols(acc2, bp, y, bulk_rows + 2, j, n, accumulate);
+                        }
                         j += 8;
                     }
                     while j < c1 {
@@ -2144,21 +2517,69 @@ mod x86_simd {
                         } else {
                             unsafe { *bp.add(j) }
                         };
-                        let mut acc = _mm256_setzero_ps();
+                        let (xq0, xs0) = a.row(bulk_rows);
+                        let (xq1, xs1) = if rem >= 2 {
+                            a.row(bulk_rows + 1)
+                        } else {
+                            (xq0, xs0)
+                        };
+                        let (xq2, xs2) = if rem >= 3 {
+                            a.row(bulk_rows + 2)
+                        } else {
+                            (xq0, xs0)
+                        };
+                        let mut acc0 = _mm256_setzero_ps();
+                        let mut acc1 = _mm256_setzero_ps();
+                        let mut acc2 = _mm256_setzero_ps();
                         for g in 0..k_groups {
                             let blk = unsafe { col_ptr.add(g * Q8_0_BLOCK_BYTES) };
                             let d = f16_scalar(blk);
                             let wv = unsafe { _mm256_loadu_si256(blk.add(2) as *const __m256i) };
-                            let xv =
-                                unsafe { _mm256_loadu_si256(xq_ptr.add(g * 32) as *const __m256i) };
-                            let p = $dpbusd(zero, _mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv));
-                            acc = _mm256_fmadd_ps(
-                                _mm256_cvtepi32_ps(p),
-                                _mm256_set1_ps(d * xs[g]),
-                                acc,
-                            );
+                            let wa = _mm256_abs_epi8(wv);
+                            macro_rules! accum_s {
+                                ($acc:expr, $xq:expr, $xs:expr) => {{
+                                    let xv = unsafe {
+                                        _mm256_loadu_si256(
+                                            $xq.as_ptr().add(g * 32) as *const __m256i
+                                        )
+                                    };
+                                    let p = $dpbusd(zero, wa, _mm256_sign_epi8(xv, wv));
+                                    $acc = _mm256_fmadd_ps(
+                                        _mm256_cvtepi32_ps(p),
+                                        _mm256_set1_ps(d * $xs[g]),
+                                        $acc,
+                                    );
+                                }};
+                            }
+                            accum_s!(acc0, xq0, xs0);
+                            if rem >= 2 {
+                                accum_s!(acc1, xq1, xs1);
+                            }
+                            if rem >= 3 {
+                                accum_s!(acc2, xq2, xs2);
+                            }
                         }
-                        unsafe { write_out(y, i * n + j, hsum256_ps(acc), bval, accumulate) };
+                        unsafe {
+                            write_out(y, bulk_rows * n + j, hsum256_ps(acc0), bval, accumulate);
+                            if rem >= 2 {
+                                write_out(
+                                    y,
+                                    (bulk_rows + 1) * n + j,
+                                    hsum256_ps(acc1),
+                                    bval,
+                                    accumulate,
+                                );
+                            }
+                            if rem >= 3 {
+                                write_out(
+                                    y,
+                                    (bulk_rows + 2) * n + j,
+                                    hsum256_ps(acc2),
+                                    bval,
+                                    accumulate,
+                                );
+                            }
+                        }
                         j += 1;
                     }
                 }
@@ -2209,7 +2630,98 @@ unsafe fn matmul_iq4xs_dotprod(p: &Product<Iq4XsMatrix>, y: *mut f32, cols: Rang
         } else {
             unsafe { *bp.add(j) }
         };
-        for i in 0..m {
+        let mut i = 0;
+        while i + 4 <= m {
+            let (xq0, xs0) = a.row(i);
+            let (xq1, xs1) = a.row(i + 1);
+            let (xq2, xs2) = a.row(i + 2);
+            let (xq3, xs3) = a.row(i + 3);
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            for (b, block) in col_raw
+                .as_chunks::<IQ4_XS_BLOCK_BYTES>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let scales_h = u16::from_le_bytes([block[2], block[3]]);
+                let scales_l = &block[4..8];
+                let qs = &block[8..136];
+                for ib in 0..8 {
+                    let ls = i32::from((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f)
+                        | (i32::from((scales_h >> (2 * ib)) & 3) << 4);
+                    let g = b * 8 + ib;
+                    let dl = d * (ls - 32) as f32;
+                    let q_raw = unsafe { vld1q_u8(qs.as_ptr().add(ib * 16)) };
+                    let w_lo = vqtbl1q_s8(lut, vandq_u8(q_raw, mask_0f));
+                    let w_hi = vqtbl1q_s8(lut, vshrq_n_u8::<4>(q_raw));
+                    macro_rules! acc_row {
+                        ($acc:expr, $xq:expr, $xs:expr) => {{
+                            let x_lo = unsafe { vld1q_s8($xq.as_ptr().add(g * 32)) };
+                            let x_hi = unsafe { vld1q_s8($xq.as_ptr().add(g * 32 + 16)) };
+                            let dot = vdotq_s32(vdotq_s32(zero_i32, x_lo, w_lo), x_hi, w_hi);
+                            $acc = vfmaq_f32($acc, vcvtq_f32_s32(dot), vdupq_n_f32(dl * $xs[g]));
+                        }};
+                    }
+                    acc_row!(acc0, xq0, xs0);
+                    acc_row!(acc1, xq1, xs1);
+                    acc_row!(acc2, xq2, xs2);
+                    acc_row!(acc3, xq3, xs3);
+                }
+            }
+            unsafe {
+                write_out(y, i * n + j, vaddvq_f32(acc0), bval, accumulate);
+                write_out(y, (i + 1) * n + j, vaddvq_f32(acc1), bval, accumulate);
+                write_out(y, (i + 2) * n + j, vaddvq_f32(acc2), bval, accumulate);
+                write_out(y, (i + 3) * n + j, vaddvq_f32(acc3), bval, accumulate);
+            }
+            i += 4;
+        }
+        while i + 2 <= m {
+            let (xq0, xs0) = a.row(i);
+            let (xq1, xs1) = a.row(i + 1);
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            for (b, block) in col_raw
+                .as_chunks::<IQ4_XS_BLOCK_BYTES>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let scales_h = u16::from_le_bytes([block[2], block[3]]);
+                let scales_l = &block[4..8];
+                let qs = &block[8..136];
+                for ib in 0..8 {
+                    let ls = i32::from((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f)
+                        | (i32::from((scales_h >> (2 * ib)) & 3) << 4);
+                    let g = b * 8 + ib;
+                    let dl = d * (ls - 32) as f32;
+                    let q_raw = unsafe { vld1q_u8(qs.as_ptr().add(ib * 16)) };
+                    let w_lo = vqtbl1q_s8(lut, vandq_u8(q_raw, mask_0f));
+                    let w_hi = vqtbl1q_s8(lut, vshrq_n_u8::<4>(q_raw));
+                    macro_rules! acc_row {
+                        ($acc:expr, $xq:expr, $xs:expr) => {{
+                            let x_lo = unsafe { vld1q_s8($xq.as_ptr().add(g * 32)) };
+                            let x_hi = unsafe { vld1q_s8($xq.as_ptr().add(g * 32 + 16)) };
+                            let dot = vdotq_s32(vdotq_s32(zero_i32, x_lo, w_lo), x_hi, w_hi);
+                            $acc = vfmaq_f32($acc, vcvtq_f32_s32(dot), vdupq_n_f32(dl * $xs[g]));
+                        }};
+                    }
+                    acc_row!(acc0, xq0, xs0);
+                    acc_row!(acc1, xq1, xs1);
+                }
+            }
+            unsafe {
+                write_out(y, i * n + j, vaddvq_f32(acc0), bval, accumulate);
+                write_out(y, (i + 1) * n + j, vaddvq_f32(acc1), bval, accumulate);
+            }
+            i += 2;
+        }
+        if i < m {
             let (xq, xs) = a.row(i);
             let mut acc = vdupq_n_f32(0.0);
             for (b, block) in col_raw
@@ -2261,7 +2773,68 @@ unsafe fn matmul_q8_0_dotprod(p: &Product<Q8_0Matrix>, y: *mut f32, cols: Range<
         } else {
             unsafe { *bp.add(j) }
         };
-        for i in 0..m {
+        let mut i = 0;
+        while i + 4 <= m {
+            let (xq0, xs0) = a.row(i);
+            let (xq1, xs1) = a.row(i + 1);
+            let (xq2, xs2) = a.row(i + 2);
+            let (xq3, xs3) = a.row(i + 3);
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            for (g, block) in col_raw.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let w_lo = unsafe { vld1q_s8(block.as_ptr().add(2) as *const i8) };
+                let w_hi = unsafe { vld1q_s8(block.as_ptr().add(18) as *const i8) };
+                macro_rules! acc_row {
+                    ($acc:expr, $xq:expr, $xs:expr) => {{
+                        let x_lo = unsafe { vld1q_s8($xq.as_ptr().add(g * 32)) };
+                        let x_hi = unsafe { vld1q_s8($xq.as_ptr().add(g * 32 + 16)) };
+                        let dot = vdotq_s32(vdotq_s32(zero_i32, x_lo, w_lo), x_hi, w_hi);
+                        $acc = vfmaq_f32($acc, vcvtq_f32_s32(dot), vdupq_n_f32(d * $xs[g]));
+                    }};
+                }
+                acc_row!(acc0, xq0, xs0);
+                acc_row!(acc1, xq1, xs1);
+                acc_row!(acc2, xq2, xs2);
+                acc_row!(acc3, xq3, xs3);
+            }
+            unsafe {
+                write_out(y, i * n + j, vaddvq_f32(acc0), bval, accumulate);
+                write_out(y, (i + 1) * n + j, vaddvq_f32(acc1), bval, accumulate);
+                write_out(y, (i + 2) * n + j, vaddvq_f32(acc2), bval, accumulate);
+                write_out(y, (i + 3) * n + j, vaddvq_f32(acc3), bval, accumulate);
+            }
+            i += 4;
+        }
+        while i + 2 <= m {
+            let (xq0, xs0) = a.row(i);
+            let (xq1, xs1) = a.row(i + 1);
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            for (g, block) in col_raw.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let w_lo = unsafe { vld1q_s8(block.as_ptr().add(2) as *const i8) };
+                let w_hi = unsafe { vld1q_s8(block.as_ptr().add(18) as *const i8) };
+                macro_rules! acc_row {
+                    ($acc:expr, $xq:expr, $xs:expr) => {{
+                        let x_lo = unsafe { vld1q_s8($xq.as_ptr().add(g * 32)) };
+                        let x_hi = unsafe { vld1q_s8($xq.as_ptr().add(g * 32 + 16)) };
+                        let dot = vdotq_s32(vdotq_s32(zero_i32, x_lo, w_lo), x_hi, w_hi);
+                        $acc = vfmaq_f32($acc, vcvtq_f32_s32(dot), vdupq_n_f32(d * $xs[g]));
+                    }};
+                }
+                acc_row!(acc0, xq0, xs0);
+                acc_row!(acc1, xq1, xs1);
+            }
+            unsafe {
+                write_out(y, i * n + j, vaddvq_f32(acc0), bval, accumulate);
+                write_out(y, (i + 1) * n + j, vaddvq_f32(acc1), bval, accumulate);
+            }
+            i += 2;
+        }
+        if i < m {
             let (xq, xs) = a.row(i);
             let mut acc = vdupq_n_f32(0.0);
             for (g, block) in col_raw.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
@@ -2318,7 +2891,7 @@ mod tests {
         }
         let mat = Iq4XsMatrix::from_owned(k, n, Arc::from(raw)).unwrap();
         let bias: Vec<f32> = (0..n).map(|j| (j as f32 - 17.0) * 0.05).collect();
-        for m in [1usize, 2, 3, 4, 5, 8, 13, 25] {
+        for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 25] {
             let x: Vec<f32> = (0..m * k)
                 .map(|i| {
                     if i % 7 == 0 {
@@ -2444,7 +3017,7 @@ mod tests {
             }
         }
         let mat = Q8_0Matrix::from_owned(k, n, Arc::from(raw)).unwrap();
-        for m in [1usize, 2, 3, 4, 5, 8, 13] {
+        for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 25] {
             let x: Vec<f32> = (0..m * k)
                 .map(|i| (((i * 17 % 31) as f32) - 15.0) * 0.2)
                 .collect();
@@ -2551,7 +3124,7 @@ mod tests {
         }
         let mat_iq4 = Iq4XsMatrix::from_owned(k, n, Arc::from(raw_iq4)).unwrap();
 
-        for m in [1usize, 4, 8, 9] {
+        for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 25] {
             let x: Vec<f32> = (0..m * k)
                 .map(|i| (((i * 17 % 31) as f32) - 15.0) * 0.15)
                 .collect();

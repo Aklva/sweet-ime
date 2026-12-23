@@ -323,34 +323,46 @@ pub fn is_ephemeral_candidate(reading: &str, surface: &str) -> bool {
     calculator_candidates(reading).iter().any(|c| c == surface)
 }
 
-/// Date and time candidates for `reading` at time `now`.
+/// Date and time candidates for `reading` at time `now`, after the word they
+/// stand for (昨日), which other homophones (機能) may outrank.
 pub fn date_candidates(reading: &str, now: DateTime) -> Vec<String> {
     let day = |n| date_forms(now.add_days(n));
-    match reading {
-        "きょう" | "ほんじつ" | "ひづけ" => day(0),
-        "あした" | "あす" | "みょうにち" => day(1),
-        "あさって" => day(2),
-        "きのう" | "さくじつ" => day(-1),
-        "おととい" => day(-2),
-        "いま" | "じこく" | "げんざい" => {
-            let mut v = time_forms(now);
-            v.push(format!("{} {}", date_forms(now)[0], time_forms(now)[0]));
-            v
-        }
+    let time = || {
+        let mut v = time_forms(now);
+        v.push(format!("{} {}", date_forms(now)[0], v[0]));
+        v
+    };
+    let (word, forms) = match reading {
+        "きょう" => ("今日", day(0)),
+        "ほんじつ" => ("本日", day(0)),
+        "ひづけ" => ("日付", day(0)),
+        "あした" | "あす" | "みょうにち" => ("明日", day(1)),
+        "あさって" => ("明後日", day(2)),
+        "きのう" | "さくじつ" => ("昨日", day(-1)),
+        "おととい" => ("一昨日", day(-2)),
+        "いま" => ("今", time()),
+        "じこく" => ("時刻", time()),
+        "げんざい" => ("現在", time()),
         "ことし" | "こんねん" => {
             let mut v = vec![format!("{}年", now.year)];
             if let Some(r) = reiwa(now) {
                 v.push(format!("令和{r}年"));
             }
-            v
+            ("今年", v)
         }
-        "こんげつ" => vec![
-            format!("{}月", now.month),
-            format!("{}年{}月", now.year, now.month),
-        ],
-        "ようび" => vec![format!("{}曜日", now.weekday())],
-        _ => Vec::new(),
-    }
+        "こんげつ" => (
+            "今月",
+            vec![
+                format!("{}月", now.month),
+                format!("{}年{}月", now.year, now.month),
+            ],
+        ),
+        "ようび" => ("曜日", vec![format!("{}曜日", now.weekday())]),
+        _ => return Vec::new(),
+    };
+    let mut v = vec![word.to_string()];
+    v.extend(forms);
+    v
 }
 
 const EMOJI: &str = include_str!("emoji.tsv");
@@ -645,11 +657,11 @@ mod tests {
     #[test]
     fn dates_relative_to_today() {
         assert_eq!(
-            date_candidates("きょう", T)[..3],
-            ["2026/11/22", "2026年11月22日", "11月22日(日)"]
+            date_candidates("きょう", T)[..4],
+            ["今日", "2026/11/22", "2026年11月22日", "11月22日(日)"]
         );
         assert!(date_candidates("きょう", T).contains(&"令和8年11月22日".to_string()));
-        assert_eq!(date_candidates("あした", T)[0], "2026/11/23");
+        assert_eq!(date_candidates("あした", T)[..2], ["明日", "2026/11/23"]);
         assert_eq!(
             date_candidates(
                 "きのう",
@@ -658,12 +670,12 @@ mod tests {
                     month: 3,
                     ..T
                 }
-            )[0],
-            "2026/02/28"
+            )[..2],
+            ["昨日", "2026/02/28"]
         );
         assert_eq!(
-            date_candidates("いま", T)[..3],
-            ["14:05", "14時5分", "午後2時5分"]
+            date_candidates("いま", T)[..4],
+            ["今", "14:05", "14時5分", "午後2時5分"]
         );
         assert!(date_candidates("ねこ", T).is_empty());
     }
@@ -745,8 +757,10 @@ mod tests {
             "こんげつ",
             "ようび",
         ] {
-            for c in date_candidates(r, T) {
-                assert!(is_ephemeral_candidate(r, &c), "{r} -> {c}");
+            let list = date_candidates(r, T);
+            assert!(!is_ephemeral_candidate(r, &list[0]), "{r} -> {}", list[0]);
+            for c in &list[1..] {
+                assert!(is_ephemeral_candidate(r, c), "{r} -> {c}");
             }
         }
         let morning = DateTime {
@@ -754,8 +768,8 @@ mod tests {
             minute: 5,
             ..T
         };
-        for c in date_candidates("いま", morning) {
-            assert!(is_ephemeral_candidate("いま", &c), "いま (9:05) -> {c}");
+        for c in &date_candidates("いま", morning)[1..] {
+            assert!(is_ephemeral_candidate("いま", c), "いま (9:05) -> {c}");
         }
         assert!(is_ephemeral_candidate("ことし", "令和元年"));
         assert!(!is_ephemeral_candidate("いま", "今"));

@@ -18,6 +18,9 @@ def smoke(executable):
             env.pop(name, None)
         for name in ("HOME", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_DATA_DIRS"):
             env[name] = temp
+        stats = Path(temp, "invalid.ctx")
+        stats.write_bytes(b"invalid")
+        env["SWEET_CONTEXT_STATS"] = str(stats)
         log = Path(temp, "server.log")
         with log.open("wb") as stderr:
             process = subprocess.Popen(
@@ -30,6 +33,8 @@ def smoke(executable):
             while time.monotonic() < deadline and process.poll() is None:
                 match = re.search(rb"listening on 127\.0\.0\.1:(\d+)", log.read_bytes())
                 if match:
+                    assert b"cannot load context stats" in log.read_bytes()
+                    assert b"context stats none" in log.read_bytes()
                     break
                 time.sleep(0.05)
             else:

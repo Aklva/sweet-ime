@@ -31,7 +31,7 @@ mod win {
     use std::fs::File;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
@@ -40,12 +40,15 @@ mod win {
         windows_app_container::{AppContainerProcess, spawn_app_container},
     };
     use sweet_core_ipc::{
-        CALL_TIMEOUT, CoreOptions, READ_TIMEOUT, ReaderSlot, Request, RequestQueue, Response,
-        Server, deadline_after, deadline_handle, is_app_container_process, read_json, write_json,
+        CALL_TIMEOUT, Connection, CoreOptions, READ_TIMEOUT, Request, RequestQueue, Response,
+        Server, ServerWaker, deadline_after, deadline_handle, decode_json,
+        is_app_container_process, read_json, read_raw_frame, write_json, write_raw_frame,
     };
 
     const MAX_DESKTOP_READERS: usize = 16;
     const MAX_APP_CONTAINER_READERS: usize = 4;
+    const DESKTOP_READER_THREADS: usize = 4;
+    const APP_CONTAINER_READER_THREADS: usize = 2;
 
     fn parse_args() -> Result<Option<PathBuf>, String> {
         let mut dict = None;
@@ -113,7 +116,7 @@ mod win {
                 };
                 let mut last_options: Option<CoreOptions> = None;
 
-                while let Some((mut connection, request)) = worker_queue.pop() {
+                while let Some((mut connection, request, raw_req)) = worker_queue.pop_raw() {
                     let shutdown = matches!(request, Request::Shutdown);
                     let applied_options = match &request {
                         Request::ApplyOptions(opts) => Some(*opts),
@@ -137,24 +140,41 @@ mod win {
                     }
 
                     let mut replace_core = false;
+                    let mut raw_response: Option<Vec<u8>> = None;
                     let response = match core.as_mut() {
                         Some(running) => {
                             if current_cancel_id != 0 {
                                 worker_active_id.store(current_cancel_id, Ordering::Release);
                             }
                             let core_deadline = deadline_after(CALL_TIMEOUT);
-                            let res = running.request(&request);
+                            let res = match raw_req.as_deref() {
+                                Some(raw) => running.request_raw(raw).map(Err),
+                                None => running.request(&request).map(Ok),
+                            };
                             let timed_out = core_deadline.expired();
                             drop(core_deadline);
                             worker_active_id.store(0, Ordering::Release);
                             match res {
-                                Ok(response) => {
+                                Ok(Err(raw_resp)) => {
                                     if let Some(opts) = applied_options
-                                        && matches!(response, Response::Ok)
+                                        && (raw_resp == b"\"Ok\""
+                                            || matches!(
+                                                decode_json::<Response>(&raw_resp),
+                                                Ok(Response::Ok)
+                                            ))
                                     {
                                         last_options = Some(opts);
                                     }
-                                    response
+                                    raw_response = Some(raw_resp);
+                                    Response::Ok
+                                }
+                                Ok(Ok(resp)) => {
+                                    if let Some(opts) = applied_options
+                                        && matches!(resp, Response::Ok)
+                                    {
+                                        last_options = Some(opts);
+                                    }
+                                    resp
                                 }
                                 Err(error) if timed_out => {
                                     replace_core = true;
@@ -171,7 +191,11 @@ mod win {
                     };
 
                     let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
-                    let _ = connection.respond(&response);
+                    if let Some(raw_resp) = raw_response {
+                        let _ = connection.respond_raw(&raw_resp);
+                    } else {
+                        let _ = connection.respond(&response);
+                    }
                     drop(write_deadline);
                     if shutdown {
                         *worker_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -203,15 +227,72 @@ mod win {
             }
         }
 
-        let desktop_readers = Arc::new(AtomicUsize::new(0));
-        let ac_readers = Arc::new(AtomicUsize::new(0));
         let shutting_down = Arc::new(AtomicBool::new(false));
+        let (desktop_tx, desktop_rx) = mpsc::sync_channel::<Connection>(MAX_DESKTOP_READERS);
+        let (ac_tx, ac_rx) = mpsc::sync_channel::<Connection>(MAX_APP_CONTAINER_READERS);
+        let desktop_rx = Arc::new(Mutex::new(desktop_rx));
+        let ac_rx = Arc::new(Mutex::new(ac_rx));
+        let mut reader_threads =
+            Vec::with_capacity(DESKTOP_READER_THREADS + APP_CONTAINER_READER_THREADS);
+
+        let spawn_readers =
+            |threads: &mut Vec<std::thread::JoinHandle<()>>,
+             prefix: &str,
+             count: usize,
+             rx: &Arc<Mutex<mpsc::Receiver<Connection>>>| {
+                for idx in 0..count {
+                    let rx = Arc::clone(rx);
+                    let queue_clone = Arc::clone(&queue);
+                    let cancel_sink = Arc::clone(&cancel_sink);
+                    let poisoned = Arc::clone(&core_poisoned);
+                    let active_id = Arc::clone(&active_cancel_id);
+                    let shutting_down = Arc::clone(&shutting_down);
+                    let waker = waker.clone();
+                    if let Ok(handle) = std::thread::Builder::new()
+                        .name(format!("{prefix}-{idx}"))
+                        .spawn(move || {
+                            loop {
+                                let connection = {
+                                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                                    match guard.recv() {
+                                        Ok(connection) => connection,
+                                        Err(_) => return,
+                                    }
+                                };
+                                handle_broker_connection(
+                                    connection,
+                                    &queue_clone,
+                                    &cancel_sink,
+                                    &poisoned,
+                                    &active_id,
+                                    &shutting_down,
+                                    &waker,
+                                );
+                            }
+                        })
+                    {
+                        threads.push(handle);
+                    }
+                }
+            };
+        spawn_readers(
+            &mut reader_threads,
+            "sweet-broker-desk",
+            DESKTOP_READER_THREADS,
+            &desktop_rx,
+        );
+        spawn_readers(
+            &mut reader_threads,
+            "sweet-broker-ac",
+            APP_CONTAINER_READER_THREADS,
+            &ac_rx,
+        );
 
         loop {
             if shutting_down.load(Ordering::Acquire) {
                 break;
             }
-            let mut connection = match server.accept() {
+            let connection = match server.accept() {
                 Ok(connection) => connection,
                 Err(_) => continue,
             };
@@ -225,90 +306,98 @@ mod win {
                 .peer_pid()
                 .and_then(is_app_container_process)
                 .unwrap_or(true);
-            let slot = if preliminary_ac {
-                ReaderSlot::try_acquire(&ac_readers, MAX_APP_CONTAINER_READERS)
+            let sent = if preliminary_ac {
+                ac_tx.try_send(connection)
             } else {
-                ReaderSlot::try_acquire(&desktop_readers, MAX_DESKTOP_READERS)
+                desktop_tx.try_send(connection)
             };
-            let Some(slot) = slot else {
+            if sent.is_err() {
                 crate::log("broker client: dropped connection because reader slots are full");
-                continue;
-            };
-
-            let queue_clone = Arc::clone(&queue);
-            let cancel_sink = Arc::clone(&cancel_sink);
-            let poisoned = Arc::clone(&core_poisoned);
-            let active_id = Arc::clone(&active_cancel_id);
-            let shutting_down = Arc::clone(&shutting_down);
-            let waker = waker.clone();
-            let _ = std::thread::Builder::new()
-                .name("sweet-broker-read".into())
-                .spawn(move || {
-                    let _slot = slot;
-                    let read_deadline = deadline_handle(connection.raw_handle(), READ_TIMEOUT);
-                    let request = match connection.receive() {
-                        Ok(request) => request,
-                        Err(error) => {
-                            crate::log(&format!("broker client read: {error}"));
-                            return;
-                        }
-                    };
-                    drop(read_deadline);
-
-                    let peer = match connection.authenticate_peer() {
-                        Ok(peer) => peer,
-                        Err(error) => {
-                            crate::log(&format!("broker client auth: {error}"));
-                            return;
-                        }
-                    };
-
-                    if peer.is_app_container && sensitive_for_app_container(&request) {
-                        let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
-                        let _ = connection.respond(&Response::Error(
-                            "this request is not permitted for an AppContainer client".into(),
-                        ));
-                        drop(write_deadline);
-                        crate::log(
-                            "broker client: rejected a sensitive request from an AppContainer",
-                        );
-                        return;
-                    }
-
-                    if let Request::Cancel { id } = request {
-                        if id != 0 {
-                            send_cancel(&cancel_sink, &poisoned, id);
-                        }
-                        let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
-                        let _ = connection.respond(&Response::Ok);
-                        drop(write_deadline);
-                        return;
-                    }
-
-                    if matches!(request, Request::Shutdown) {
-                        shutting_down.store(true, Ordering::Release);
-                        let id = active_id.load(Ordering::Acquire);
-                        if id != 0 {
-                            send_cancel(&cancel_sink, &poisoned, id);
-                        }
-                        queue_clone.push_shutdown(connection);
-                        waker.wake();
-                        return;
-                    }
-
-                    if let Err((mut connection, message)) =
-                        queue_clone.push_normal(connection, request)
-                    {
-                        let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
-                        let _ = connection.respond(&Response::Error(message.into()));
-                        drop(write_deadline);
-                    }
-                });
+            }
         }
+        drop(desktop_tx);
+        drop(ac_tx);
         queue.close();
-        match worker.join() {
+        let worker_result = match worker.join() {
             Ok(result) => result,
             Err(_) => Err(io::Error::other("broker worker panicked")),
+        };
+        for handle in reader_threads {
+            let _ = handle.join();
+        }
+        worker_result
+    }
+
+    fn handle_broker_connection(
+        mut connection: Connection,
+        queue: &Arc<RequestQueue>,
+        cancel_sink: &Arc<Mutex<Option<Arc<Mutex<File>>>>>,
+        poisoned: &Arc<AtomicBool>,
+        active_id: &Arc<AtomicU64>,
+        shutting_down: &Arc<AtomicBool>,
+        waker: &ServerWaker,
+    ) {
+        let read_deadline = deadline_handle(connection.raw_handle(), READ_TIMEOUT);
+        let raw = match connection.receive_raw() {
+            Ok(raw) => raw,
+            Err(error) => {
+                crate::log(&format!("broker client read: {error}"));
+                return;
+            }
+        };
+        drop(read_deadline);
+
+        let request: Request = match decode_json(&raw) {
+            Ok(request) => request,
+            Err(error) => {
+                crate::log(&format!("broker client parse: {error}"));
+                return;
+            }
+        };
+
+        let peer = match connection.authenticate_peer() {
+            Ok(peer) => peer,
+            Err(error) => {
+                crate::log(&format!("broker client auth: {error}"));
+                return;
+            }
+        };
+
+        if peer.is_app_container && sensitive_for_app_container(&request) {
+            let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+            let _ = connection.respond(&Response::Error(
+                "this request is not permitted for an AppContainer client".into(),
+            ));
+            drop(write_deadline);
+            crate::log("broker client: rejected a sensitive request from an AppContainer");
+            return;
+        }
+
+        if let Request::Cancel { id } = request {
+            if id != 0 {
+                send_cancel(cancel_sink, poisoned, id);
+            }
+            let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+            let _ = connection.respond(&Response::Ok);
+            drop(write_deadline);
+            return;
+        }
+
+        if matches!(request, Request::Shutdown) {
+            shutting_down.store(true, Ordering::Release);
+            let id = active_id.load(Ordering::Acquire);
+            if id != 0 {
+                send_cancel(cancel_sink, poisoned, id);
+            }
+            queue.push_shutdown(connection);
+            waker.wake();
+            return;
+        }
+
+        if let Err((mut connection, message)) = queue.push_normal_raw(connection, request, raw) {
+            let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+            let _ = connection.respond(&Response::Error(message.into()));
+            drop(write_deadline);
         }
     }
 
@@ -384,6 +473,14 @@ mod win {
                 write_json(&mut *stdin, request)?;
             }
             read_json(&mut self.stdout)
+        }
+
+        fn request_raw(&mut self, raw: &[u8]) -> io::Result<Vec<u8>> {
+            {
+                let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+                write_raw_frame(&mut *stdin, raw)?;
+            }
+            read_raw_frame(&mut self.stdout)
         }
     }
 
@@ -566,6 +663,13 @@ mod tests {
             text: "kana".into(),
             boundaries: Vec::new(),
             n: 1,
+        }));
+        assert!(!sensitive_for_app_container(&Request::LiveStep {
+            text: "kana".into(),
+            left_context: String::new(),
+            min_step_cost: 3800,
+            suggest_limit: 5,
+            min_tail_chars: 2,
         }));
         assert!(!sensitive_for_app_container(&Request::Cancel { id: 42 }));
     }

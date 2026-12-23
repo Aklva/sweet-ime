@@ -143,6 +143,12 @@ impl Converter {
         if let Some(h) = history.as_mut() {
             h.reload_if_stale();
         }
+        // Lock `user_dict` after `history` (matching `learned_extras_into`) and
+        // hold it once across every typo variant instead of locking per variant.
+        let user_dict = (history.as_ref().is_some_and(|h| !h.is_empty())
+            && !self.private_mode()
+            && self.user_dict_active.load(Relaxed))
+        .then(|| self.user_dict());
         let mut extras = Vec::new();
         let mut hits = Vec::new();
         // The first text scored (what was typed) is the base the variants
@@ -156,7 +162,13 @@ impl Converter {
             suffix.reset();
             let res = evaluate(&mut |text, upper_bound| {
                 if let Some(h) = history.as_ref() {
-                    self.learned_extras_into(text, h, &mut extras, &mut hits);
+                    self.learned_extras_with_user_dict(
+                        text,
+                        h,
+                        user_dict.as_deref(),
+                        &mut extras,
+                        &mut hits,
+                    );
                 } else {
                     extras.clear();
                 }
