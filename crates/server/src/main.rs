@@ -98,7 +98,7 @@ impl Convert for Converter {
             .into_iter()
             .filter(|(_, score)| score.is_finite())
             .collect();
-        let more = std::iter::once_with(|| self.convert(reading, &[], n)).flatten();
+        let more = std::iter::once_with(|| self.lattice_candidates(reading, context, n)).flatten();
         let mut response = Response::default();
         for candidate in best.into_iter().chain(more) {
             let surface = candidate.surface();
@@ -168,7 +168,11 @@ fn main() -> Result<()> {
         Converter::new(Dictionary::open(&dict).with_context(|| dict.display().to_string())?);
     if let Some(path) = &zenz {
         sweet_engine::trust::verify_sidecar(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let model = sweet_zenz::Zenz::load(path).with_context(|| path.display().to_string())?;
+        let model = sweet_zenz::Zenz::load_with_cache(
+            path,
+            sweet_engine::paths::zenz_cache_dir().as_deref(),
+        )
+        .with_context(|| path.display().to_string())?;
         conv = conv.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model)));
     }
     let stats = match std::env::var_os("SWEET_CONTEXT_STATS") {
@@ -1069,5 +1073,22 @@ mod tests {
         assert!(cs.len() <= 5 && cs.contains(&"漢字".to_string()), "{cs:?}");
         let distinct: std::collections::HashSet<_> = cs.iter().collect();
         assert_eq!(distinct.len(), cs.len(), "{cs:?}");
+    }
+
+    #[test]
+    fn fallback_candidates_respect_left_context() {
+        let Some(conv) = converter() else { return };
+        let cs = conv
+            .candidates("ひゃくにじゅうさん", "第１章、", 5)
+            .candidates;
+        assert!(cs.len() >= 2, "{cs:?}");
+        assert!(
+            cs.iter().any(|s| s.contains("１２３")),
+            "expected full-width digits from context in fallback candidates: {cs:?}"
+        );
+        assert!(
+            cs.iter().all(|s| !s.contains("123")),
+            "expected ASCII digits to be widened for full-width context: {cs:?}"
+        );
     }
 }

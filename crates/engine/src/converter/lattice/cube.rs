@@ -7,11 +7,11 @@
 //! exact bidirectional rescoring of the top beam candidates.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
 
 use super::super::Converter;
 use super::super::context_stats::{ContextStats, append};
-use super::{BOS, EOS, Lattice, NONE};
+use super::{BOS, EOS, Lattice, NONE, with_viterbi_scratch};
 
 const CUBE_WINDOW: i32 = 4_000;
 const CUBE_BEAM: usize = 8;
@@ -22,7 +22,7 @@ const ALPHA_4GRAM: f32 = 240.0;
 const ALPHA_PAIR: f32 = 240.0;
 const MIN_JOINT_GAIN: f32 = 120.0;
 
-type CubeStateKey = (u16, [u16; 3], u8, [u16; CUBE_MAX_KANJI], u8);
+const _: () = assert!(CUBE_BEAM * CUBE_MAX_OUT <= 128);
 
 #[derive(Clone, Copy)]
 struct CubeHyp {
@@ -57,6 +57,94 @@ impl PartialOrd for CubeItem {
     }
 }
 
+#[derive(Default)]
+pub(super) struct CubeScratch {
+    bwd: Vec<i32>,
+    bwd_lid_tag: Vec<u32>,
+    bwd_lid_val: Vec<i32>,
+    bwd_rid_tag: Vec<u32>,
+    bwd_rid_val: Vec<i32>,
+    bwd_succ_lid: Vec<(u16, i32)>,
+    bwd_next_tag: u32,
+    sorted_out_nodes: Vec<u32>,
+    sorted_out_ranges: Vec<(u32, u32)>,
+    active_nodes: Vec<u32>,
+    scratch_list: Vec<(i32, u32)>,
+    node_u16_range: Vec<(u32, u16)>,
+    node_kanji_range: Vec<(u32, u16)>,
+    u16_arena: Vec<u16>,
+    kanji_arena: Vec<u16>,
+    tmp_u16: Vec<u16>,
+    arena: Vec<CubeHyp>,
+    hyps_head: Vec<u32>,
+    hyp_next: Vec<u32>,
+    in_hyps: Vec<u32>,
+    kept: Vec<u32>,
+    pq: BinaryHeap<CubeItem>,
+    final_hyps: Vec<u32>,
+    cand_path: Vec<u32>,
+    best_path: Vec<u32>,
+    obj_line: Vec<u16>,
+    obj_kanji: Vec<u16>,
+    obj_spans: Vec<(usize, usize)>,
+    adjustments: Vec<(u32, i32)>,
+    saved: Vec<(u32, i32)>,
+}
+
+impl CubeScratch {
+    pub(super) fn trim(&mut self) {
+        if self.bwd.capacity() > 4096 {
+            self.bwd.clear();
+            self.bwd.shrink_to(1024);
+            self.node_u16_range.clear();
+            self.node_u16_range.shrink_to(1024);
+            self.node_kanji_range.clear();
+            self.node_kanji_range.shrink_to(1024);
+        }
+        if self.arena.capacity() > 4096 {
+            self.arena.clear();
+            self.arena.shrink_to(1024);
+            self.hyp_next.clear();
+            self.hyp_next.shrink_to(1024);
+        }
+        if self.u16_arena.capacity() > 4096 {
+            self.u16_arena.clear();
+            self.u16_arena.shrink_to(1024);
+            self.kanji_arena.clear();
+            self.kanji_arena.shrink_to(1024);
+        }
+        if self.sorted_out_nodes.capacity() > 2048 {
+            self.sorted_out_nodes.clear();
+            self.sorted_out_nodes.shrink_to(512);
+        }
+    }
+
+    fn prepare_bwd_tags(&mut self, pos_count: usize, span: usize) -> u32 {
+        if self.bwd_lid_tag.len() < pos_count {
+            self.bwd_lid_tag.resize(pos_count, 0);
+            self.bwd_lid_val.resize(pos_count, i32::MAX);
+            self.bwd_rid_tag.resize(pos_count, 0);
+            self.bwd_rid_val.resize(pos_count, i32::MAX);
+        }
+        let span_u32 = u32::try_from(span).unwrap_or(u32::MAX);
+        if self
+            .bwd_next_tag
+            .checked_add(span_u32)
+            .is_none_or(|end| end == u32::MAX)
+        {
+            self.bwd_lid_tag.fill(0);
+            self.bwd_rid_tag.fill(0);
+            self.bwd_next_tag = 1;
+        }
+        if self.bwd_next_tag == 0 {
+            self.bwd_next_tag = 1;
+        }
+        let first = self.bwd_next_tag;
+        self.bwd_next_tag += span_u32;
+        first
+    }
+}
+
 impl Converter {
     /// Runs Cube Pruning over the original dictionary costs to find jointly
     /// superior multi-word kanji paths that single-branch `weigh_context`
@@ -76,39 +164,109 @@ impl Converter {
         if len == 0 || orig_eos_best == i32::MAX || weigh_path.is_empty() {
             return;
         }
+        let mut cs = with_viterbi_scratch(|scratch| std::mem::take(&mut scratch.cube));
+        self.cube_refine_context_inner(
+            &mut cs,
+            lat,
+            orig_wcosts,
+            orig_best,
+            orig_eos_best,
+            stats,
+            ctx_u16,
+            weigh_path,
+            len,
+        );
+        with_viterbi_scratch(|scratch| scratch.cube = cs);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cube_refine_context_inner(
+        &self,
+        cs: &mut CubeScratch,
+        lat: &mut Lattice<'_>,
+        orig_wcosts: &[i32],
+        orig_best: &[i32],
+        orig_eos_best: i32,
+        stats: &ContextStats,
+        ctx_u16: &[u16],
+        weigh_path: &[u32],
+        len: usize,
+    ) {
         let n_nodes = lat.nodes.len();
 
-        // 1. Fast backward Viterbi pass over unmodified dictionary costs.
-        let mut bwd = vec![i32::MAX; n_nodes];
-        bwd[EOS as usize] = 0;
-        for pos in (0..len).rev() {
-            for id in lat.begin_head[pos].ids(&lat.extra_links) {
-                let nd = &lat.nodes[id as usize];
-                let mut best_after = i32::MAX;
-                for nxt in lat.begin_head[nd.end].ids(&lat.extra_links) {
-                    let bn = bwd[nxt as usize];
-                    if bn == i32::MAX {
-                        continue;
-                    }
-                    let c = bn
-                        .saturating_add(self.dict.connection(nd.rid, lat.nodes[nxt as usize].lid))
-                        .saturating_add(orig_wcosts[nxt as usize]);
-                    if c < best_after {
-                        best_after = c;
+        // 1. POS-deduplicated backward Viterbi pass over unmodified dictionary costs.
+        cs.bwd.clear();
+        cs.bwd.resize(n_nodes, i32::MAX);
+        cs.bwd[EOS as usize] = 0;
+        let first_tag = cs.prepare_bwd_tags(self.dict.pos_count(), len + 1);
+        for end in (1..=len).rev() {
+            if lat.end_head[end] == NONE || lat.begin_head[end].is_empty() {
+                continue;
+            }
+            let tag = first_tag + end as u32;
+            cs.bwd_succ_lid.clear();
+            for nxt in lat.begin_head[end].ids(&lat.extra_links) {
+                let bn = cs.bwd[nxt as usize];
+                if bn == i32::MAX {
+                    continue;
+                }
+                let lid = lat.nodes[nxt as usize].lid;
+                let tail = bn.saturating_add(orig_wcosts[nxt as usize]);
+                if cs.bwd_lid_tag[lid as usize] != tag {
+                    cs.bwd_lid_tag[lid as usize] = tag;
+                    cs.bwd_lid_val[lid as usize] = cs.bwd_succ_lid.len() as i32;
+                    cs.bwd_succ_lid.push((lid, tail));
+                } else {
+                    let idx = cs.bwd_lid_val[lid as usize] as usize;
+                    if tail < cs.bwd_succ_lid[idx].1 {
+                        cs.bwd_succ_lid[idx].1 = tail;
                     }
                 }
-                bwd[id as usize] = best_after;
+            }
+            if cs.bwd_succ_lid.is_empty() {
+                continue;
+            }
+            for id in lat.ends_at(end) {
+                if id == BOS || id == EOS {
+                    continue;
+                }
+                let rid = lat.nodes[id as usize].rid;
+                let best_after = if cs.bwd_rid_tag[rid as usize] == tag {
+                    cs.bwd_rid_val[rid as usize]
+                } else {
+                    let mut best = i32::MAX;
+                    if let Some(row) = self.dict.connection_row_le(rid) {
+                        for &(lid, tail) in &cs.bwd_succ_lid {
+                            let c = tail.saturating_add(i32::from(row[lid as usize]));
+                            if c < best {
+                                best = c;
+                            }
+                        }
+                    } else {
+                        for &(lid, tail) in &cs.bwd_succ_lid {
+                            let c = tail.saturating_add(self.dict.connection(rid, lid));
+                            if c < best {
+                                best = c;
+                            }
+                        }
+                    }
+                    cs.bwd_rid_tag[rid as usize] = tag;
+                    cs.bwd_rid_val[rid as usize] = best;
+                    best
+                };
+                cs.bwd[id as usize] = best_after;
             }
         }
 
         // 2. Collect active outgoing nodes per position (margin <= CUBE_WINDOW),
         //    sorted by `orig_wcost + bwd` ascending (Cube Pruning axis 2).
-        let mut sorted_out: Vec<Vec<u32>> = vec![Vec::new(); len];
-        let mut active_nodes: Vec<u32> = Vec::with_capacity(64);
+        cs.sorted_out_nodes.clear();
+        cs.sorted_out_ranges.clear();
+        cs.sorted_out_ranges.resize(len, (0, 0));
+        cs.active_nodes.clear();
         let mut ambiguous_kanji_positions = 0usize;
-        let mut scratch_list: Vec<(i32, u32)> = Vec::new();
         for pos in 0..len {
-            scratch_list.clear();
+            cs.scratch_list.clear();
             let mut kanji_count = 0usize;
             for id in lat.begin_head[pos].ids(&lat.extra_links) {
                 let nd = &lat.nodes[id as usize];
@@ -116,30 +274,34 @@ impl Converter {
                     continue;
                 }
                 let f = orig_best[id as usize];
-                let b = bwd[id as usize];
+                let b = cs.bwd[id as usize];
                 if f == i32::MAX || b == i32::MAX {
                     continue;
                 }
                 let margin = f.saturating_add(b).saturating_sub(orig_eos_best);
                 if margin <= CUBE_WINDOW {
-                    scratch_list.push((orig_wcosts[id as usize].saturating_add(b), id));
+                    cs.scratch_list
+                        .push((orig_wcosts[id as usize].saturating_add(b), id));
                 }
             }
-            if scratch_list.is_empty() {
+            if cs.scratch_list.is_empty() {
                 continue;
             }
-            scratch_list.sort_unstable();
-            if scratch_list.len() > CUBE_MAX_OUT {
-                scratch_list.truncate(CUBE_MAX_OUT);
+            cs.scratch_list.sort_unstable();
+            if cs.scratch_list.len() > CUBE_MAX_OUT {
+                cs.scratch_list.truncate(CUBE_MAX_OUT);
             }
-            for &(_, id) in &scratch_list {
+            let start = cs.sorted_out_nodes.len() as u32;
+            for &(_, id) in &cs.scratch_list {
                 let s = lat.nodes[id as usize].surface();
                 if s.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}')) {
                     kanji_count += 1;
                 }
-                sorted_out[pos].push(id);
-                active_nodes.push(id);
+                cs.sorted_out_nodes.push(id);
+                cs.active_nodes.push(id);
             }
+            let end = cs.sorted_out_nodes.len() as u32;
+            cs.sorted_out_ranges[pos] = (start, end);
             if kanji_count >= 2 {
                 ambiguous_kanji_positions += 1;
             }
@@ -151,28 +313,30 @@ impl Converter {
 
         // 3. Precompute normalized UTF-16 chars and kanji IDs for active nodes
         //    only (flat arenas, zero per-node Vec allocations).
-        let mut node_u16_range: Vec<(u32, u16)> = vec![(0, 0); n_nodes];
-        let mut node_kanji_range: Vec<(u32, u16)> = vec![(0, 0); n_nodes];
-        let mut u16_arena: Vec<u16> = Vec::with_capacity(active_nodes.len() * 4);
-        let mut kanji_arena: Vec<u16> = Vec::with_capacity(active_nodes.len() * 2);
-        let mut tmp_u16 = Vec::with_capacity(16);
-        for &id in &active_nodes {
-            tmp_u16.clear();
-            append(&mut tmp_u16, lat.nodes[id as usize].surface());
-            let u_off = u16_arena.len() as u32;
-            let u_len = tmp_u16.len().min(u16::MAX as usize) as u16;
-            u16_arena.extend_from_slice(&tmp_u16[..u_len as usize]);
-            node_u16_range[id as usize] = (u_off, u_len);
+        cs.node_u16_range.clear();
+        cs.node_u16_range.resize(n_nodes, (0, 0));
+        cs.node_kanji_range.clear();
+        cs.node_kanji_range.resize(n_nodes, (0, 0));
+        cs.u16_arena.clear();
+        cs.kanji_arena.clear();
+        for &id in &cs.active_nodes {
+            cs.tmp_u16.clear();
+            append(&mut cs.tmp_u16, lat.nodes[id as usize].surface());
+            let u_off = cs.u16_arena.len() as u32;
+            let u_len = cs.tmp_u16.len().min(u16::MAX as usize) as u16;
+            cs.u16_arena
+                .extend_from_slice(&cs.tmp_u16[..u_len as usize]);
+            cs.node_u16_range[id as usize] = (u_off, u_len);
 
-            let k_off = kanji_arena.len() as u32;
-            for &c in &tmp_u16 {
+            let k_off = cs.kanji_arena.len() as u32;
+            for &c in &cs.tmp_u16 {
                 let kid = stats.kanji_id(c);
                 if kid != 0 {
-                    kanji_arena.push(kid);
+                    cs.kanji_arena.push(kid);
                 }
             }
-            let k_len = (kanji_arena.len() as u32 - k_off).min(u16::MAX as u32) as u16;
-            node_kanji_range[id as usize] = (k_off, k_len);
+            let k_len = (cs.kanji_arena.len() as u32 - k_off).min(u16::MAX as u32) as u16;
+            cs.node_kanji_range[id as usize] = (k_off, k_len);
         }
 
         let mut init_last3 = [0u16; 3];
@@ -197,8 +361,11 @@ impl Converter {
         }
 
         let bos_rid = lat.nodes[BOS as usize].rid;
-        let mut arena: Vec<CubeHyp> = Vec::with_capacity(len.min(256) * CUBE_BEAM);
-        arena.push(CubeHyp {
+        cs.arena.clear();
+        cs.hyp_next.clear();
+        cs.hyps_head.clear();
+        cs.hyps_head.resize(len + 1, NONE);
+        cs.arena.push(CubeHyp {
             score: 0.0,
             rid: bos_rid,
             last3: init_last3,
@@ -208,38 +375,50 @@ impl Converter {
             node_id: BOS,
             prev_hyp: NONE,
         });
-        let mut hyps_at: Vec<Vec<u32>> = vec![Vec::new(); len + 1];
-        hyps_at[0].push(0);
-
-        let mut seen_state: HashSet<CubeStateKey> = HashSet::with_capacity(CUBE_BEAM * 2);
-        let mut kept: Vec<u32> = Vec::with_capacity(CUBE_BEAM);
-        let mut pq: BinaryHeap<CubeItem> = BinaryHeap::with_capacity(CUBE_MAX_POPS * 2);
-        let mut visited: HashSet<(usize, usize)> = HashSet::with_capacity(CUBE_MAX_POPS * 2);
+        cs.hyp_next.push(cs.hyps_head[0]);
+        cs.hyps_head[0] = 0;
 
         // 4. Forward Cube Pruning across byte positions 0..len.
         for pos in 0..len {
-            if hyps_at[pos].is_empty() || sorted_out[pos].is_empty() {
+            let (out_s, out_e) = cs.sorted_out_ranges[pos];
+            if cs.hyps_head[pos] == NONE || out_s == out_e {
                 continue;
             }
-            let mut in_hyps = std::mem::take(&mut hyps_at[pos]);
-            in_hyps.sort_unstable_by(|&a, &b| {
-                arena[a as usize].score.total_cmp(&arena[b as usize].score)
+            cs.in_hyps.clear();
+            let mut cur = cs.hyps_head[pos];
+            while cur != NONE {
+                cs.in_hyps.push(cur);
+                cur = cs.hyp_next[cur as usize];
+            }
+            cs.hyps_head[pos] = NONE;
+            cs.in_hyps.sort_unstable_by(|&a, &b| {
+                cs.arena[a as usize]
+                    .score
+                    .total_cmp(&cs.arena[b as usize].score)
+                    .then_with(|| a.cmp(&b))
             });
-            seen_state.clear();
-            kept.clear();
-            for hid in in_hyps {
-                let h = &arena[hid as usize];
-                if seen_state.insert((h.rid, h.last3, h.last3_len, h.kanji, h.kanji_len)) {
-                    kept.push(hid);
-                    if kept.len() >= CUBE_BEAM {
+            cs.kept.clear();
+            for &hid in &cs.in_hyps {
+                let h = &cs.arena[hid as usize];
+                let dup = cs.kept.iter().any(|&khid| {
+                    let k = &cs.arena[khid as usize];
+                    k.rid == h.rid
+                        && k.last3_len == h.last3_len
+                        && k.kanji_len == h.kanji_len
+                        && k.last3 == h.last3
+                        && k.kanji == h.kanji
+                });
+                if !dup {
+                    cs.kept.push(hid);
+                    if cs.kept.len() >= CUBE_BEAM {
                         break;
                     }
                 }
             }
-            let out_nodes = &sorted_out[pos];
-            pq.clear();
-            visited.clear();
-            let eval_est = |arena: &[CubeHyp], i: usize, j: usize| -> f32 {
+            let out_nodes = &cs.sorted_out_nodes[out_s as usize..out_e as usize];
+            cs.pq.clear();
+            let mut visited = 0u128;
+            let eval_est = |arena: &[CubeHyp], kept: &[u32], bwd: &[i32], i: usize, j: usize| {
                 let h = &arena[kept[i] as usize];
                 let nid = out_nodes[j];
                 let nd = &lat.nodes[nid as usize];
@@ -248,24 +427,24 @@ impl Converter {
                     + orig_wcosts[nid as usize] as f32
                     + bwd[nid as usize] as f32
             };
-            pq.push(CubeItem {
-                f_est: eval_est(&arena, 0, 0),
+            cs.pq.push(CubeItem {
+                f_est: eval_est(&cs.arena, &cs.kept, &cs.bwd, 0, 0),
                 i: 0,
                 j: 0,
             });
-            visited.insert((0, 0));
+            visited |= 1u128;
 
-            let max_pops = CUBE_MAX_POPS.min(kept.len() * out_nodes.len());
+            let max_pops = CUBE_MAX_POPS.min(cs.kept.len() * out_nodes.len());
             let mut pops = 0usize;
-            while let Some(item) = pq.pop() {
-                let hid = kept[item.i];
+            while let Some(item) = cs.pq.pop() {
+                let hid = cs.kept[item.i];
                 let nid = out_nodes[item.j];
                 let nd = &lat.nodes[nid as usize];
-                let h = arena[hid as usize];
-                let (u_off, u_len) = node_u16_range[nid as usize];
-                let w_u16 = &u16_arena[u_off as usize..u_off as usize + u_len as usize];
-                let (k_off, k_len) = node_kanji_range[nid as usize];
-                let w_kanji = &kanji_arena[k_off as usize..k_off as usize + k_len as usize];
+                let h = cs.arena[hid as usize];
+                let (u_off, u_len) = cs.node_u16_range[nid as usize];
+                let w_u16 = &cs.u16_arena[u_off as usize..u_off as usize + u_len as usize];
+                let (k_off, k_len) = cs.node_kanji_range[nid as usize];
+                let w_kanji = &cs.kanji_arena[k_off as usize..k_off as usize + k_len as usize];
 
                 let ngram_gain = if !w_u16.is_empty() {
                     stats.score_step(&h.last3[..h.last3_len as usize], w_u16)
@@ -310,8 +489,8 @@ impl Converter {
                     }
                 }
 
-                let new_hid = arena.len() as u32;
-                arena.push(CubeHyp {
+                let new_hid = cs.arena.len() as u32;
+                cs.arena.push(CubeHyp {
                     score: new_score,
                     rid: nd.rid,
                     last3: new_last3,
@@ -321,52 +500,70 @@ impl Converter {
                     node_id: nid,
                     prev_hyp: hid,
                 });
-                hyps_at[nd.end].push(new_hid);
+                cs.hyp_next.push(cs.hyps_head[nd.end]);
+                cs.hyps_head[nd.end] = new_hid;
 
                 pops += 1;
                 if pops >= max_pops {
                     break;
                 }
-                if item.i + 1 < kept.len() && visited.insert((item.i + 1, item.j)) {
-                    pq.push(CubeItem {
-                        f_est: eval_est(&arena, item.i + 1, item.j),
-                        i: item.i + 1,
-                        j: item.j,
-                    });
+                if item.i + 1 < cs.kept.len() {
+                    let bit = 1u128 << ((item.i + 1) * CUBE_MAX_OUT + item.j);
+                    if visited & bit == 0 {
+                        visited |= bit;
+                        cs.pq.push(CubeItem {
+                            f_est: eval_est(&cs.arena, &cs.kept, &cs.bwd, item.i + 1, item.j),
+                            i: item.i + 1,
+                            j: item.j,
+                        });
+                    }
                 }
-                if item.j + 1 < out_nodes.len() && visited.insert((item.i, item.j + 1)) {
-                    pq.push(CubeItem {
-                        f_est: eval_est(&arena, item.i, item.j + 1),
-                        i: item.i,
-                        j: item.j + 1,
-                    });
+                if item.j + 1 < out_nodes.len() {
+                    let bit = 1u128 << (item.i * CUBE_MAX_OUT + item.j + 1);
+                    if visited & bit == 0 {
+                        visited |= bit;
+                        cs.pq.push(CubeItem {
+                            f_est: eval_est(&cs.arena, &cs.kept, &cs.bwd, item.i, item.j + 1),
+                            i: item.i,
+                            j: item.j + 1,
+                        });
+                    }
                 }
             }
         }
 
-        if hyps_at[len].is_empty() {
+        if cs.hyps_head[len] == NONE {
             return;
         }
 
         // 5. Rescore the top complete joint paths and `weigh_path` with the
         //    exact full-sentence bidirectional `ContextStats` objective.
-        let mut final_hyps = std::mem::take(&mut hyps_at[len]);
-        final_hyps.sort_unstable_by(|&a, &b| {
-            let sa =
-                arena[a as usize].score + self.dict.connection(arena[a as usize].rid, 0) as f32;
-            let sb =
-                arena[b as usize].score + self.dict.connection(arena[b as usize].rid, 0) as f32;
+        cs.final_hyps.clear();
+        let mut cur = cs.hyps_head[len];
+        while cur != NONE {
+            cs.final_hyps.push(cur);
+            cur = cs.hyp_next[cur as usize];
+        }
+        cs.final_hyps.sort_unstable_by(|&a, &b| {
+            let sa = cs.arena[a as usize].score
+                + self.dict.connection(cs.arena[a as usize].rid, 0) as f32;
+            let sb = cs.arena[b as usize].score
+                + self.dict.connection(cs.arena[b as usize].rid, 0) as f32;
             sa.total_cmp(&sb)
         });
-        final_hyps.truncate(CUBE_BEAM);
+        cs.final_hyps.truncate(CUBE_BEAM);
 
-        let full_obj = |path: &[u32]| -> (f32, bool) {
+        let full_obj = |path: &[u32],
+                        obj_line: &mut Vec<u16>,
+                        obj_kanji: &mut Vec<u16>,
+                        obj_spans: &mut Vec<(usize, usize)>|
+         -> (f32, bool) {
             let mut dict_cost = 0i32;
             let mut rid = bos_rid;
-            let mut line = Vec::with_capacity(ctx_u16.len() + len);
-            line.extend_from_slice(ctx_u16);
-            let ctx_end = line.len();
-            let mut word_spans: Vec<(usize, usize)> = Vec::with_capacity(path.len());
+            obj_line.clear();
+            obj_line.extend_from_slice(ctx_u16);
+            let ctx_end = obj_line.len();
+            obj_spans.clear();
             let mut has_kanji_diff_ok = true;
             for &id in path {
                 let nd = &lat.nodes[id as usize];
@@ -377,40 +574,47 @@ impl Converter {
                     .saturating_add(self.dict.connection(rid, nd.lid))
                     .saturating_add(orig_wcosts[id as usize]);
                 rid = nd.rid;
-                let s = line.len();
-                append(&mut line, nd.surface());
-                word_spans.push((s, line.len()));
+                let s = obj_line.len();
+                append(obj_line, nd.surface());
+                obj_spans.push((s, obj_line.len()));
             }
             dict_cost = dict_cost.saturating_add(self.dict.connection(rid, 0));
 
-            let ngram = stats.score(&line, ctx_end);
+            obj_kanji.clear();
+            obj_kanji.extend(obj_line.iter().map(|&c| stats.kanji_id(c)));
+            let ngram = stats.score(obj_line, ctx_end);
             let mut pair_total = 0.0f32;
-            for &(a, b) in &word_spans {
-                pair_total += stats.span_connection(&line, ctx_end, a, b, &line[a..b], true);
+            for &(a, b) in obj_spans.iter() {
+                pair_total +=
+                    stats.span_connection_ids(obj_kanji, ctx_end, a, b, &obj_kanji[a..b], true);
             }
             let total = dict_cost as f32 - ALPHA_4GRAM * ngram - ALPHA_PAIR * pair_total;
             (total, has_kanji_diff_ok)
         };
 
-        let (weigh_obj, _) = full_obj(weigh_path);
+        let (weigh_obj, _) = full_obj(
+            weigh_path,
+            &mut cs.obj_line,
+            &mut cs.obj_kanji,
+            &mut cs.obj_spans,
+        );
         let mut best_obj = weigh_obj;
-        let mut best_path: Option<Vec<u32>> = None;
-        let mut cand_path = Vec::with_capacity(weigh_path.len() + 4);
+        let mut found_winner = false;
 
-        for hid in final_hyps {
-            cand_path.clear();
+        for &hid in &cs.final_hyps {
+            cs.cand_path.clear();
             let mut cur = hid;
-            while cur != NONE && arena[cur as usize].node_id != BOS {
-                cand_path.push(arena[cur as usize].node_id);
-                cur = arena[cur as usize].prev_hyp;
+            while cur != NONE && cs.arena[cur as usize].node_id != BOS {
+                cs.cand_path.push(cs.arena[cur as usize].node_id);
+                cur = cs.arena[cur as usize].prev_hyp;
             }
-            cand_path.reverse();
-            if cand_path.as_slice() == weigh_path {
+            cs.cand_path.reverse();
+            if cs.cand_path.as_slice() == weigh_path {
                 continue;
             }
             // Only accept joint refinements that actually change at least one
             // kanji word (matching `weigh_context`'s kanji guard).
-            let has_kanji_change = cand_path.iter().any(|&id| {
+            let has_kanji_change = cs.cand_path.iter().any(|&id| {
                 !weigh_path.contains(&id)
                     && lat.nodes[id as usize]
                         .surface()
@@ -420,18 +624,26 @@ impl Converter {
             if !has_kanji_change {
                 continue;
             }
-            let (obj, ok) = full_obj(&cand_path);
+            let (obj, ok) = full_obj(
+                &cs.cand_path,
+                &mut cs.obj_line,
+                &mut cs.obj_kanji,
+                &mut cs.obj_spans,
+            );
             if ok && obj + MIN_JOINT_GAIN < best_obj {
                 best_obj = obj;
-                best_path = Some(cand_path.clone());
+                cs.best_path.clear();
+                cs.best_path.extend_from_slice(&cs.cand_path);
+                found_winner = true;
             }
         }
 
         // 6. Apply winning joint Cube Pruning path onto lattice node costs so
         //    Viterbi, N-best, join_drafts, and Zenz all see it cleanly.
-        let Some(winner) = best_path else {
+        if !found_winner {
             return;
-        };
+        }
+        let winner = &cs.best_path;
         let current_path_cost = |path: &[u32]| -> i32 {
             let mut cost = 0i32;
             let mut rid = bos_rid;
@@ -445,7 +657,7 @@ impl Converter {
             cost.saturating_add(self.dict.connection(rid, 0))
         };
         let cur_weigh = current_path_cost(weigh_path);
-        let cur_win = current_path_cost(&winner);
+        let cur_win = current_path_cost(winner);
         if cur_win < cur_weigh {
             return;
         }
@@ -457,7 +669,7 @@ impl Converter {
         let mut ui = 0usize;
         let mut prev_w_rid = bos_rid;
         let mut prev_u_rid = bos_rid;
-        let mut adjustments: Vec<(u32, i32)> = Vec::new();
+        cs.adjustments.clear();
         while wi < weigh_path.len() || ui < winner.len() {
             if wi < weigh_path.len() && ui < winner.len() && weigh_path[wi] == winner[ui] {
                 let rid = lat.nodes[weigh_path[wi] as usize].rid;
@@ -546,24 +758,25 @@ impl Converter {
                 for (idx, &id) in win_seg.iter().enumerate() {
                     let delta = base + i32::from((idx as i32) < rem);
                     if delta > 0 {
-                        adjustments.push((id, delta));
+                        cs.adjustments.push((id, delta));
                     }
                 }
             }
         }
-        let total_delta: i32 = adjustments
+        let total_delta: i32 = cs
+            .adjustments
             .iter()
             .fold(0i32, |acc, &(_, d)| acc.saturating_add(d));
-        if adjustments.is_empty()
-            || total_delta > CUBE_WINDOW.saturating_mul(adjustments.len() as i32)
+        if cs.adjustments.is_empty()
+            || total_delta > CUBE_WINDOW.saturating_mul(cs.adjustments.len() as i32)
         {
             return;
         }
-        let mut saved: Vec<(u32, i32)> = Vec::with_capacity(adjustments.len());
+        cs.saved.clear();
         let mut min_start = usize::MAX;
-        for &(id, delta) in &adjustments {
+        for &(id, delta) in &cs.adjustments {
             let nd = &mut lat.nodes[id as usize];
-            saved.push((id, nd.wcost));
+            cs.saved.push((id, nd.wcost));
             nd.wcost = nd.wcost.saturating_sub(delta);
             min_start = min_start.min(nd.start);
         }
@@ -572,7 +785,7 @@ impl Converter {
         // Keep the refinement only if Viterbi actually selects `winner`;
         // otherwise revert so an unscored hybrid can never win.
         if self.best_path(lat).as_deref() != Some(winner.as_slice()) {
-            for &(id, old_wcost) in &saved {
+            for &(id, old_wcost) in &cs.saved {
                 lat.nodes[id as usize].wcost = old_wcost;
             }
             lat.dirty_from = lat.dirty_from.min(min_start);

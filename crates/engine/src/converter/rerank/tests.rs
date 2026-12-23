@@ -777,3 +777,43 @@ fn contextual_ranking_preserves_personal_choices_and_other_model_edits() {
     reconcile_frame("かみをやぶる", &mut choices);
     assert_eq!(choices[0].cost, 200);
 }
+
+#[test]
+fn generate_spelled_accepts_personal_preserving_edit_and_rejects_dropping_one() {
+    struct GenReranker(&'static str);
+    impl Reranker for GenReranker {
+        fn choose(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+            None
+        }
+        fn generate_spelled(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Conversion,
+            _: &dyn Fn(&str) -> Option<i32>,
+        ) -> Option<String> {
+            Some(self.0.to_owned())
+        }
+    }
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+    let Ok(dict1) = crate::Dictionary::open(path) else {
+        return;
+    };
+    let Ok(dict2) = crate::Dictionary::open(path) else {
+        return;
+    };
+    let conv_keep =
+        Converter::new(dict1).with_reranker(Box::new(GenReranker("あした汽車を診ます")));
+    conv_keep.learn("きしゃ", "汽車");
+    let got_keep = conv_keep.convert_best("あしたきしゃをみます", &[], "")[0].surface();
+    assert_eq!(got_keep, "あした汽車を診ます");
+
+    let conv_drop =
+        Converter::new(dict2).with_reranker(Box::new(GenReranker("あした記者を診ます")));
+    conv_drop.learn("きしゃ", "汽車");
+    let got_drop = conv_drop.convert_best("あしたきしゃをみます", &[], "")[0].surface();
+    assert!(
+        got_drop.contains("汽車"),
+        "generation dropping learned word must be rejected: {got_drop}"
+    );
+}

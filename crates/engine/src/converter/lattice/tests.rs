@@ -1151,3 +1151,63 @@ fn auxiliary_join_respects_explicit_boundaries() {
         assert_eq!(conv.segment(words, &[left.len()])[0].reading, left);
     }
 }
+
+#[test]
+fn weigh_context_disambiguates_homophone_beside_learned_word() {
+    use crate::dict::{self, Dictionary, SourceEntry};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let entry = |reading: &str, surface: &str, cost| SourceEntry {
+        reading: reading.into(),
+        lid: 0,
+        rid: 0,
+        cost,
+        surface: surface.into(),
+    };
+    let mut dict_bytes = Vec::new();
+    dict::build(
+        &mut dict_bytes,
+        vec![
+            entry("あ", "あ", 100),
+            entry("れきし", "歴史", 100),
+            entry("れきし", "暦史", 300),
+            entry("か", "火", 100),
+            entry("か", "科", 200),
+        ],
+        &["名詞,一般,*,*,*,*,*".into()],
+        &[0i16],
+    )
+    .unwrap();
+    let pid = std::process::id();
+    let dict_path = std::env::temp_dir().join(format!("sweet-weigh-learned-{pid}.dict"));
+    let ctx_path = std::env::temp_dir().join(format!("sweet-weigh-learned-{pid}.ctx"));
+    std::fs::write(&dict_path, dict_bytes).unwrap();
+
+    const NGRAM_BYTES: usize = 8 + 4 * (65536 + (4 << 19) + (4 << 21) + (4 << 22));
+    const ID_BYTES: usize = 2 * (0xa000 - 0x4e00);
+    const PAIRS: usize = NGRAM_BYTES + 8 + ID_BYTES;
+    const FILE_BYTES: usize = PAIRS + 4096 * 4097 / 2;
+    let mut ctx_file = std::fs::File::create(&ctx_path).unwrap();
+    ctx_file.set_len(FILE_BYTES as u64).unwrap();
+    ctx_file.write_all(b"SWCTX001").unwrap();
+    ctx_file.seek(SeekFrom::Start(8 + 4 * '科' as u64)).unwrap();
+    ctx_file.write_all(&1_000_000_000u32.to_le_bytes()).unwrap();
+    ctx_file.seek(SeekFrom::Start(NGRAM_BYTES as u64)).unwrap();
+    ctx_file.write_all(b"SWPAIR01").unwrap();
+    drop(ctx_file);
+
+    let conv = Converter::new(Dictionary::open(&dict_path).unwrap())
+        .with_context_stats(&ctx_path)
+        .unwrap();
+    conv.learn("れきし", "暦史");
+    let text = format!("れきし{}か", "あ".repeat(16));
+    let got = conv.convert(&text, &[], 1)[0].surface();
+    assert!(got.starts_with("暦史"), "learned word must stay: {got}");
+    assert!(
+        got.ends_with('科'),
+        "context stats should still apply beside learned word: {got}"
+    );
+    drop(conv);
+    let _ = std::fs::remove_file(dict_path);
+    let _ = std::fs::remove_file(ctx_path);
+}

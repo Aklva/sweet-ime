@@ -281,11 +281,7 @@ impl Session {
         {
             let outcome = if live && !unresolved && !typo::has_unnatural_kana(&settled) {
                 let min_step_cost = if raw.len() <= 16 { 3800 } else { 4800 };
-                let live_ctx = if conv.has_reranker() {
-                    ""
-                } else {
-                    self.left_context.as_str()
-                };
+                let live_ctx = self.left_context.as_str();
                 let (converted, spans, applied_ctx) = conv
                     .convert_with_suspicious_spans_in_context(&settled, live_ctx, min_step_cost);
                 preconverted_settled = converted;
@@ -440,6 +436,13 @@ impl Session {
                         conv.convert_best(live_settled, &[], &self.left_context)
                             .into_iter()
                             .next()
+                    } else if !self.left_context.is_empty() {
+                        conv.convert_with_suspicious_spans_in_context(
+                            live_settled,
+                            &self.left_context,
+                            i32::MAX,
+                        )
+                        .0
                     } else {
                         conv.convert(live_settled, &[], 1).into_iter().next()
                     }

@@ -497,6 +497,59 @@ impl CostPrefix {
     }
 }
 
+#[derive(Default)]
+struct WeighScratch {
+    orig_wcosts: Vec<i32>,
+    orig_best: Vec<i32>,
+    line: Vec<u16>,
+    line_kanji: Vec<u16>,
+    offsets: Vec<usize>,
+    temp: Vec<u16>,
+    temp_kanji: Vec<u16>,
+    changes: Vec<(u32, i32)>,
+    branch: Vec<u32>,
+    saved: Vec<(u32, i32)>,
+}
+
+impl WeighScratch {
+    fn trim(&mut self) {
+        if self.orig_wcosts.capacity() > 4096 {
+            self.orig_wcosts.clear();
+            self.orig_wcosts.shrink_to(1024);
+            self.orig_best.clear();
+            self.orig_best.shrink_to(1024);
+        }
+        if self.line.capacity() > 1024 {
+            self.line.clear();
+            self.line.shrink_to(256);
+            self.line_kanji.clear();
+            self.line_kanji.shrink_to(256);
+        }
+        if self.offsets.capacity() > 512 {
+            self.offsets.clear();
+            self.offsets.shrink_to(128);
+        }
+        if self.temp.capacity() > 256 {
+            self.temp.clear();
+            self.temp.shrink_to(64);
+            self.temp_kanji.clear();
+            self.temp_kanji.shrink_to(64);
+        }
+        if self.changes.capacity() > 512 {
+            self.changes.clear();
+            self.changes.shrink_to(64);
+        }
+        if self.saved.capacity() > 512 {
+            self.saved.clear();
+            self.saved.shrink_to(64);
+        }
+        if self.branch.capacity() > 64 {
+            self.branch.clear();
+            self.branch.shrink_to(16);
+        }
+    }
+}
+
 struct ViterbiScratch {
     incoming: Vec<(u32, i32, u32)>,
     // Validate stale indices against the current list. One entry per
@@ -508,6 +561,8 @@ struct ViterbiScratch {
     cost_lattice: CostLattice,
     suffix: suffix::Suffix,
     live_cache: incremental::LivePrefixCache,
+    weigh: WeighScratch,
+    cube: cube::CubeScratch,
     lat_nodes: Vec<Node<'static>>,
     lat_end_head: Vec<u32>,
     lat_end_next: Vec<u32>,
@@ -531,6 +586,8 @@ impl ViterbiScratch {
             cost_lattice: CostLattice::default(),
             suffix: suffix::Suffix::default(),
             live_cache: incremental::LivePrefixCache::default(),
+            weigh: WeighScratch::default(),
+            cube: cube::CubeScratch::default(),
             lat_nodes: Vec::new(),
             lat_end_head: Vec::new(),
             lat_end_next: Vec::new(),
@@ -588,6 +645,8 @@ impl ViterbiScratch {
             self.cost_lattice.begin_head.shrink_to(256);
         }
         self.live_cache.trim();
+        self.weigh.trim();
+        self.cube.trim();
     }
 
     fn prepare(&mut self, pos_count: usize, span: usize) -> u32 {
@@ -1158,37 +1217,60 @@ impl Converter {
             return;
         };
         const WINDOW: i32 = 4000;
-        if path.iter().any(|&id| {
+        let has_personal = path.iter().any(|&id| {
             matches!(
                 lat.nodes[id as usize].origin,
                 Some(Origin::Learned | Origin::User | Origin::External)
             )
-        }) {
-            return;
-        }
-        let mut line = Vec::new();
-        let mut offsets = Vec::new();
+        });
+        let personal_spans: Vec<(usize, usize, &[u8])> = if has_personal {
+            path.iter()
+                .filter_map(|&id| {
+                    let n = &lat.nodes[id as usize];
+                    matches!(
+                        n.origin,
+                        Some(Origin::Learned | Origin::User | Origin::External)
+                    )
+                    .then_some((n.start, n.end, n.surface_bytes))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut ws = with_viterbi_scratch(|scratch| std::mem::take(&mut scratch.weigh));
+        ws.line.clear();
+        ws.line_kanji.clear();
+        ws.offsets.clear();
+        ws.temp.clear();
+        ws.temp_kanji.clear();
+        ws.changes.clear();
+        ws.branch.clear();
+        ws.saved.clear();
+        ws.orig_wcosts.clear();
+        ws.orig_best.clear();
         let context = active_context_line(left);
         // Short standalone readings need only local comparisons. Save a
         // copy of the original costs only for joint search.
-        let original = (text.chars().nth(15).is_some()
-            || (text.chars().nth(7).is_some() && !context.trim().is_empty()))
-        .then(|| {
-            let costs: Vec<i32> = lat.nodes.iter().map(|n| n.wcost).collect();
-            let best: Vec<i32> = lat.nodes.iter().map(|n| n.best).collect();
-            (costs, best, lat.nodes[EOS as usize].best)
-        });
+        let need_cube = !has_personal
+            && (text.chars().nth(15).is_some()
+                || (text.chars().nth(7).is_some() && !context.trim().is_empty()));
+        let orig_eos_best = if need_cube {
+            ws.orig_wcosts.extend(lat.nodes.iter().map(|n| n.wcost));
+            ws.orig_best.extend(lat.nodes.iter().map(|n| n.best));
+            Some(lat.nodes[EOS as usize].best)
+        } else {
+            None
+        };
         let from = context.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
-        append(&mut line, &context[from..]);
-        let ctx_end = line.len();
+        append(&mut ws.line, &context[from..]);
+        let ctx_end = ws.line.len();
         for &id in &path {
-            offsets.push(line.len());
-            append(&mut line, lat.nodes[id as usize].surface());
+            ws.offsets.push(ws.line.len());
+            append(&mut ws.line, lat.nodes[id as usize].surface());
         }
-        offsets.push(line.len());
-        let mut temp = Vec::new();
-        let mut changes = Vec::new();
-        let mut branch = Vec::with_capacity(6);
+        ws.offsets.push(ws.line.len());
+        ws.line_kanji
+            .extend(ws.line.iter().map(|&c| stats.kanji_id(c)));
 
         for (i, &id) in path.iter().enumerate() {
             let base = &lat.nodes[id as usize];
@@ -1197,8 +1279,8 @@ impl Converter {
             }
             let next = &lat.nodes[path.get(i + 1).copied().unwrap_or(EOS) as usize];
 
-            let b = offsets[i + 1];
-            let end = (b + 3).min(line.len());
+            let b = ws.offsets[i + 1];
+            let end = (b + 3).min(ws.line.len());
             let mut old = [None; 5];
 
             for alt in lat.ends_at(base.end) {
@@ -1215,11 +1297,11 @@ impl Converter {
                 }
                 let mut start_word = i;
                 let mut pred = alt;
-                branch.clear();
+                ws.branch.clear();
                 loop {
                     let other = &lat.nodes[pred as usize];
-                    branch.push(pred);
-                    if branch.len() > 5 || other.origin.is_some() {
+                    ws.branch.push(pred);
+                    if ws.branch.len() > 5 || other.origin.is_some() {
                         break;
                     }
                     let left = other.start;
@@ -1236,31 +1318,51 @@ impl Converter {
                         {
                             break;
                         }
-                        let a = offsets[start_word];
-                        temp.clear();
-                        temp.extend_from_slice(&line[a.saturating_sub(3)..a]);
-                        let start = temp.len();
-                        for &k in branch.iter().rev() {
-                            append(&mut temp, lat.nodes[k as usize].surface());
+                        let a = ws.offsets[start_word];
+                        ws.temp.clear();
+                        ws.temp.extend_from_slice(&ws.line[a.saturating_sub(3)..a]);
+                        let start = ws.temp.len();
+                        for &k in ws.branch.iter().rev() {
+                            append(&mut ws.temp, lat.nodes[k as usize].surface());
                         }
-                        let last = temp.len();
-                        if temp[start..] == line[a..b] {
+                        let last = ws.temp.len();
+                        if ws.temp[start..] == ws.line[a..b] {
                             break;
                         }
                         let kanji = |s: &[u16]| s.iter().any(|c| (0x4e00..=0x9fff).contains(c));
-                        if !kanji(&temp[start..]) || !kanji(&line[a..b]) {
+                        if !kanji(&ws.temp[start..]) || !kanji(&ws.line[a..b]) {
                             break;
                         }
-                        temp.extend_from_slice(&line[b..end]);
-                        let new = stats.score(&temp, start);
-                        let pairs =
-                            |word: &[u16]| stats.span_connection(&line, ctx_end, a, b, word, false);
+                        ws.temp.extend_from_slice(&ws.line[b..end]);
+                        let new = stats.score(&ws.temp, start);
+                        ws.temp_kanji.clear();
+                        ws.temp_kanji
+                            .extend(ws.temp[start..last].iter().map(|&c| stats.kanji_id(c)));
+                        let line_kanji = &ws.line_kanji;
                         let orig = *old[i - start_word].get_or_insert_with(|| {
-                            stats.score(&line[..end], a) + pairs(&line[a..b])
+                            stats.score(&ws.line[..end], a)
+                                + stats.span_connection_ids(
+                                    line_kanji,
+                                    ctx_end,
+                                    a,
+                                    b,
+                                    &line_kanji[a..b],
+                                    false,
+                                )
                         });
-                        let gain = new + pairs(&temp[start..last]) - orig - 0.5;
+                        let gain =
+                            new + stats.span_connection_ids(
+                                line_kanji,
+                                ctx_end,
+                                a,
+                                b,
+                                &ws.temp_kanji,
+                                false,
+                            ) - orig
+                                - 0.5;
                         if gain > 0.0 {
-                            changes.push((alt, (240.0 * gain).min(WINDOW as f32) as i32));
+                            ws.changes
+                                .push((alt, (240.0 * gain).min(WINDOW as f32) as i32));
                         }
                         break;
                     }
@@ -1271,25 +1373,50 @@ impl Converter {
                 }
             }
         }
-        for (id, gain) in changes {
+        if has_personal && !ws.changes.is_empty() {
+            ws.saved.reserve(ws.changes.len());
+            for &(id, _) in &ws.changes {
+                ws.saved.push((id, lat.nodes[id as usize].wcost));
+            }
+        }
+        for &(id, gain) in &ws.changes {
             let node = &mut lat.nodes[id as usize];
             node.wcost = node.wcost.saturating_sub(gain);
             lat.dirty_from = lat.dirty_from.min(node.start);
         }
         self.viterbi(lat);
-        if let Some((orig_wcosts, orig_best, orig_eos_best)) = original
+        if !personal_spans.is_empty() && !ws.saved.is_empty() {
+            let kept = self.best_path(lat).is_some_and(|new_path| {
+                personal_spans.iter().all(|&(ps, pe, psurf)| {
+                    new_path.iter().any(|&nid| {
+                        let n = &lat.nodes[nid as usize];
+                        n.start == ps && n.end == pe && n.surface_bytes == psurf
+                    })
+                })
+            });
+            if !kept {
+                for &(id, old_wcost) in &ws.saved {
+                    let node = &mut lat.nodes[id as usize];
+                    node.wcost = old_wcost;
+                    lat.dirty_from = lat.dirty_from.min(node.start);
+                }
+                self.viterbi(lat);
+            }
+        }
+        if let Some(orig_eos_best) = orig_eos_best
             && let Some(weigh_path) = self.best_path(lat)
         {
             self.cube_refine_context(
                 lat,
-                &orig_wcosts,
-                &orig_best,
+                &ws.orig_wcosts,
+                &ws.orig_best,
                 orig_eos_best,
                 stats,
-                &line[..ctx_end],
+                &ws.line[..ctx_end],
                 &weigh_path,
             );
         }
+        with_viterbi_scratch(|scratch| scratch.weigh = ws);
     }
 
     fn viterbi(&self, lat: &mut Lattice<'_>) {

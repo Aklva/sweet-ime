@@ -3,18 +3,13 @@
 use std::hash::{Hash, Hasher};
 use std::sync::{Condvar, Mutex};
 
-use sha2::{Digest, Sha256};
-
 use crate::converter::Conversion;
 
 use super::{FastDecision, Reranker};
 
-// The cache keys include whether the request collects model scores.
-/// Reranker key: (reading, left context, candidates, allow_generate, collect_scores).
-type RerankKey = std::sync::Arc<(String, String, Vec<Conversion>, bool, bool)>;
-
-/// Fast-path reranker key: (reading, left context, candidates, collect_scores).
-type FastKey = [u8; 32];
+// The cache keys are fast 128-bit fingerprints that include whether the
+// request collects model scores (process-local cache only).
+type CacheKey = [u8; 16];
 
 #[derive(Clone)]
 struct CheckedDecision {
@@ -22,16 +17,6 @@ struct CheckedDecision {
     // Dictionary entries outside the candidate pool can change independently.
     probes: Vec<(String, Option<i32>)>,
 }
-
-/// Generation cache key: (reading, left context, best total cost, best words'
-/// `(reading, surface, cost, learned, user)`, collect_scores).
-type GenerateKey = std::sync::Arc<(
-    String,
-    String,
-    i32,
-    Vec<(String, String, i32, bool, bool)>,
-    bool,
-)>;
 
 #[derive(Default)]
 pub(in crate::converter) struct RerankState {
@@ -48,17 +33,17 @@ struct Decisions {
     picks: Picks,
     generation: u64,
     /// Recent decisions, oldest first.
-    cache: Vec<(RerankKey, Scored<usize>)>,
+    cache: Vec<(CacheKey, Scored<usize>)>,
     /// Runs in progress on some thread.
-    running: Vec<RerankKey>,
+    running: Vec<CacheKey>,
     /// Recent generation outcomes (including `None`), oldest first.
-    gen_cache: Vec<(GenerateKey, Scored<String>)>,
+    gen_cache: Vec<(CacheKey, Scored<String>)>,
     /// Generation runs in progress on some thread.
-    gen_running: Vec<GenerateKey>,
+    gen_running: Vec<CacheKey>,
     /// Recent combined fast-path decisions (including `None` fallbacks).
-    fast_cache: Vec<(FastKey, Scored<CheckedDecision>)>,
+    fast_cache: Vec<(CacheKey, Scored<CheckedDecision>)>,
     /// Fast-path runs in progress on some thread.
-    fast_running: Vec<FastKey>,
+    fast_running: Vec<CacheKey>,
 }
 
 /// How long a conversion waits for another thread's identical reranker run
@@ -71,39 +56,90 @@ const RERANK_CACHE: usize = 16;
 // a fingerprint and an index for older picks. No text, generation results
 // or candidate lists are kept here. Eight slots per bucket, newest first.
 #[derive(Default)]
-struct Picks(Vec<[([u8; 32], u16); 8]>);
+struct Picks(Vec<[(CacheKey, u16); 8]>);
 
-#[derive(Default)]
-struct Fingerprint(Sha256);
-impl Hasher for Fingerprint {
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
+#[derive(Clone, Copy)]
+struct Fingerprint128 {
+    a: u64,
+    b: u64,
+}
+
+impl Default for Fingerprint128 {
+    fn default() -> Self {
+        Self {
+            a: 0x243f_6a88_85a3_08d3,
+            b: 0x1319_8a2e_0370_7344,
+        }
     }
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+impl Fingerprint128 {
+    fn finalize(self) -> CacheKey {
+        let lo = mix64(self.a ^ self.b.rotate_left(17));
+        let hi = mix64(self.b ^ self.a.rotate_left(29) ^ 0x9e37_79b9_7f4a_7c15);
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&lo.to_le_bytes());
+        out[8..].copy_from_slice(&hi.to_le_bytes());
+        out
+    }
+}
+
+impl Hasher for Fingerprint128 {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let len = bytes.len() as u64;
+        let mut a = self.a.wrapping_add(len.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut b = self.b.wrapping_add(len.wrapping_mul(0x517c_c1b7_2722_0a95));
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
+            a = mix64(a ^ word);
+            b = mix64(b.rotate_left(13) ^ word.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let word = u64::from_le_bytes(tail);
+            a = mix64(a ^ word);
+            b = mix64(b.rotate_left(13) ^ word.wrapping_mul(0x94d0_49bb_1331_11eb));
+        }
+        self.a = a;
+        self.b = b;
+    }
+
+    #[inline]
     fn finish(&self) -> u64 {
-        u64::from_le_bytes(self.0.clone().finalize()[..8].try_into().unwrap())
+        u64::from_le_bytes(self.finalize()[..8].try_into().unwrap())
     }
 }
 
 impl Picks {
     const BUCKETS: usize = 512;
 
-    fn bucket(key: &[u8; 32]) -> usize {
+    fn bucket(key: &CacheKey) -> usize {
         usize::from(u16::from_le_bytes([key[0], key[1]])) % Self::BUCKETS
     }
 
-    fn lookup(&self, key: &[u8; 32]) -> Option<usize> {
+    fn lookup(&self, key: &CacheKey) -> Option<usize> {
         self.0
             .get(Self::bucket(key))?
             .iter()
             .find_map(|(k, index)| (*index != u16::MAX && k == key).then_some(usize::from(*index)))
     }
 
-    fn insert(&mut self, key: [u8; 32], index: usize) {
+    fn insert(&mut self, key: CacheKey, index: usize) {
         if index >= usize::from(u16::MAX) {
             return;
         }
         if self.0.is_empty() {
-            self.0.resize(Self::BUCKETS, [([0; 32], u16::MAX); 8]);
+            self.0.resize(Self::BUCKETS, [([0; 16], u16::MAX); 8]);
         }
         let bucket = &mut self.0[Self::bucket(&key)];
         bucket.rotate_right(1);
@@ -151,9 +187,9 @@ impl RerankState {
         if crate::rerank_scores::enabled() || self.high_memory() {
             return compute();
         }
-        let mut h = Fingerprint::default();
+        let mut h = Fingerprint128::default();
         key.hash(&mut h);
-        let digest = h.0.finalize().into();
+        let digest = h.finalize();
         {
             let st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
             if st.generation == generation
@@ -299,13 +335,16 @@ impl RerankState {
         memoize: bool,
     ) -> Option<usize> {
         // Learning and `allow_generate` can change outcomes without changing surfaces.
-        let key: RerankKey = std::sync::Arc::new((
-            text.to_string(),
-            left_context.to_string(),
-            res.to_vec(),
+        let mut h = Fingerprint128::default();
+        (
+            text,
+            left_context,
+            res,
             allow_generate,
             crate::rerank_scores::enabled(),
-        ));
+        )
+            .hash(&mut h);
+        let key = h.finalize();
         self.coalesced_cache(
             key,
             memoize,
@@ -340,27 +379,29 @@ impl RerankState {
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
         memoize: bool,
     ) -> Option<String> {
-        let words = best
-            .segments
-            .iter()
-            .flat_map(|s| &s.words)
-            .map(|w| {
+        let mut h = Fingerprint128::default();
+        (
+            text,
+            left_context,
+            best.cost,
+            crate::rerank_scores::enabled(),
+            best.segments.len(),
+        )
+            .hash(&mut h);
+        for s in &best.segments {
+            s.words.len().hash(&mut h);
+            for w in &s.words {
                 (
-                    w.reading.clone(),
-                    w.surface.clone(),
+                    w.reading.as_str(),
+                    w.surface.as_str(),
                     w.cost,
                     w.learned,
                     w.user,
                 )
-            })
-            .collect();
-        let key: GenerateKey = std::sync::Arc::new((
-            text.to_string(),
-            left_context.to_string(),
-            best.cost,
-            words,
-            crate::rerank_scores::enabled(),
-        ));
+                    .hash(&mut h);
+            }
+        }
+        let key = h.finalize();
         self.coalesced_cache(
             key,
             memoize,
@@ -386,7 +427,7 @@ impl RerankState {
             return r.fast_decide(text, left_context, res, spelled_cost);
         }
         let scores = crate::rerank_scores::enabled();
-        let mut h = Fingerprint::default();
+        let mut h = Fingerprint128::default();
         (text, left_context, res, scores).hash(&mut h);
         // Fingerprints avoid retaining full candidate snapshots. Keep score
         // traces and requests under memory pressure on the small budget.
@@ -396,7 +437,7 @@ impl RerankState {
             512
         };
         self.coalesced_cache(
-            h.0.finalize().into(),
+            h.finalize(),
             true,
             limit,
             |d| (&mut d.fast_cache, &mut d.fast_running),

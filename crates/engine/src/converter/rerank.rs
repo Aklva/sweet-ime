@@ -567,9 +567,8 @@ impl Converter {
                 }
                 return res;
             }
-            let can_generate = boundaries.is_empty()
-                && res.first().is_some_and(|b| personal_spans(b).is_empty())
-                && super::extras::casual_phrases(text).next().is_none();
+            let can_generate =
+                boundaries.is_empty() && super::extras::casual_phrases(text).next().is_none();
             if let Some(i) =
                 self.rerank_index_opt(r.as_ref(), text, left_context, &res, can_generate)
                 && i > 0
@@ -582,7 +581,6 @@ impl Converter {
                 && still_needed()
                 && can_generate
                 && let Some(best) = res.first()
-                && personal_spans(best).is_empty()
                 && let Some(surface) = self.rerank.cached_generate(
                     r.as_ref(),
                     text,
@@ -604,9 +602,14 @@ impl Converter {
                     Some((scored, conversion)) if scored == surface => conversion,
                     _ => self.spell_in_context(text, &surface, left_context),
                 };
-                if conversion
-                    .as_ref()
-                    .is_some_and(|c| self.adds_lone_given_name(c, best))
+                let personal = personal_spans(best);
+                if (!personal.is_empty()
+                    && !conversion
+                        .as_ref()
+                        .is_some_and(|c| keeps_personal_words(c, &personal)))
+                    || conversion
+                        .as_ref()
+                        .is_some_and(|c| self.adds_lone_given_name(c, best))
                     || self.replaces_single_kanji_word_with_katakana(
                         &surface,
                         conversion.as_ref(),
