@@ -230,6 +230,31 @@ fn symbol_suggestions_leave_room_for_predictions() {
 }
 
 #[test]
+fn dates_follow_the_word_they_stand_for() {
+    for (reading, learned, expected) in [
+        ("きょう", None, &["今日"][..]),
+        ("きょう", Some("強"), &["強", "今日"]),
+        ("きのう", Some("昨日"), &["昨日"]),
+        ("きのう", Some("機能"), &["機能", "昨日"]),
+    ] {
+        let Some(c) = converter() else { return };
+        let c = c.with_history(sweet_engine::UserHistory::new());
+        if let Some(surface) = learned {
+            c.learn(reading, surface);
+        }
+        let mut s = plain();
+        type_and_convert(&mut s, &c, reading);
+        assert!(s.handle(&c, Key::Space));
+        let items = s.candidates().unwrap().items;
+        let date = items
+            .iter()
+            .position(|item| item.starts_with("20"))
+            .unwrap();
+        assert_eq!(items[..date], *expected, "{reading}: {items:?}");
+    }
+}
+
+#[test]
 fn symbol_conversion_keeps_candidates_beyond_the_first_page() {
     let Some(c) = converter() else { return };
     let mut s = plain();
