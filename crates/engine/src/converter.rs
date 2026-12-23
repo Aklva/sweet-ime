@@ -121,6 +121,15 @@ fn kanji_homophone(word: &Word) -> bool {
             .all(|c| "〇一二三四五六七八九十百千万億兆".contains(c))
 }
 
+/// Result of a combined live conversion step: conversion, suspicious kana
+/// spans, optional prefix predictions, and whether left context was applied.
+pub type LiveStepResult = (
+    Option<Conversion>,
+    Vec<(usize, usize)>,
+    Option<Vec<String>>,
+    bool,
+);
+
 /// The conversion API shared by the in-process converter and the v2.0.0
 /// remote core client. Keep this small: everything here is a wire method.
 pub trait ConverterApi: Send + Sync {
@@ -160,12 +169,7 @@ pub trait ConverterApi: Send + Sync {
         min_step_cost: i32,
         suggest_limit: usize,
         min_tail_chars: usize,
-    ) -> (
-        Option<Conversion>,
-        Vec<(usize, usize)>,
-        Option<Vec<String>>,
-        bool,
-    ) {
+    ) -> LiveStepResult {
         let (conversion, spans, applied_context) =
             self.convert_with_suspicious_spans_in_context(text, left_context, min_step_cost);
         let _ = (suggest_limit, min_tail_chars);

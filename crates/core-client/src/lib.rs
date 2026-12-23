@@ -778,12 +778,7 @@ impl ConverterApi for RemoteConverter {
         min_step_cost: i32,
         suggest_limit: usize,
         min_tail_chars: usize,
-    ) -> (
-        Option<Conversion>,
-        Vec<(usize, usize)>,
-        Option<Vec<String>>,
-        bool,
-    ) {
+    ) -> sweet_engine::LiveStepResult {
         match self.request(&Request::LiveStep {
             text: text.to_string(),
             left_context: left_context.to_string(),

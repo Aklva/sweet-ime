@@ -341,9 +341,7 @@ impl Zenz {
         // Keep the 24-character boundary exclusive here: a reading of exactly
         // VERY_LONG_READING_CHARS still uses the short window, while the search
         // heuristics treat that length as long. The values are tuned separately.
-        let context = if !self.is_xsmall() {
-            MAX_CONTEXT_CHARS
-        } else if reading_chars > VERY_LONG_READING_CHARS {
+        let context = if !self.is_xsmall() || reading_chars > VERY_LONG_READING_CHARS {
             MAX_CONTEXT_CHARS
         } else {
             14
@@ -844,9 +842,9 @@ impl Zenz {
                                 (Some(dsc), surv)
                             } else {
                                 let mut dsc = 0.0f32;
-                                for j in 0..n_d {
+                                for (j, &tok) in spec_draft.iter().enumerate().take(n_d) {
                                     let pn = draft_pred_node(j);
-                                    dsc += model::log_prob(row_at(pn), spec_draft[j] as usize);
+                                    dsc += model::log_prob(row_at(pn), tok as usize);
                                 }
                                 dsc += model::log_prob(row_at(draft_pred_node(n_d)), eos as usize);
                                 (Some(dsc), None)
@@ -2140,9 +2138,9 @@ impl ZenzReranker {
     // supported by the lattice. Keep the full margins for generated text
     // outside the candidate pool.
     fn lattice_weight(&self, reading_chars: usize) -> f32 {
-        if reading_chars >= 20 && self.zenz.is_xsmall() {
-            0.5
-        } else if reading_chars >= SHORT_READING_CHARS && self.zenz.is_small() {
+        if (reading_chars >= 20 && self.zenz.is_xsmall())
+            || (reading_chars >= SHORT_READING_CHARS && self.zenz.is_small())
+        {
             0.5
         } else {
             1.0
