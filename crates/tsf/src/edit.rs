@@ -8,10 +8,15 @@ use windows_core::{Result, implement};
 
 type EditFn = Box<dyn Fn(u32) -> Result<()>>;
 
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, Agile = false)]
 struct EditSession {
     f: EditFn,
 }
+
+// SAFETY: TSF edit sessions are created and invoked exclusively on the owning
+// STA thread (`ThreadingModel = Apartment`) and never accessed concurrently.
+unsafe impl Send for EditSession {}
+unsafe impl Sync for EditSession {}
 
 impl ITfEditSession_Impl for EditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {

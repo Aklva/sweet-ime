@@ -27,7 +27,7 @@ use windows_core::{
 
 const CLSID_SWEET_IME: GUID = GUID::from_u128(0x7e1d3c2a_5b8f_4c1e_9a3d_2f6b8c4e1a01);
 
-#[implement(ITextStoreACP)]
+#[implement(ITextStoreACP, Agile = false)]
 struct TextStore {
     text: RefCell<Vec<u16>>,
     sel: Cell<(i32, i32)>,
@@ -39,6 +39,10 @@ struct TextStore {
     /// The "application" window the document lives in.
     hwnd: HWND,
 }
+
+// SAFETY: The TSF harness runs COM in a single-threaded apartment (`COINIT_APARTMENTTHREADED`).
+unsafe impl Send for TextStore {}
+unsafe impl Sync for TextStore {}
 
 impl TextStore {
     fn len(&self) -> i32 {
@@ -657,7 +661,10 @@ unsafe fn hot_swap(
         );
         check(
             "shim forwards settings name",
-            tip.cast::<ITfFunction>()?.GetDisplayName()?.to_string(),
+            tip.cast::<ITfFunction>()?
+                .GetDisplayName()?
+                .display()
+                .to_string(),
             "Sweet IME の設定",
             fails,
         );
@@ -678,7 +685,10 @@ unsafe fn hot_swap(
         );
         check(
             "new core answers",
-            tip.cast::<ITfFunction>()?.GetDisplayName()?.to_string(),
+            tip.cast::<ITfFunction>()?
+                .GetDisplayName()?
+                .display()
+                .to_string(),
             "Sweet IME の設定",
             fails,
         );
@@ -871,7 +881,7 @@ fn main() -> Result<()> {
         pump();
         // Windows language settings open the options through ITfFnConfigure.
         let configure: windows::Win32::UI::TextServices::ITfFnConfigure = tip.cast()?;
-        let name = configure.GetDisplayName()?.to_string();
+        let name = configure.GetDisplayName()?.display().to_string();
         if std::env::var_os("SWEET_TEST_CONFIGURE").is_some() {
             configure.Show(HWND::default(), 0x0411, &GUID::zeroed())?;
         }
@@ -1971,7 +1981,12 @@ fn main() -> Result<()> {
                 }
             }
             match found {
-                Some(b) => check("mode indicator", b.GetText()?.to_string(), "あ", &mut fails),
+                Some(b) => check(
+                    "mode indicator",
+                    b.GetText()?.display().to_string(),
+                    "あ",
+                    &mut fails,
+                ),
                 None => println!("skip mode indicator (TIP not registered)"),
             }
         }

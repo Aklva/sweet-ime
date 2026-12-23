@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 windows-core = "0.101"
 
 [dependencies.windows]
-version = "0.62"
+version = "0.101"
 features = [
     "Win32_Foundation",
     "Win32_Security",

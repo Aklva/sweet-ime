@@ -775,12 +775,12 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                 RowKind::Separator => {
                     rt.DrawLine(
                         Vector2 {
-                            X: pad + 10.0,
-                            Y: cy,
+                            x: pad + 10.0,
+                            y: cy,
                         },
                         Vector2 {
-                            X: (width - pad - 10.0).max(pad + 10.0),
-                            Y: cy,
+                            x: (width - pad - 10.0).max(pad + 10.0),
+                            y: cy,
                         },
                         &sep_brush,
                         1.0,
@@ -790,14 +790,14 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                 }
                 RowKind::Radio { selected, .. } => {
                     let outer = D2D1_ELLIPSE {
-                        point: Vector2 { X: icon_cx, Y: cy },
+                        point: Vector2 { x: icon_cx, y: cy },
                         radiusX: 6.2,
                         radiusY: 6.2,
                     };
                     if *selected {
                         rt.DrawEllipse(&outer, &accent_brush, 1.5, None);
                         let inner = D2D1_ELLIPSE {
-                            point: Vector2 { X: icon_cx, Y: cy },
+                            point: Vector2 { x: icon_cx, y: cy },
                             radiusX: 3.0,
                             radiusY: 3.0,
                         };
@@ -824,8 +824,8 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                         }
                         rt.DrawTextLayout(
                             Vector2 {
-                                X: right_edge - 22.0,
-                                Y: cy - 9.5,
+                                x: right_edge - 22.0,
+                                y: cy - 9.5,
                             },
                             badge_layout,
                             if *selected { &accent_brush } else { &sub_brush },
@@ -837,7 +837,7 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                     if *checked {
                         rt.FillEllipse(
                             &D2D1_ELLIPSE {
-                                point: Vector2 { X: icon_cx, Y: cy },
+                                point: Vector2 { x: icon_cx, y: cy },
                                 radiusX: 6.2,
                                 radiusY: 6.2,
                             },
@@ -845,7 +845,7 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                         );
                         rt.FillEllipse(
                             &D2D1_ELLIPSE {
-                                point: Vector2 { X: icon_cx, Y: cy },
+                                point: Vector2 { x: icon_cx, y: cy },
                                 radiusX: 3.8,
                                 radiusY: 3.8,
                             },
@@ -854,7 +854,7 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                     } else {
                         rt.DrawEllipse(
                             &D2D1_ELLIPSE {
-                                point: Vector2 { X: icon_cx, Y: cy },
+                                point: Vector2 { x: icon_cx, y: cy },
                                 radiusX: 4.6,
                                 radiusY: 4.6,
                             },
@@ -878,8 +878,8 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                         rt.FillEllipse(
                             &D2D1_ELLIPSE {
                                 point: Vector2 {
-                                    X: right_edge - 9.0,
-                                    Y: cy,
+                                    x: right_edge - 9.0,
+                                    y: cy,
                                 },
                                 radiusX: 6.0,
                                 radiusY: 6.0,
@@ -892,8 +892,8 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                         rt.FillEllipse(
                             &D2D1_ELLIPSE {
                                 point: Vector2 {
-                                    X: right_edge - 25.0,
-                                    Y: cy,
+                                    x: right_edge - 25.0,
+                                    y: cy,
                                 },
                                 radiusX: 5.4,
                                 radiusY: 5.4,
@@ -909,12 +909,12 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                             let y2 = cy + 3.2;
                             rt.DrawLine(
                                 Vector2 {
-                                    X: icon_cx - 5.5,
-                                    Y: y1,
+                                    x: icon_cx - 5.5,
+                                    y: y1,
                                 },
                                 Vector2 {
-                                    X: icon_cx + 5.5,
-                                    Y: y1,
+                                    x: icon_cx + 5.5,
+                                    y: y1,
                                 },
                                 &sub_brush,
                                 1.4,
@@ -922,12 +922,12 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                             );
                             rt.DrawLine(
                                 Vector2 {
-                                    X: icon_cx - 5.5,
-                                    Y: y2,
+                                    x: icon_cx - 5.5,
+                                    y: y2,
                                 },
                                 Vector2 {
-                                    X: icon_cx + 5.5,
-                                    Y: y2,
+                                    x: icon_cx + 5.5,
+                                    y: y2,
                                 },
                                 &sub_brush,
                                 1.4,
@@ -935,16 +935,16 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                             );
                             let k1 = D2D1_ELLIPSE {
                                 point: Vector2 {
-                                    X: icon_cx - 2.0,
-                                    Y: y1,
+                                    x: icon_cx - 2.0,
+                                    y: y1,
                                 },
                                 radiusX: 2.0,
                                 radiusY: 2.0,
                             };
                             let k2 = D2D1_ELLIPSE {
                                 point: Vector2 {
-                                    X: icon_cx + 2.0,
-                                    Y: y2,
+                                    x: icon_cx + 2.0,
+                                    y: y2,
                                 },
                                 radiusX: 2.0,
                                 radiusY: 2.0,
@@ -957,7 +957,7 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                         ActionIcon::Info => {
                             rt.DrawEllipse(
                                 &D2D1_ELLIPSE {
-                                    point: Vector2 { X: icon_cx, Y: cy },
+                                    point: Vector2 { x: icon_cx, y: cy },
                                     radiusX: 6.0,
                                     radiusY: 6.0,
                                 },
@@ -967,12 +967,12 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                             );
                             rt.DrawLine(
                                 Vector2 {
-                                    X: icon_cx,
-                                    Y: cy - 0.5,
+                                    x: icon_cx,
+                                    y: cy - 0.5,
                                 },
                                 Vector2 {
-                                    X: icon_cx,
-                                    Y: cy + 3.0,
+                                    x: icon_cx,
+                                    y: cy + 3.0,
                                 },
                                 &sub_brush,
                                 1.5,
@@ -981,8 +981,8 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                             rt.FillEllipse(
                                 &D2D1_ELLIPSE {
                                     point: Vector2 {
-                                        X: icon_cx,
-                                        Y: cy - 3.0,
+                                        x: icon_cx,
+                                        y: cy - 3.0,
                                     },
                                     radiusX: 0.9,
                                     radiusY: 0.9,
@@ -994,8 +994,8 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                     if let Some((hint_layout, _)) = &hints[i] {
                         rt.DrawTextLayout(
                             Vector2 {
-                                X: right_edge - 64.0,
-                                Y: rect.top,
+                                x: right_edge - 64.0,
+                                y: rect.top,
                             },
                             hint_layout,
                             &sub_muted,
@@ -1006,19 +1006,19 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
                         let rx = right_edge - 2.0;
                         rt.DrawLine(
                             Vector2 {
-                                X: rx - 4.0,
-                                Y: cy - 4.0,
+                                x: rx - 4.0,
+                                y: cy - 4.0,
                             },
-                            Vector2 { X: rx, Y: cy },
+                            Vector2 { x: rx, y: cy },
                             &sub_muted,
                             1.4,
                             stroke_round,
                         );
                         rt.DrawLine(
-                            Vector2 { X: rx, Y: cy },
+                            Vector2 { x: rx, y: cy },
                             Vector2 {
-                                X: rx - 4.0,
-                                Y: cy + 4.0,
+                                x: rx - 4.0,
+                                y: cy + 4.0,
                             },
                             &sub_muted,
                             1.4,
@@ -1030,8 +1030,8 @@ fn render_menu_surface(rt: &ID2D1RenderTarget, frame: &MenuFrame) -> Result<()> 
             if let Some((layout, h)) = &labels[i] {
                 rt.DrawTextLayout(
                     Vector2 {
-                        X: text_x,
-                        Y: rect.top + (ROW_H - h) / 2.0,
+                        x: text_x,
+                        y: rect.top + (ROW_H - h) / 2.0,
                     },
                     layout,
                     &text_brush,

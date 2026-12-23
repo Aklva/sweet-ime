@@ -210,11 +210,18 @@ struct State {
     ITfThreadFocusSink,
     ITfDisplayAttributeProvider,
     ITfFnConfigure,
-    ITfFunction
+    ITfFunction,
+    Agile = false
 )]
 pub struct Shim {
     st: RefCell<State>,
 }
+
+// SAFETY: The TSF shim is registered with `ThreadingModel = Apartment` (STA)
+// and only accessed from its owning apartment thread; `RefCell::try_borrow_mut`
+// guards same-thread reentrancy.
+unsafe impl Send for Shim {}
+unsafe impl Sync for Shim {}
 
 impl Shim {
     pub fn new() -> Self {

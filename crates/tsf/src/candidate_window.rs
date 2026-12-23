@@ -1665,7 +1665,7 @@ pub(crate) fn make_rainbow_border(rt: &ID2D1RenderTarget) -> Result<RainbowBorde
         let stops =
             rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_WRAP)?;
         let properties = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            endPoint: windows_numerics::Vector2 { X: 1.0, Y: 0.0 },
+            endPoint: windows_numerics::Vector2 { x: 1.0, y: 0.0 },
             ..Default::default()
         };
         rt.CreateLinearGradientBrush(&properties, None, &stops)
@@ -1699,12 +1699,12 @@ pub(crate) fn draw_rainbow_border(
     let slide = |brush: &ID2D1LinearGradientBrush, travel: f32| unsafe {
         let phase = travel.fract();
         brush.SetStartPoint(Vector2 {
-            X: width * phase,
-            Y: height * phase,
+            x: width * phase,
+            y: height * phase,
         });
         brush.SetEndPoint(Vector2 {
-            X: width * (1.0 + phase),
-            Y: height * (1.0 + phase),
+            x: width * (1.0 + phase),
+            y: height * (1.0 + phase),
         });
     };
     slide(&brushes.colors, elapsed / 1.2);
@@ -1981,8 +1981,8 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
 
         if let Some((layout, metrics)) = &st.input {
             let origin = windows_numerics::Vector2 {
-                X: pad + INPUT_PAD,
-                Y: pad + (INPUT_H - metrics.height) / 2.0,
+                x: pad + INPUT_PAD,
+                y: pad + (INPUT_H - metrics.height) / 2.0,
             };
             rt.DrawTextLayout(
                 origin,
@@ -2046,12 +2046,12 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
                 let y = ((y * st.scale).floor() + thickness / 2.0) / st.scale;
                 rt.DrawLine(
                     windows_numerics::Vector2 {
-                        X: pad + SEPARATOR_INSET,
-                        Y: y,
+                        x: pad + SEPARATOR_INSET,
+                        y,
                     },
                     windows_numerics::Vector2 {
-                        X: (width - pad - SEPARATOR_INSET).max(pad),
-                        Y: y,
+                        x: (width - pad - SEPARATOR_INSET).max(pad),
+                        y,
                     },
                     separator,
                     thickness / st.scale,
@@ -2068,15 +2068,15 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
                 && let Some(Some((l, h))) = st.index_layouts.get(i)
             {
                 let origin = windows_numerics::Vector2 {
-                    X: pad + 12.0,
-                    Y: y + (ROW_H - h) / 2.0,
+                    x: pad + 12.0,
+                    y: y + (ROW_H - h) / 2.0,
                 };
                 rt.DrawTextLayout(origin, l, sub, Default::default());
             }
             if let Some((layout, height)) = row {
                 let origin = windows_numerics::Vector2 {
-                    X: pad + INDEX_W,
-                    Y: y + (ROW_H - height) / 2.0,
+                    x: pad + INDEX_W,
+                    y: y + (ROW_H - height) / 2.0,
                 };
                 rt.DrawTextLayout(
                     origin,
@@ -2095,8 +2095,8 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
         {
             let y = rows.bottom;
             let origin = windows_numerics::Vector2 {
-                X: (width - pad - 10.0 - fw).max(pad),
-                Y: y + (FOOTER_H - fh) / 2.0 - 2.0,
+                x: (width - pad - 10.0 - fw).max(pad),
+                y: y + (FOOTER_H - fh) / 2.0 - 2.0,
             };
             rt.DrawTextLayout(origin, l, sub, Default::default());
         }
