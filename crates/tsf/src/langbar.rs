@@ -123,7 +123,7 @@ fn menu_entries(open: bool, private: bool) -> [MenuEntry; 7] {
 
 type ButtonHandler = Box<dyn Fn(ButtonEvent)>;
 
-#[implement(ITfLangBarItemButton, ITfLangBarItem, ITfSource)]
+#[implement(ITfLangBarItemButton, ITfLangBarItem, ITfSource, Agile = false)]
 pub struct ModeButton {
     open: Cell<bool>,
     private: Cell<bool>,
@@ -135,6 +135,11 @@ pub struct ModeButton {
     sinks: RefCell<Vec<(u32, ITfLangBarItemSink)>>,
     on_event: RefCell<Option<ButtonHandler>>,
 }
+
+// SAFETY: `ModeButton` is owned by the STA TSF text service
+// (`ThreadingModel = Apartment`) and only accessed on its apartment thread.
+unsafe impl Send for ModeButton {}
+unsafe impl Sync for ModeButton {}
 
 impl ModeButton {
     pub(crate) fn new(
@@ -501,8 +506,8 @@ fn render_icon_d2d(
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: Vector2 {
-                            X: side / 2.0,
-                            Y: side / 2.0,
+                            x: side / 2.0,
+                            y: side / 2.0,
                         },
                         radiusX: side / 2.0 - inset,
                         radiusY: side / 2.0 - inset,
@@ -527,8 +532,8 @@ fn render_icon_d2d(
         }
         rt.DrawTextLayout(
             Vector2 {
-                X: 0.0,
-                Y: -side * 0.03,
+                x: 0.0,
+                y: -side * 0.03,
             },
             &layout,
             &fg_brush,
@@ -537,8 +542,8 @@ fn render_icon_d2d(
         if let Some((halo_brush, red_brush)) = private_brushes {
             let radius = (side * 0.165).max(2.2);
             let center = Vector2 {
-                X: side - radius - 0.5,
-                Y: side - radius - 0.5,
+                x: side - radius - 0.5,
+                y: side - radius - 0.5,
             };
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
@@ -817,18 +822,21 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo};
     use windows_core::{ComObject, OutRef, PCWSTR};
 
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
     #[implement(ITfLangBarItemSink)]
-    struct Sink(Rc<Cell<u32>>);
+    struct Sink(Arc<AtomicU32>);
 
     impl ITfLangBarItemSink_Impl for Sink_Impl {
         fn OnUpdate(&self, flags: u32) -> Result<()> {
-            self.0.set(self.0.get() | flags);
+            self.0.fetch_or(flags, Ordering::Relaxed);
             Ok(())
         }
     }
 
     #[implement(ITfMenu)]
-    struct RecordingMenu(Rc<RefCell<Vec<(u32, u32, String)>>>);
+    struct RecordingMenu(Arc<Mutex<Vec<(u32, u32, String)>>>);
 
     impl ITfMenu_Impl for RecordingMenu_Impl {
         fn AddMenuItem(
@@ -847,21 +855,21 @@ mod tests {
                 let wide = unsafe { std::slice::from_raw_parts(pch.0, cch as usize) };
                 String::from_utf16_lossy(wide)
             };
-            self.0.borrow_mut().push((uid, dwflags, text));
+            self.0.lock().unwrap().push((uid, dwflags, text));
             Ok(())
         }
     }
 
     #[test]
     fn init_menu_adds_the_taskbar_items() {
-        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
         let menu: ITfMenu = RecordingMenu(recorded.clone()).into();
         let obj = ComObject::new(ModeButton::new(true, false, ModeIconStyle::Current, |_| {}));
         let button: ITfLangBarItemButton = obj.to_interface();
         unsafe {
             button.InitMenu(&menu).unwrap();
         }
-        let items = recorded.borrow();
+        let items = recorded.lock().unwrap();
         assert_eq!(items.len(), 7);
         assert_eq!(
             items[0],
@@ -895,10 +903,10 @@ mod tests {
                 TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY
             );
             assert_eq!(info.dwStyle & TF_LBI_STYLE_BTN_MENU, 0);
-            assert_eq!(button.GetText().unwrap().to_string(), "あ");
+            assert_eq!(button.GetText().unwrap().display().to_string(), "あ");
 
-            let updates1 = Rc::new(Cell::new(0));
-            let updates2 = Rc::new(Cell::new(0));
+            let updates1 = Arc::new(AtomicU32::new(0));
+            let updates2 = Arc::new(AtomicU32::new(0));
             let sink1: ITfLangBarItemSink = Sink(updates1.clone()).into();
             let sink2: ITfLangBarItemSink = Sink(updates2.clone()).into();
             let src: ITfSource = button.cast().unwrap();
@@ -907,16 +915,16 @@ mod tests {
             assert_ne!(cookie1, cookie2);
 
             obj.set_open(false);
-            assert_eq!(button.GetText().unwrap().to_string(), "A");
-            assert_ne!(updates1.get() & TF_LBI_ICON, 0);
-            assert_ne!(updates2.get() & TF_LBI_ICON, 0);
+            assert_eq!(button.GetText().unwrap().display().to_string(), "A");
+            assert_ne!(updates1.load(Ordering::Relaxed) & TF_LBI_ICON, 0);
+            assert_ne!(updates2.load(Ordering::Relaxed) & TF_LBI_ICON, 0);
 
             src.UnadviseSink(cookie1).unwrap();
-            updates1.set(0);
-            updates2.set(0);
+            updates1.store(0, Ordering::Relaxed);
+            updates2.store(0, Ordering::Relaxed);
             obj.set_private(true);
-            assert_eq!(updates1.get(), 0);
-            assert_ne!(updates2.get() & TF_LBI_ICON, 0);
+            assert_eq!(updates1.load(Ordering::Relaxed), 0);
+            assert_ne!(updates2.load(Ordering::Relaxed) & TF_LBI_ICON, 0);
 
             let pt = POINT { x: 120, y: 340 };
             button

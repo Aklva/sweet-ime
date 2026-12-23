@@ -182,7 +182,8 @@ pub(crate) fn preserved_guid(i: usize) -> GUID {
     ITfDisplayAttributeProvider,
     ITfCompartmentEventSink,
     ITfFnConfigure,
-    ITfFunction
+    ITfFunction,
+    Agile = false
 )]
 pub struct TextService {
     st: RefCell<State>,
@@ -191,6 +192,12 @@ pub struct TextService {
     window_hwnd: std::cell::Cell<isize>,
     indicator_hwnd: std::cell::Cell<isize>,
 }
+
+// SAFETY: `TextService` is a TSF COM object registered with
+// `ThreadingModel = Apartment` (STA) and only invoked on its owning apartment
+// thread; `RefCell::try_borrow_mut` guards same-thread reentrancy.
+unsafe impl Send for TextService {}
+unsafe impl Sync for TextService {}
 
 impl TextService {
     pub fn new() -> Self {

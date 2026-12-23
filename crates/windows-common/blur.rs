@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::sync::Mutex;
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
@@ -14,13 +14,13 @@ use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
     GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
 };
-use windows_core::{GUID, HSTRING, Interface, PCWSTR, Result, implement};
+use windows_core::{AgileReference, GUID, HSTRING, Interface, PCWSTR, Result, implement};
 use windows_numerics::Vector2;
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct GaussianBlur {
-    name: RefCell<HSTRING>,
-    source: IGraphicsEffectSource,
+    name: Mutex<HSTRING>,
+    source: AgileReference<IGraphicsEffectSource>,
     deviation: f32,
 }
 
@@ -28,11 +28,11 @@ impl IGraphicsEffectSource_Impl for GaussianBlur_Impl {}
 
 impl IGraphicsEffect_Impl for GaussianBlur_Impl {
     fn Name(&self) -> Result<HSTRING> {
-        Ok(self.name.borrow().clone())
+        Ok(self.name.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     fn SetName(&self, name: &HSTRING) -> Result<()> {
-        self.name.replace(name.clone());
+        *self.name.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
         Ok(())
     }
 }
@@ -72,7 +72,7 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlur_Impl {
 
     fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
         match index {
-            0 => Ok(self.source.clone()),
+            0 => self.source.resolve(),
             _ => Err(E_INVALIDARG.into()),
         }
     }
@@ -94,16 +94,18 @@ pub(super) fn custom_blur(
     let target = unsafe { desktop.CreateDesktopWindowTarget(hwnd, false) }
         .inspect_err(|error| report("create desktop window target", error))?;
     let parameter = HSTRING::from("Backdrop");
+    let source: IGraphicsEffectSource =
+        CompositionEffectSourceParameter::Create(&parameter)?.cast()?;
     let effect: IGraphicsEffect = GaussianBlur {
-        name: RefCell::new(HSTRING::new()),
-        source: CompositionEffectSourceParameter::Create(&parameter)?.cast()?,
+        name: Mutex::new(HSTRING::new()),
+        source: AgileReference::new(&source)?,
         deviation,
     }
     .into();
     let brush = compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
     brush.SetSourceParameter(&parameter, &compositor.CreateBackdropBrush()?)?;
     let visual = compositor.CreateSpriteVisual()?;
-    visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+    visual.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
     visual.SetBrush(&brush)?;
     target.SetRoot(&visual)?;
     Ok(BlurComposition {

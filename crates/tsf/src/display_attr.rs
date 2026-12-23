@@ -1,7 +1,7 @@
 //! Display attributes (underlines) for the composition string.
 
 use crate::{GUID_ATTR_CONVERTED, GUID_ATTR_FOCUSED, GUID_ATTR_INPUT};
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::Foundation::{E_INVALIDARG, S_FALSE};
 use windows::Win32::UI::TextServices::{
     IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl, ITfDisplayAttributeInfo,
@@ -72,13 +72,16 @@ pub fn info(guid: &GUID) -> Result<ITfDisplayAttributeInfo> {
 
 #[implement(IEnumTfDisplayAttributeInfo)]
 pub struct EnumInfo {
-    pos: Cell<usize>,
+    pos: AtomicUsize,
 }
 
 impl EnumInfo {
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> IEnumTfDisplayAttributeInfo {
-        EnumInfo { pos: Cell::new(0) }.into()
+        EnumInfo {
+            pos: AtomicUsize::new(0),
+        }
+        .into()
     }
 }
 
@@ -86,7 +89,7 @@ impl IEnumTfDisplayAttributeInfo_Impl for EnumInfo_Impl {
     fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
         crate::guard(|| {
             Ok(EnumInfo {
-                pos: Cell::new(self.pos.get()),
+                pos: AtomicUsize::new(self.pos.load(Ordering::Relaxed)),
             }
             .into())
         })
@@ -102,9 +105,13 @@ impl IEnumTfDisplayAttributeInfo_Impl for EnumInfo_Impl {
                 return Err(E_INVALIDARG.into());
             }
             let mut n = 0u32;
-            while n < count && self.pos.get() < ALL.len() {
-                unsafe { out.add(n as usize).write(Some(info(&ALL[self.pos.get()])?)) };
-                self.pos.set(self.pos.get() + 1);
+            while n < count {
+                let idx = self.pos.load(Ordering::Relaxed);
+                if idx >= ALL.len() {
+                    break;
+                }
+                unsafe { out.add(n as usize).write(Some(info(&ALL[idx])?)) };
+                self.pos.store(idx + 1, Ordering::Relaxed);
                 n += 1;
             }
             if !fetched.is_null() {
@@ -119,14 +126,17 @@ impl IEnumTfDisplayAttributeInfo_Impl for EnumInfo_Impl {
     }
     fn Reset(&self) -> Result<()> {
         crate::guard(|| {
-            self.pos.set(0);
+            self.pos.store(0, Ordering::Relaxed);
             Ok(())
         })
     }
     fn Skip(&self, count: u32) -> Result<()> {
         crate::guard(|| {
-            let p = self.pos.get().saturating_add(count as usize);
-            self.pos.set(p.min(ALL.len()));
+            let p = self
+                .pos
+                .load(Ordering::Relaxed)
+                .saturating_add(count as usize);
+            self.pos.store(p.min(ALL.len()), Ordering::Relaxed);
             if p <= ALL.len() {
                 Ok(())
             } else {
