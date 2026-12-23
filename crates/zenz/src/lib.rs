@@ -1864,10 +1864,10 @@ impl ZenzReranker {
         let cfg = &zenz.model.cfg;
         let (mix, override_margin, generate_margin, generate_margin_long, generate_spelled_margin) =
             match (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size) {
-                (model::Arch::Gpt2, 12, 768, 6000) => (0.75, 0.85, 2.50, 2.00, 1.50),
+                (model::Arch::Gpt2, 12, 768, 6000) => (0.70, 0.80, 2.00, 0.40, 1.20),
                 (model::Arch::Gpt2, 6, 512, 6000) => (0.80, 1.00, 3.0, 3.0, 2.0),
                 (model::Arch::Llama, _, e, _) if e <= 512 => (0.70, 0.35, 3.0, 3.0, 2.0),
-                _ => (0.75, 0.85, 2.50, 2.00, 1.50),
+                _ => (0.70, 0.80, 2.00, 0.40, 1.20),
             };
         Self {
             zenz,
@@ -2122,6 +2122,8 @@ impl ZenzReranker {
     fn lattice_weight(&self, reading_chars: usize) -> f32 {
         if reading_chars >= 20 && self.zenz.is_xsmall() {
             0.5
+        } else if reading_chars >= SHORT_READING_CHARS && self.zenz.is_small() {
+            0.5
         } else {
             1.0
         }
@@ -2153,6 +2155,9 @@ impl ZenzReranker {
         if mid || self.lattice_weight(len) == 1.0 {
             return mix;
         }
+        if self.zenz.is_small() {
+            return mix * self.lattice_weight(len);
+        }
         // Trust a local correction more than a rewrite that changes
         // several spans and the number of characters at the same time.
         if !separate_edits(best, generated) {
@@ -2167,13 +2172,19 @@ impl ZenzReranker {
     fn effective_override(&self, reading_chars: usize, mid_sentence: bool) -> f32 {
         if mid_sentence {
             0.0
+        } else if reading_chars >= SHORT_READING_CHARS && self.zenz.is_small() {
+            self.override_margin * 0.25
         } else {
             self.override_margin * self.lattice_weight(reading_chars)
         }
     }
 
-    fn effective_spelled_margin(&self, _reading_chars: usize) -> f32 {
-        self.generate_spelled_margin
+    fn effective_spelled_margin(&self, reading_chars: usize) -> f32 {
+        if reading_chars >= SHORT_READING_CHARS && self.zenz.is_small() {
+            self.generate_spelled_margin * 0.35
+        } else {
+            self.generate_spelled_margin
+        }
     }
 
     /// Counts raw UTF-8 byte-fallback tokens belonging to multi-character
@@ -3231,8 +3242,10 @@ impl sweet_engine::Reranker for ZenzReranker {
                 // phonetic guess, even without committed context.
                 let gap = cost.saturating_sub(first.cost);
                 if ((local && gap > cost_window)
-                    || ((self.zenz.is_xsmall() || self.zenz.is_small())
+                    || (self.zenz.is_xsmall() && left_context.is_empty() && gap > 3000)
+                    || (self.zenz.is_small()
                         && left_context.is_empty()
+                        && reading_chars < SHORT_READING_CHARS
                         && gap > 3000))
                     && changes_kanji(&best_surface, &generated)
                     && best_surface.chars().count() == generated.chars().count()
@@ -3823,7 +3836,19 @@ mod tests {
         let Ok(dict) = Dictionary::open(format!("{root}system.dict")) else {
             return;
         };
-        let conv = Converter::new(dict).with_reranker(Box::new(ZenzReranker::new(model)));
+        let reranker = ZenzReranker::new(model);
+        assert_eq!(reranker.effective_mix(10, false), reranker.mix);
+        assert_eq!(reranker.effective_mix(15, false), reranker.mix);
+        assert_eq!(reranker.effective_mix(16, false), reranker.mix * 0.5);
+        assert_eq!(
+            reranker.effective_override(16, false),
+            reranker.override_margin * 0.25
+        );
+        assert_eq!(
+            reranker.effective_spelled_margin(16),
+            reranker.generate_spelled_margin * 0.35
+        );
+        let conv = Converter::new(dict).with_reranker(Box::new(reranker));
         for (reading, expected) in [
             ("とくりゅうのはんざい", "匿流の犯罪"),
             ("かんりめいがらにしていされた", "監理銘柄に指定された"),

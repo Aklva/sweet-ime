@@ -125,10 +125,8 @@ pub(super) fn is_bos_symbol_counter(surface_bytes: &[u8]) -> bool {
     matches!(surface_bytes, b"%" | b"\xef\xbc\x85" | b"\xe2\x84\x83")
 }
 
-/// True iff both differing spans (after trimming equal UTF-16 prefix and
-/// suffix) contain at least one CJK unified ideograph. Rejects pure
-/// kanji-to-hiragana orthography drift (e.g. お疲れ様 vs お疲れさま, ほど vs 程).
-pub(super) fn diff_has_kanji(old: &[u16], new: &[u16]) -> bool {
+/// Trim equal UTF-16 prefix and suffix, returning only the differing slices.
+pub(super) fn trimmed_diff<'a>(old: &'a [u16], new: &'a [u16]) -> (&'a [u16], &'a [u16]) {
     let prefix = old
         .iter()
         .zip(new.iter())
@@ -142,9 +140,19 @@ pub(super) fn diff_has_kanji(old: &[u16], new: &[u16]) -> bool {
         .zip(new_rem.iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
+    (
+        &old_rem[..old_rem.len() - suffix],
+        &new_rem[..new_rem.len() - suffix],
+    )
+}
+
+/// True iff both differing spans (after trimming equal UTF-16 prefix and
+/// suffix) contain at least one CJK unified ideograph. Rejects pure
+/// kanji-to-hiragana orthography drift (e.g. お疲れ様 vs お疲れさま, ほど vs 程).
+pub(super) fn diff_has_kanji(old: &[u16], new: &[u16]) -> bool {
+    let (old_diff, new_diff) = trimmed_diff(old, new);
     let is_kanji = |c: &u16| (0x4e00..=0x9fff).contains(c);
-    old_rem[..old_rem.len() - suffix].iter().any(is_kanji)
-        && new_rem[..new_rem.len() - suffix].iter().any(is_kanji)
+    old_diff.iter().any(is_kanji) && new_diff.iter().any(is_kanji)
 }
 
 const NONE: u32 = u32::MAX;
@@ -1299,6 +1307,7 @@ impl Converter {
         ws.orig_wcosts.clear();
         ws.orig_best.clear();
         let context = active_context_line(left);
+        let min_sum = if context.trim().is_empty() { 1.8 } else { 0.9 };
         // Short standalone readings need only local comparisons. Save a
         // copy of the original costs only for joint search.
         let need_cube = !has_personal
@@ -1410,7 +1419,7 @@ impl Converter {
                         );
                         let d_ng = new_ng - orig_ng;
                         let sum = d_ng + (new_pair - orig_pair);
-                        if sum >= 1.8 && d_ng >= -1.5 {
+                        if sum >= min_sum && d_ng >= -1.5 {
                             ws.changes
                                 .push((alt, (240.0 * (sum - 0.5)).min(WINDOW as f32) as i32));
                         }

@@ -9,6 +9,8 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use crate::dict::PosClass;
+
 use super::super::Converter;
 use super::super::context_stats::{ContextStats, append};
 use super::{BOS, EOS, Lattice, NONE, with_viterbi_scratch};
@@ -20,7 +22,7 @@ const CUBE_MAX_POPS: usize = 24;
 const CUBE_MAX_KANJI: usize = 12;
 const ALPHA_4GRAM: f32 = 240.0;
 const ALPHA_PAIR: f32 = 240.0;
-const MIN_JOINT_GAIN: f32 = 360.0;
+const MIN_JOINT_GAIN: f32 = 180.0;
 
 const _: () = assert!(CUBE_BEAM * CUBE_MAX_OUT <= 128);
 
@@ -621,12 +623,15 @@ impl Converter {
             {
                 continue;
             }
-            // Require every minimal common-boundary differing span to swap
-            // kanji rather than drifting in kanji/kana orthography.
+            // Allow content-word kana-to-kanji upgrades while blocking
+            // kanji-to-kana downgrades (様->さま) and pure-kana-to-functional
+            // kanji drift (ほど->程, いたし->致し).
             let mut wi = 0usize;
             let mut ci = 0usize;
             let mut has_diff = false;
-            let mut all_kanji_diffs = true;
+            let mut has_new_kanji = false;
+            let mut valid_diffs = true;
+            let is_kanji = |c: &u16| (0x4e00..=0x9fff).contains(c);
             while wi < weigh_path.len() || ci < cs.cand_path.len() {
                 if wi < weigh_path.len()
                     && ci < cs.cand_path.len()
@@ -674,14 +679,34 @@ impl Converter {
                 for &id in &cs.cand_path[ci..c_lim] {
                     append(&mut new_u16, lat.nodes[id as usize].surface());
                 }
-                if !super::diff_has_kanji(&old_u16, &new_u16) {
-                    all_kanji_diffs = false;
+                let (old_diff, new_diff) = super::trimmed_diff(&old_u16, &new_u16);
+                let old_has_kanji = old_diff.iter().any(is_kanji);
+                let new_has_kanji = new_diff.iter().any(is_kanji);
+                if new_has_kanji {
+                    has_new_kanji = true;
+                }
+                if old_has_kanji && !new_has_kanji {
+                    valid_diffs = false;
                     break;
+                }
+                if !old_has_kanji && new_has_kanji {
+                    let introduces_functional_kanji = cs.cand_path[ci..c_lim].iter().any(|&id| {
+                        let nd = &lat.nodes[id as usize];
+                        self.dict.pos_class(nd.lid) == PosClass::Functional
+                            && nd
+                                .surface()
+                                .chars()
+                                .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'))
+                    });
+                    if introduces_functional_kanji {
+                        valid_diffs = false;
+                        break;
+                    }
                 }
                 wi = w_lim;
                 ci = c_lim;
             }
-            if !has_diff || !all_kanji_diffs {
+            if !has_diff || !has_new_kanji || !valid_diffs {
                 continue;
             }
             let (obj, cand_ngram, ok) = full_obj(

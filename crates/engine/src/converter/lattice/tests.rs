@@ -1264,3 +1264,26 @@ fn bos_symbol_counter_prefers_word_form_only_at_sentence_start() {
     let inc_num_surface: String = inc_num.0.iter().map(|w| w.surface.as_str()).collect();
     assert_eq!(inc_num_surface, "50%");
 }
+
+#[test]
+fn context_stats_cube_keeps_formal_kana_and_upgrades_content_verbs() {
+    let ctx_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.ctx");
+    if !std::path::Path::new(ctx_path).exists() {
+        return;
+    }
+    let Some(mut conv) = converter() else { return };
+    conv.load_context_stats(ctx_path).unwrap();
+    assert_ne!(
+        conv.convert_best("ごかくにんのほどよろしくおねがいいたします", &[], "")[0].surface(),
+        "ご確認の程よろしくお願い致します"
+    );
+    assert_eq!(
+        conv.convert_best(
+            "こぼれおちたしゅしはあきにめばえ、ろぜっとでふゆをこす",
+            &[],
+            ""
+        )[0]
+        .surface(),
+        "こぼれ落ちた種子は秋に芽生え、ロゼットで冬を越す"
+    );
+}
