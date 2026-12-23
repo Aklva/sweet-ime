@@ -19,4 +19,20 @@
 たごうら	田子浦	-2200
 # おんじょう is a rare Buddhist reading of 音声, but Mozc prices it like
 # おんせい, so it beat the common 温情.
-おんじょう	音声	2500
+おんじょう	音声	3500
+# Archaic reading たな of 店 copied みせ's low cost (382), beating 棚 (4518).
+たな	店	2400
+# BOS->目の前(lid=1888) carries a +3242 penalty vs 眼の前(lid=1851) in Mozc's matrix.
+めのまえ	眼の前	800
+# Keep everyday 体 clearly ahead of 身体 (Mozc gap was only 160).
+からだ	身体	600
+# Person name 響 (4355) beat common noun 響き (5433).
+ひびき	響	900
+# General noun 面 (4422) lost to 麺 (4133) in abstract contexts.
+めん	麺	500
+# Rare surname reading うつだ of 内田 (4901) beat 鬱だ (6356).
+うつだ	内田	1000
+# Rare classical noun 諱 (6481) beat 意味な.
+いみな	諱	1500
+# Rare surname 祖堅 (5778) beat 訴権 (7895).
+そけん	祖堅	2400

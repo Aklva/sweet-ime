@@ -64,11 +64,14 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
         'お' => before.ends_with('を') || (before.ends_with('と') && rest.starts_with("おす")),
         'か' => {
             before.ends_with('を')
+                || rest.starts_with("かえ")
                 || rest.starts_with("かみ")
                 || rest.starts_with("かぜ")
                 || rest.starts_with("かいせつ")
                 || rest.starts_with("かんじ")
         }
+        'あ' => rest.starts_with("あやま") || rest.starts_with("あらいながらも"),
+        'て' => rest.starts_with("ていおん"),
         'は' => rest.starts_with("はし") || rest.starts_with("はか"),
         'わ' => rest.starts_with("わた"),
         'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
@@ -117,6 +120,33 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
     }
 }
 
+#[inline]
+pub(super) fn is_bos_symbol_counter(surface_bytes: &[u8]) -> bool {
+    matches!(surface_bytes, b"%" | b"\xef\xbc\x85" | b"\xe2\x84\x83")
+}
+
+/// True iff both differing spans (after trimming equal UTF-16 prefix and
+/// suffix) contain at least one CJK unified ideograph. Rejects pure
+/// kanji-to-hiragana orthography drift (e.g. お疲れ様 vs お疲れさま, ほど vs 程).
+pub(super) fn diff_has_kanji(old: &[u16], new: &[u16]) -> bool {
+    let prefix = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_rem = &old[prefix..];
+    let new_rem = &new[prefix..];
+    let suffix = old_rem
+        .iter()
+        .rev()
+        .zip(new_rem.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let is_kanji = |c: &u16| (0x4e00..=0x9fff).contains(c);
+    old_rem[..old_rem.len() - suffix].iter().any(is_kanji)
+        && new_rem[..new_rem.len() - suffix].iter().any(is_kanji)
+}
+
 const NONE: u32 = u32::MAX;
 
 thread_local! {
@@ -163,6 +193,7 @@ struct Node<'a> {
     /// Predecessor node id achieving `best` (tie-broken to match `ends_at`).
     best_prev: u32,
     origin: Option<Origin>,
+    hinted: bool,
 }
 
 impl<'a> Node<'a> {
@@ -907,6 +938,7 @@ impl Converter {
             best: 0,
             best_prev: NONE,
             origin: None,
+            hinted: false,
         });
         lat.end_next.push(NONE);
         lat.end_head[0] = BOS;
@@ -920,6 +952,7 @@ impl Converter {
             best: i32::MAX,
             best_prev: NONE,
             origin: None,
+            hinted: false,
         });
         lat.end_next.push(NONE);
 
@@ -979,6 +1012,7 @@ impl Converter {
                         best: i32::MAX,
                         best_prev: NONE,
                         origin: None,
+                        hinted: false,
                     },
                 );
                 lat.begin_head[pos] = Starts::run(first, first + 1);
@@ -1041,10 +1075,7 @@ impl Converter {
                 && !is_shi_input
                 && !repeated_vowel
                 && ka_suffix_penalty == 0
-                && !(pos == 0
-                    && penalize_bos_particle
-                    && bos_particle_penalty(&rest[..cl], text, &rest[..cl], PosClass::Functional)
-                        != 0);
+                && !(pos == 0 && penalize_bos_particle);
             let emit = |l: usize, e: crate::dict::LazyEntry<'a>| {
                 if !boundaries.is_empty() && crosses(pos, pos + l) {
                     return;
@@ -1058,15 +1089,24 @@ impl Converter {
                     return;
                 }
                 let mut wcost = i32::from(e.cost);
+                let mut hinted = false;
                 if let Some(hint) = cue {
-                    wcost -= hint.bonus(l, e.surface_bytes());
+                    let bonus = hint.bonus(l, e.surface_bytes());
+                    if bonus > 0 {
+                        wcost -= bonus;
+                        hinted = true;
+                    }
                 }
                 if has_context_rule {
                     let Some(surface) = e.surface() else {
                         return;
                     };
-                    wcost -=
+                    let bonus =
                         context_bonus(left_context, &text[..pos], &rest[..l], &rest[l..], surface);
+                    if bonus > 0 {
+                        wcost -= bonus;
+                        hinted = true;
+                    }
                 }
                 if is_shi_input && e.surface_bytes() == "死".as_bytes() {
                     wcost += 4_000;
@@ -1097,6 +1137,12 @@ impl Converter {
                         wcost +=
                             bos_particle_penalty(&rest[..3], text, surface, PosClass::Functional);
                     }
+                    if penalize_bos_particle
+                        && (self.dict.pos_meta_bits(e.lid) & META_NOUN_SUFFIX) != 0
+                        && is_bos_symbol_counter(e.surface_bytes())
+                    {
+                        wcost += 2_600;
+                    }
                     if penalize_bos_aux && self.dict.is_bos_auxiliary(e.lid) {
                         wcost += 2_000;
                     }
@@ -1113,6 +1159,7 @@ impl Converter {
                         best: i32::MAX,
                         best_prev: NONE,
                         origin: None,
+                        hinted,
                     },
                 );
                 if emit_arabic_counters
@@ -1136,6 +1183,7 @@ impl Converter {
                                 best: i32::MAX,
                                 best_prev: NONE,
                                 origin: Some(Origin::Number),
+                                hinted: false,
                             },
                         );
                     }
@@ -1156,6 +1204,7 @@ impl Converter {
                     best: i32::MAX,
                     best_prev: NONE,
                     origin: None,
+                    hinted: false,
                 },
             );
             lat.begin_head[pos] = Starts::run(first, lat.nodes.len() as u32);
@@ -1189,6 +1238,7 @@ impl Converter {
                         best: i32::MAX,
                         best_prev: NONE,
                         origin: Some(x.origin),
+                        hinted: false,
                     },
                 );
             }
@@ -1274,14 +1324,14 @@ impl Converter {
 
         for (i, &id) in path.iter().enumerate() {
             let base = &lat.nodes[id as usize];
-            if base.origin.is_some() {
+            if base.origin.is_some() || base.hinted {
                 continue;
             }
             let next = &lat.nodes[path.get(i + 1).copied().unwrap_or(EOS) as usize];
 
             let b = ws.offsets[i + 1];
             let end = (b + 3).min(ws.line.len());
-            let mut old = [None; 5];
+            let mut old: [Option<(f32, f32)>; 5] = [None; 5];
 
             for alt in lat.ends_at(base.end) {
                 let node = &lat.nodes[alt as usize];
@@ -1312,10 +1362,9 @@ impl Converter {
                         break;
                     }
                     if lat.nodes[path[start_word] as usize].start == left {
-                        if path[start_word..=i]
-                            .iter()
-                            .any(|&k| lat.nodes[k as usize].origin.is_some())
-                        {
+                        if path[start_word..=i].iter().any(|&k| {
+                            lat.nodes[k as usize].origin.is_some() || lat.nodes[k as usize].hinted
+                        }) {
                             break;
                         }
                         let a = ws.offsets[start_word];
@@ -1329,40 +1378,41 @@ impl Converter {
                         if ws.temp[start..] == ws.line[a..b] {
                             break;
                         }
-                        let kanji = |s: &[u16]| s.iter().any(|c| (0x4e00..=0x9fff).contains(c));
-                        if !kanji(&ws.temp[start..]) || !kanji(&ws.line[a..b]) {
+                        if !diff_has_kanji(&ws.line[a..b], &ws.temp[start..last]) {
                             break;
                         }
                         ws.temp.extend_from_slice(&ws.line[b..end]);
-                        let new = stats.score(&ws.temp, start);
+                        let new_ng = stats.score(&ws.temp, start);
                         ws.temp_kanji.clear();
                         ws.temp_kanji
                             .extend(ws.temp[start..last].iter().map(|&c| stats.kanji_id(c)));
                         let line_kanji = &ws.line_kanji;
-                        let orig = *old[i - start_word].get_or_insert_with(|| {
-                            stats.score(&ws.line[..end], a)
-                                + stats.span_connection_ids(
+                        let (orig_ng, orig_pair) = *old[i - start_word].get_or_insert_with(|| {
+                            (
+                                stats.score(&ws.line[..end], a),
+                                stats.span_connection_ids(
                                     line_kanji,
                                     ctx_end,
                                     a,
                                     b,
                                     &line_kanji[a..b],
                                     false,
-                                )
+                                ),
+                            )
                         });
-                        let gain =
-                            new + stats.span_connection_ids(
-                                line_kanji,
-                                ctx_end,
-                                a,
-                                b,
-                                &ws.temp_kanji,
-                                false,
-                            ) - orig
-                                - 0.5;
-                        if gain > 0.0 {
+                        let new_pair = stats.span_connection_ids(
+                            line_kanji,
+                            ctx_end,
+                            a,
+                            b,
+                            &ws.temp_kanji,
+                            false,
+                        );
+                        let d_ng = new_ng - orig_ng;
+                        let sum = d_ng + (new_pair - orig_pair);
+                        if sum >= 1.8 && d_ng >= -1.5 {
                             ws.changes
-                                .push((alt, (240.0 * gain).min(WINDOW as f32) as i32));
+                                .push((alt, (240.0 * (sum - 0.5)).min(WINDOW as f32) as i32));
                         }
                         break;
                     }

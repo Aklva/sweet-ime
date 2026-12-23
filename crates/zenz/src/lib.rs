@@ -1864,10 +1864,10 @@ impl ZenzReranker {
         let cfg = &zenz.model.cfg;
         let (mix, override_margin, generate_margin, generate_margin_long, generate_spelled_margin) =
             match (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size) {
-                (model::Arch::Gpt2, 12, 768, 6000) => (0.35, 0.20, 0.40, 0.25, 0.25),
+                (model::Arch::Gpt2, 12, 768, 6000) => (0.75, 0.85, 2.50, 2.00, 1.50),
                 (model::Arch::Gpt2, 6, 512, 6000) => (0.80, 1.00, 3.0, 3.0, 2.0),
                 (model::Arch::Llama, _, e, _) if e <= 512 => (0.70, 0.35, 3.0, 3.0, 2.0),
-                _ => (0.35, 0.20, 0.40, 0.25, 0.25),
+                _ => (0.75, 0.85, 2.50, 2.00, 1.50),
             };
         Self {
             zenz,
@@ -2080,8 +2080,11 @@ impl ZenzReranker {
         // When the model's favorite only respells the lattice result, the
         // lattice's words are right. Keep them rather than falling back to a
         // lower candidate that changes other words.
-        if best != 0 && respells(&surfaces[0], &surfaces[best]) {
-            effective_override += self.script_margin;
+        if best != 0 {
+            if respells(&surfaces[0], &surfaces[best]) {
+                effective_override += self.script_margin;
+            }
+            effective_override += kanji_to_kana_margin(&cands[eligible[0]], &cands[eligible[best]]);
         }
         // Protect multi-character lexicalized dictionary words containing rare
         // kanji outside the 6,000-token BPE vocabulary (e.g. 膾炙, 唖娘), whose
@@ -2276,6 +2279,68 @@ fn respells(lattice: &str, other: &str) -> bool {
             .chars()
             .map(hiragana)
             .eq(other.chars().map(hiragana))
+}
+
+/// Extra override margin when `other` replaces lexicalized kanji words in
+/// `lattice` with pure kana at a noticeably higher lattice cost.
+fn kanji_to_kana_margin(
+    lattice: &sweet_engine::Conversion,
+    other: &sweet_engine::Conversion,
+) -> f32 {
+    if other.cost <= lattice.cost.saturating_add(400) {
+        return 0.0;
+    }
+    let is_kanji = |ch: char| matches!(ch, '一'..='鿿' | '々');
+    let is_hiragana = |ch: char| matches!(ch, 'ぁ'..='ゖ' | 'ー');
+    let is_katakana = |ch: char| matches!(ch, 'ァ'..='ヺ' | 'ー');
+    let mut other_spans = Vec::new();
+    let mut off = 0usize;
+    for w in other.segments.iter().flat_map(|s| &s.words) {
+        let end = off + w.reading.len();
+        other_spans.push((off, end, w));
+        off = end;
+    }
+    let mut extra = 0.0f32;
+    let mut pos = 0usize;
+    for w in lattice.segments.iter().flat_map(|s| &s.words) {
+        let end = pos + w.reading.len();
+        if w.cost < 11_500 && w.surface.chars().any(is_kanji) {
+            let mut cur = pos;
+            let mut ok = false;
+            let mut all_hira = true;
+            let mut all_kata = true;
+            for &(os, oe, ow) in &other_spans {
+                if oe <= pos {
+                    continue;
+                }
+                if os >= end {
+                    break;
+                }
+                if os != cur {
+                    ok = false;
+                    break;
+                }
+                if !ow.surface.chars().all(is_hiragana) {
+                    all_hira = false;
+                }
+                if !ow.surface.chars().all(is_katakana) {
+                    all_kata = false;
+                }
+                cur = oe;
+                ok = cur == end;
+            }
+            if ok {
+                if w.surface.chars().nth(1).is_some() && w.surface.chars().all(is_kanji) && all_kata
+                {
+                    extra += 2.5;
+                } else if w.surface.chars().any(|ch| matches!(ch, 'ぁ'..='ゖ')) && all_hira {
+                    extra += 1.2;
+                }
+            }
+        }
+        pos = end;
+    }
+    extra.min(4.0)
 }
 
 /// Readings shorter than this, in characters, rarely hold more than one
@@ -3138,7 +3203,8 @@ impl sweet_engine::Reranker for ZenzReranker {
                 self.override_margin
             } else {
                 effective_override
-            } + oov_guard;
+            } + oov_guard
+                + kanji_to_kana_margin(first, &cands[k]);
             if is_respell {
                 req += self.script_margin;
             }
@@ -3165,7 +3231,9 @@ impl sweet_engine::Reranker for ZenzReranker {
                 // phonetic guess, even without committed context.
                 let gap = cost.saturating_sub(first.cost);
                 if ((local && gap > cost_window)
-                    || (self.zenz.is_xsmall() && left_context.is_empty() && gap > 3000))
+                    || ((self.zenz.is_xsmall() || self.zenz.is_small())
+                        && left_context.is_empty()
+                        && gap > 3000))
                     && changes_kanji(&best_surface, &generated)
                     && best_surface.chars().count() == generated.chars().count()
                     && !separate_edits(&best_surface, &generated)
@@ -3692,5 +3760,83 @@ mod tests {
         // crosses multi-token numeric substitutions and resyncs on the suffix.
         let drafted = zenz.generate_with_draft(&prompt, 32, "二千九年八月一日より");
         assert_eq!(drafted, plain);
+    }
+
+    #[test]
+    fn kanji_to_kana_margin_protects_lexicalized_words_over_costlier_kana() {
+        use sweet_engine::{Conversion, Segment, Word};
+        let make = |words: &[(&str, &str, i32)], cost: i32| Conversion {
+            segments: vec![Segment {
+                reading: words.iter().map(|(r, _, _)| *r).collect(),
+                surface: words.iter().map(|(_, s, _)| *s).collect(),
+                words: words
+                    .iter()
+                    .map(|&(r, s, c)| Word {
+                        reading: r.into(),
+                        surface: s.into(),
+                        lid: 0,
+                        rid: 0,
+                        cost: c,
+                        learned: false,
+                        user: false,
+                    })
+                    .collect(),
+            }],
+            cost,
+        };
+        let tokuryu = make(
+            &[("とくりゅう", "匿流", 7500), ("のはんざい", "の犯罪", 5000)],
+            13000,
+        );
+        let tokuryu_kata = make(
+            &[
+                ("とくりゅう", "トクリュウ", 8700),
+                ("のはんざい", "の犯罪", 5000),
+            ],
+            14200,
+        );
+        assert_eq!(super::kanji_to_kana_margin(&tokuryu, &tokuryu_kata), 2.5);
+        // Cheap/standard loanword alternatives incur no extra margin.
+        let tokuryu_cheap = make(
+            &[
+                ("とくりゅう", "トクリュウ", 7600),
+                ("のはんざい", "の犯罪", 5000),
+            ],
+            13100,
+        );
+        assert_eq!(super::kanji_to_kana_margin(&tokuryu, &tokuryu_cheap), 0.0);
+
+        let tashimashita = make(&[("たしました", "足しました", 4000)], 8000);
+        let tashimashita_hira = make(&[("たし", "たし", 3000), ("ました", "ました", 2000)], 8900);
+        assert_eq!(
+            super::kanji_to_kana_margin(&tashimashita, &tashimashita_hira),
+            1.2
+        );
+    }
+
+    #[test]
+    fn small_preserves_compounds_frames_and_idioms() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/");
+        let Ok(model) = Zenz::load(format!("{root}zenz-v3.1-small.swz")) else {
+            return;
+        };
+        let Ok(dict) = Dictionary::open(format!("{root}system.dict")) else {
+            return;
+        };
+        let conv = Converter::new(dict).with_reranker(Box::new(ZenzReranker::new(model)));
+        for (reading, expected) in [
+            ("とくりゅうのはんざい", "匿流の犯罪"),
+            ("かんりめいがらにしていされた", "監理銘柄に指定された"),
+            ("こうぎをもうしこむ", "抗議を申し込む"),
+            ("くるじゃん", "来るじゃん"),
+            ("とりひきさきとうちあわせ", "取引先と打ち合わせ"),
+            ("じんこうにかいしゃする", "人口に膾炙する"),
+        ] {
+            assert_eq!(
+                conv.convert_best(reading, &[], "")[0].surface(),
+                expected,
+                "{reading}"
+            );
+        }
     }
 }

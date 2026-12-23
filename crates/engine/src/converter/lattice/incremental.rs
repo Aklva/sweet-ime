@@ -636,14 +636,7 @@ impl Converter {
                     && !is_shi_input
                     && !repeated_vowel
                     && ka_suffix_penalty == 0
-                    && !(pos == 0
-                        && penalize_bos_particle
-                        && bos_particle_penalty(
-                            &rest[..cl],
-                            text,
-                            &rest[..cl],
-                            PosClass::Functional,
-                        ) != 0);
+                    && !(pos == 0 && penalize_bos_particle);
                 let mut cur_len = 0usize;
                 let mut entry_idx = 0usize;
                 let read = self.dict.common_prefix_indexed_after(
@@ -709,6 +702,12 @@ impl Converter {
                                     surface,
                                     PosClass::Functional,
                                 );
+                            }
+                            if penalize_bos_particle
+                                && (self.dict.pos_meta_bits(e.lid) & META_NOUN_SUFFIX) != 0
+                                && super::is_bos_symbol_counter(e.surface_bytes())
+                            {
+                                wcost += 2_600;
                             }
                             if penalize_bos_aux && self.dict.is_bos_auxiliary(e.lid) {
                                 wcost += 2_000;

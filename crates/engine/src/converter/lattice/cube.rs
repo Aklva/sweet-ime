@@ -20,7 +20,7 @@ const CUBE_MAX_POPS: usize = 24;
 const CUBE_MAX_KANJI: usize = 12;
 const ALPHA_4GRAM: f32 = 240.0;
 const ALPHA_PAIR: f32 = 240.0;
-const MIN_JOINT_GAIN: f32 = 120.0;
+const MIN_JOINT_GAIN: f32 = 360.0;
 
 const _: () = assert!(CUBE_BEAM * CUBE_MAX_OUT <= 128);
 
@@ -557,7 +557,7 @@ impl Converter {
                         obj_line: &mut Vec<u16>,
                         obj_kanji: &mut Vec<u16>,
                         obj_spans: &mut Vec<(usize, usize)>|
-         -> (f32, bool) {
+         -> (f32, f32, bool) {
             let mut dict_cost = 0i32;
             let mut rid = bos_rid;
             obj_line.clear();
@@ -589,10 +589,10 @@ impl Converter {
                     stats.span_connection_ids(obj_kanji, ctx_end, a, b, &obj_kanji[a..b], true);
             }
             let total = dict_cost as f32 - ALPHA_4GRAM * ngram - ALPHA_PAIR * pair_total;
-            (total, has_kanji_diff_ok)
+            (total, ngram, has_kanji_diff_ok)
         };
 
-        let (weigh_obj, _) = full_obj(
+        let (weigh_obj, weigh_ngram, _) = full_obj(
             weigh_path,
             &mut cs.obj_line,
             &mut cs.obj_kanji,
@@ -600,6 +600,8 @@ impl Converter {
         );
         let mut best_obj = weigh_obj;
         let mut found_winner = false;
+        let mut old_u16 = Vec::new();
+        let mut new_u16 = Vec::new();
 
         for &hid in &cs.final_hyps {
             cs.cand_path.clear();
@@ -612,25 +614,83 @@ impl Converter {
             if cs.cand_path.as_slice() == weigh_path {
                 continue;
             }
-            // Only accept joint refinements that actually change at least one
-            // kanji word (matching `weigh_context`'s kanji guard).
-            let has_kanji_change = cs.cand_path.iter().any(|&id| {
-                !weigh_path.contains(&id)
-                    && lat.nodes[id as usize]
-                        .surface()
-                        .chars()
-                        .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'))
-            });
-            if !has_kanji_change {
+            // Protect explicit rule-hinted nodes from statistical overrides.
+            if weigh_path
+                .iter()
+                .any(|&id| lat.nodes[id as usize].hinted && !cs.cand_path.contains(&id))
+            {
                 continue;
             }
-            let (obj, ok) = full_obj(
+            // Require every minimal common-boundary differing span to swap
+            // kanji rather than drifting in kanji/kana orthography.
+            let mut wi = 0usize;
+            let mut ci = 0usize;
+            let mut has_diff = false;
+            let mut all_kanji_diffs = true;
+            while wi < weigh_path.len() || ci < cs.cand_path.len() {
+                if wi < weigh_path.len()
+                    && ci < cs.cand_path.len()
+                    && weigh_path[wi] == cs.cand_path[ci]
+                {
+                    wi += 1;
+                    ci += 1;
+                    continue;
+                }
+                has_diff = true;
+                let mut w_end = wi;
+                let mut c_end = ci;
+                let mut w_pos = if w_end < weigh_path.len() {
+                    lat.nodes[weigh_path[w_end] as usize].end
+                } else {
+                    len
+                };
+                let mut c_pos = if c_end < cs.cand_path.len() {
+                    lat.nodes[cs.cand_path[c_end] as usize].end
+                } else {
+                    len
+                };
+                while w_pos != c_pos {
+                    if w_pos < c_pos {
+                        w_end += 1;
+                        if w_end >= weigh_path.len() {
+                            break;
+                        }
+                        w_pos = lat.nodes[weigh_path[w_end] as usize].end;
+                    } else {
+                        c_end += 1;
+                        if c_end >= cs.cand_path.len() {
+                            break;
+                        }
+                        c_pos = lat.nodes[cs.cand_path[c_end] as usize].end;
+                    }
+                }
+                let w_lim = (w_end + 1).min(weigh_path.len());
+                let c_lim = (c_end + 1).min(cs.cand_path.len());
+                old_u16.clear();
+                new_u16.clear();
+                for &id in &weigh_path[wi..w_lim] {
+                    append(&mut old_u16, lat.nodes[id as usize].surface());
+                }
+                for &id in &cs.cand_path[ci..c_lim] {
+                    append(&mut new_u16, lat.nodes[id as usize].surface());
+                }
+                if !super::diff_has_kanji(&old_u16, &new_u16) {
+                    all_kanji_diffs = false;
+                    break;
+                }
+                wi = w_lim;
+                ci = c_lim;
+            }
+            if !has_diff || !all_kanji_diffs {
+                continue;
+            }
+            let (obj, cand_ngram, ok) = full_obj(
                 &cs.cand_path,
                 &mut cs.obj_line,
                 &mut cs.obj_kanji,
                 &mut cs.obj_spans,
             );
-            if ok && obj + MIN_JOINT_GAIN < best_obj {
+            if ok && cand_ngram >= weigh_ngram - 1.5 && obj + MIN_JOINT_GAIN < best_obj {
                 best_obj = obj;
                 cs.best_path.clear();
                 cs.best_path.extend_from_slice(&cs.cand_path);

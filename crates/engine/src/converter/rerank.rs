@@ -935,22 +935,28 @@ impl Converter {
                 let best_words: Vec<(usize, usize, &Word)> = spans(best).collect();
                 let gen_words: Vec<(usize, usize, &Word)> = spans(c).collect();
                 best_words.iter().any(|&(bs, be, bw)| {
-                    bw.cost < 11_500
-                        && bw.surface.chars().any(is_kanji)
-                        && bw.surface.chars().any(|ch| matches!(ch, 'ぁ'..='ゖ'))
-                        && {
-                            let covering: Vec<_> = gen_words
+                    let is_mixed_kanji = bw.surface.chars().any(is_kanji)
+                        && bw.surface.chars().any(|ch| matches!(ch, 'ぁ'..='ゖ'));
+                    let is_kanji_compound =
+                        bw.surface.chars().nth(1).is_some() && bw.surface.chars().all(is_kanji);
+                    bw.cost < 11_500 && (is_mixed_kanji || is_kanji_compound) && {
+                        let covering: Vec<_> = gen_words
+                            .iter()
+                            .filter(|&&(gs, ge, _)| gs < be && bs < ge)
+                            .collect();
+                        let cost_too_high = if is_kanji_compound {
+                            c.cost > best.cost.saturating_add(800)
+                        } else {
+                            covering.len() >= 2 || c.cost > best.cost.saturating_add(1_200)
+                        };
+                        !covering.is_empty()
+                            && cost_too_high
+                            && covering.first().is_some_and(|&&(gs, _, _)| gs == bs)
+                            && covering.last().is_some_and(|&&(_, ge, _)| ge == be)
+                            && covering
                                 .iter()
-                                .filter(|&&(gs, ge, _)| gs < be && bs < ge)
-                                .collect();
-                            !covering.is_empty()
-                                && (covering.len() >= 2 || c.cost > best.cost.saturating_add(1_200))
-                                && covering.first().is_some_and(|&&(gs, _, _)| gs == bs)
-                                && covering.last().is_some_and(|&&(_, ge, _)| ge == be)
-                                && covering
-                                    .iter()
-                                    .all(|&&(_, _, gw)| gw.surface.chars().all(is_katakana))
-                        }
+                                .all(|&&(_, _, gw)| gw.surface.chars().all(is_katakana))
+                    }
                 })
             }
         }

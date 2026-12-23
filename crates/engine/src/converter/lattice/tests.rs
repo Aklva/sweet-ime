@@ -1211,3 +1211,56 @@ fn weigh_context_disambiguates_homophone_beside_learned_word() {
     let _ = std::fs::remove_file(dict_path);
     let _ = std::fs::remove_file(ctx_path);
 }
+
+#[test]
+fn diff_has_kanji_rejects_orthography_drift_only() {
+    let u16s = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+    assert!(!super::diff_has_kanji(
+        &u16s("お疲れ様"),
+        &u16s("お疲れさま")
+    ));
+    assert!(!super::diff_has_kanji(&u16s("ほど"), &u16s("程")));
+    assert!(!super::diff_has_kanji(&u16s("響"), &u16s("響き")));
+    assert!(super::diff_has_kanji(&u16s("低温"), &u16s("低音")));
+    assert!(super::diff_has_kanji(&u16s("講義"), &u16s("抗議")));
+}
+
+#[test]
+fn context_stats_preserves_hinted_object_collocations() {
+    let ctx_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.ctx");
+    if !std::path::Path::new(ctx_path).exists() {
+        return;
+    }
+    let Some(mut conv) = converter() else { return };
+    conv.load_context_stats(ctx_path).unwrap();
+    assert_eq!(
+        conv.convert_best("とる", &[], "番組を")[0].surface(),
+        "録る"
+    );
+    assert_eq!(
+        conv.convert_best("をとる", &[], "番組")[0].surface(),
+        "を録る"
+    );
+}
+
+#[test]
+fn bos_symbol_counter_prefers_word_form_only_at_sentence_start() {
+    let Some(conv) = converter() else { return };
+    assert_eq!(
+        conv.convert("ぱーせんとにかんさんすると", &[], 1)[0].surface(),
+        "パーセントに換算すると"
+    );
+    assert_eq!(conv.convert("50ぱーせんと", &[], 1)[0].surface(), "50%");
+    let extras = conv.extras_in_context("ぱーせんとにかんさんすると", "");
+    let inc = conv
+        .convert_single_incremental("ぱーせんとにかんさんすると", &extras, "", None)
+        .unwrap();
+    let inc_surface: String = inc.0.iter().map(|w| w.surface.as_str()).collect();
+    assert_eq!(inc_surface, "パーセントに換算すると");
+    let extras_num = conv.extras_in_context("50ぱーせんと", "");
+    let inc_num = conv
+        .convert_single_incremental("50ぱーせんと", &extras_num, "", None)
+        .unwrap();
+    let inc_num_surface: String = inc_num.0.iter().map(|w| w.surface.as_str()).collect();
+    assert_eq!(inc_num_surface, "50%");
+}
