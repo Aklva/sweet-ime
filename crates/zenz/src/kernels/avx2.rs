@@ -52,6 +52,56 @@ pub(super) unsafe fn matmul_q8_avx2(
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    // Pair adjacent strips for single-row shifted calls so we reuse each
+    // broadcasted activation across 32 columns and exploit pairable groups.
+    if m == 1 && a.shifted && a.qmax <= 63 {
+        let qp = w.q().as_ptr();
+        let sp = w.scales().as_ptr();
+        let wsp = w.w_sum().as_ptr();
+        let mut jb = b0;
+        while jb + 2 <= b1 && (jb + 2) * 16 <= w.n {
+            let strip0 = unsafe { qp.add(jb * w.k_pad * 16) };
+            let strip1 = unsafe { qp.add((jb + 1) * w.k_pad * 16) };
+            let j = jb * 16;
+            let ws0 = unsafe { wsp.add(j * a.groups) };
+            let ws1 = unsafe { wsp.add((j + 16) * a.groups) };
+            let pair0 = if a.groups <= 128 {
+                w.pair_mask(jb, |group| unsafe { pairable_group(group) })
+            } else {
+                [0; 4]
+            };
+            let pair1 = if a.groups <= 128 {
+                w.pair_mask(jb + 1, |group| unsafe { pairable_group(group) })
+            } else {
+                [0; 4]
+            };
+            unsafe {
+                micro_q8_avx2_1x32_shifted_reg(
+                    &pair0, &pair1, a, strip0, strip1, ws0, ws1, sp, bp, y, 0, j, w.n, accumulate,
+                    0, a.groups,
+                );
+            }
+            jb += 2;
+        }
+        while jb < b1 {
+            let strip = unsafe { qp.add(jb * w.k_pad * 16) };
+            let j = jb * 16;
+            let ws = unsafe { wsp.add(j * a.groups) };
+            let pair = if a.groups <= 128 {
+                w.pair_mask(jb, |group| unsafe { pairable_group(group) })
+            } else {
+                [0; 4]
+            };
+            unsafe {
+                micro_q8_avx2_1x16_shifted_reg(
+                    &pair, a, strip, ws, sp, bp, y, 0, j, w.n, accumulate, 0, a.groups,
+                );
+            }
+            jb += 1;
+        }
+        return;
+    }
     if a.shifted {
         unsafe { avx2_batch::<true>(a, w, bp, y, m, b0, b1, accumulate) };
     } else {
@@ -302,7 +352,7 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
                         i += 2;
                     } else {
                         micro_q8_avx2_1x16_shifted_reg(
-                            a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                            pair, a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
                         );
                         i += 1;
                     }
@@ -973,7 +1023,166 @@ unsafe fn store_reg_pair_avx2(
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
+unsafe fn micro_q8_avx2_1x32_shifted_reg(
+    pair0: &PairMask,
+    pair1: &PairMask,
+    a: &QuantizedRows,
+    strip0: *const i8,
+    strip1: *const i8,
+    sums0: *const i16,
+    sums1: *const i16,
+    scales: *const f32,
+    bp: *const f32,
+    y: *mut f32,
+    i: usize,
+    j: usize,
+    n: usize,
+    accumulate: bool,
+    g_start: usize,
+    g_end: usize,
+) {
+    debug_assert!(j + 32 <= n);
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut f0 = _mm256_setzero_ps();
+        let mut f1 = _mm256_setzero_ps();
+        let mut f2 = _mm256_setzero_ps();
+        let mut f3 = _mm256_setzero_ps();
+        let xq0 = a.q.as_ptr().add(i * a.k_pad);
+        let xs0 = a.scales.as_ptr().add(i * a.groups);
+        for g in g_start..g_end {
+            let ws0 = sums0.add(g * 16);
+            let ws1 = sums1.add(g * 16);
+            let bias0 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws0.cast())));
+            let bias1 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws0.add(8).cast())));
+            let bias2 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws1.cast())));
+            let bias3 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws1.add(8).cast())));
+            let mut i0 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
+            let mut i1 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
+            let mut i2 = _mm256_sub_epi32(_mm256_setzero_si256(), bias2);
+            let mut i3 = _mm256_sub_epi32(_mm256_setzero_si256(), bias3);
+            if g < 128 && (pair0[g / 32] & pair1[g / 32]) & (1 << (g % 32)) != 0 {
+                std::arch::asm!(
+                    ".irp off, 0, 8, 16, 24",
+                    r"vpbroadcastd ymm5, dword ptr [{x0} + \off]",
+                    r"vpbroadcastd ymm6, dword ptr [{x0} + \off + 4]",
+                    r"vmovdqu ymm7, [{w0} + 16 * \off]",
+                    r"vmovdqu ymm8, [{w0} + 16 * \off + 64]",
+                    r"vmovdqu ymm9, [{w1} + 16 * \off]",
+                    r"vmovdqu ymm10, [{w1} + 16 * \off + 64]",
+                    "vpmaddubsw ymm7, ymm5, ymm7",
+                    "vpmaddubsw ymm8, ymm6, ymm8",
+                    "vpmaddubsw ymm9, ymm5, ymm9",
+                    "vpmaddubsw ymm10, ymm6, ymm10",
+                    "vpaddw ymm7, ymm7, ymm8",
+                    "vpaddw ymm9, ymm9, ymm10",
+                    "vpmaddwd ymm7, ymm7, ymm4",
+                    "vpmaddwd ymm9, ymm9, ymm4",
+                    "vpaddd ymm0, ymm0, ymm7",
+                    "vpaddd ymm2, ymm2, ymm9",
+                    r"vmovdqu ymm7, [{w0} + 16 * \off + 32]",
+                    r"vmovdqu ymm8, [{w0} + 16 * \off + 96]",
+                    r"vmovdqu ymm9, [{w1} + 16 * \off + 32]",
+                    r"vmovdqu ymm10, [{w1} + 16 * \off + 96]",
+                    "vpmaddubsw ymm7, ymm5, ymm7",
+                    "vpmaddubsw ymm8, ymm6, ymm8",
+                    "vpmaddubsw ymm9, ymm5, ymm9",
+                    "vpmaddubsw ymm10, ymm6, ymm10",
+                    "vpaddw ymm7, ymm7, ymm8",
+                    "vpaddw ymm9, ymm9, ymm10",
+                    "vpmaddwd ymm7, ymm7, ymm4",
+                    "vpmaddwd ymm9, ymm9, ymm4",
+                    "vpaddd ymm1, ymm1, ymm7",
+                    "vpaddd ymm3, ymm3, ymm9",
+                    ".endr",
+                    w0 = in(reg) strip0.add(g * GROUP * 16),
+                    w1 = in(reg) strip1.add(g * GROUP * 16),
+                    x0 = in(reg) xq0.add(g * GROUP),
+                    in("ymm4") ones,
+                    inout("ymm0") i0,
+                    inout("ymm1") i1,
+                    inout("ymm2") i2,
+                    inout("ymm3") i3,
+                    out("ymm5") _,
+                    out("ymm6") _,
+                    out("ymm7") _,
+                    out("ymm8") _,
+                    out("ymm9") _,
+                    out("ymm10") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            } else {
+                std::arch::asm!(
+                    ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+                    r"vpbroadcastd ymm5, dword ptr [{x0} + \off]",
+                    r"vpmaddubsw ymm6, ymm5, ymmword ptr [{w0} + 16 * \off]",
+                    r"vpmaddubsw ymm7, ymm5, ymmword ptr [{w0} + 16 * \off + 32]",
+                    r"vpmaddubsw ymm8, ymm5, ymmword ptr [{w1} + 16 * \off]",
+                    r"vpmaddubsw ymm9, ymm5, ymmword ptr [{w1} + 16 * \off + 32]",
+                    "vpmaddwd ymm6, ymm6, ymm4",
+                    "vpmaddwd ymm7, ymm7, ymm4",
+                    "vpmaddwd ymm8, ymm8, ymm4",
+                    "vpmaddwd ymm9, ymm9, ymm4",
+                    "vpaddd ymm0, ymm0, ymm6",
+                    "vpaddd ymm1, ymm1, ymm7",
+                    "vpaddd ymm2, ymm2, ymm8",
+                    "vpaddd ymm3, ymm3, ymm9",
+                    ".endr",
+                    w0 = in(reg) strip0.add(g * GROUP * 16),
+                    w1 = in(reg) strip1.add(g * GROUP * 16),
+                    x0 = in(reg) xq0.add(g * GROUP),
+                    in("ymm4") ones,
+                    inout("ymm0") i0,
+                    inout("ymm1") i1,
+                    inout("ymm2") i2,
+                    inout("ymm3") i3,
+                    out("ymm5") _,
+                    out("ymm6") _,
+                    out("ymm7") _,
+                    out("ymm8") _,
+                    out("ymm9") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            }
+            let sx = _mm256_set1_ps(*xs0.add(g));
+            f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0), sx, f0);
+            f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i1), sx, f1);
+            f2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i2), sx, f2);
+            f3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i3), sx, f3);
+        }
+        let sc0 = _mm256_loadu_ps(scales.add(j));
+        let sc1 = _mm256_loadu_ps(scales.add(j + 8));
+        let sc2 = _mm256_loadu_ps(scales.add(j + 16));
+        let sc3 = _mm256_loadu_ps(scales.add(j + 24));
+        let (b0, b1, b2, b3) = if bp.is_null() {
+            (
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+            )
+        } else {
+            (
+                _mm256_loadu_ps(bp.add(j)),
+                _mm256_loadu_ps(bp.add(j + 8)),
+                _mm256_loadu_ps(bp.add(j + 16)),
+                _mm256_loadu_ps(bp.add(j + 24)),
+            )
+        };
+        let yp = y.add(i * n + j);
+        store_reg_pair_avx2(f0, f1, sc0, sc1, b0, b1, yp, accumulate);
+        store_reg_pair_avx2(f2, f3, sc2, sc3, b2, b3, yp.add(16), accumulate);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_1x16_shifted_reg(
+    pair: &PairMask,
     a: &QuantizedRows,
     strip: *const i8,
     sums: *const i16,
@@ -1000,30 +1209,67 @@ unsafe fn micro_q8_avx2_1x16_shifted_reg(
                 _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.add(8).cast())));
             let mut i0 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
             let mut i1 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
-            std::arch::asm!(
-                ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
-                r"vmovdqu ymm2, [{weights} + 16 * \off]",
-                r"vmovdqu ymm3, [{weights} + 16 * \off + 32]",
-                r"vpbroadcastd ymm4, dword ptr [{x0} + \off]",
-                "vpmaddubsw ymm5, ymm4, ymm2",
-                "vpmaddubsw ymm6, ymm4, ymm3",
-                "vpmaddwd ymm5, ymm5, {ones}",
-                "vpmaddwd ymm6, ymm6, {ones}",
-                "vpaddd ymm0, ymm0, ymm5",
-                "vpaddd ymm1, ymm1, ymm6",
-                ".endr",
-                weights = in(reg) strip.add(g * GROUP * 16),
-                x0 = in(reg) xq0.add(g * GROUP),
-                ones = in(ymm_reg) ones,
-                inout("ymm0") i0,
-                inout("ymm1") i1,
-                out("ymm2") _,
-                out("ymm3") _,
-                out("ymm4") _,
-                out("ymm5") _,
-                out("ymm6") _,
-                options(pure, readonly, nostack, preserves_flags),
-            );
+            if g < 128 && pair[g / 32] & (1 << (g % 32)) != 0 {
+                std::arch::asm!(
+                    ".irp off, 0, 8, 16, 24",
+                    r"vpbroadcastd ymm3, dword ptr [{x0} + \off]",
+                    r"vpbroadcastd ymm4, dword ptr [{x0} + \off + 4]",
+                    r"vmovdqu ymm5, [{weights} + 16 * \off]",
+                    r"vmovdqu ymm6, [{weights} + 16 * \off + 32]",
+                    r"vmovdqu ymm7, [{weights} + 16 * \off + 64]",
+                    r"vmovdqu ymm8, [{weights} + 16 * \off + 96]",
+                    "vpmaddubsw ymm9, ymm3, ymm5",
+                    "vpmaddubsw ymm10, ymm4, ymm7",
+                    "vpaddw ymm9, ymm9, ymm10",
+                    "vpmaddwd ymm9, ymm9, ymm2",
+                    "vpaddd ymm0, ymm0, ymm9",
+                    "vpmaddubsw ymm9, ymm3, ymm6",
+                    "vpmaddubsw ymm10, ymm4, ymm8",
+                    "vpaddw ymm9, ymm9, ymm10",
+                    "vpmaddwd ymm9, ymm9, ymm2",
+                    "vpaddd ymm1, ymm1, ymm9",
+                    ".endr",
+                    weights = in(reg) strip.add(g * GROUP * 16),
+                    x0 = in(reg) xq0.add(g * GROUP),
+                    in("ymm2") ones,
+                    inout("ymm0") i0,
+                    inout("ymm1") i1,
+                    out("ymm3") _,
+                    out("ymm4") _,
+                    out("ymm5") _,
+                    out("ymm6") _,
+                    out("ymm7") _,
+                    out("ymm8") _,
+                    out("ymm9") _,
+                    out("ymm10") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            } else {
+                std::arch::asm!(
+                    ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+                    r"vmovdqu ymm2, [{weights} + 16 * \off]",
+                    r"vmovdqu ymm3, [{weights} + 16 * \off + 32]",
+                    r"vpbroadcastd ymm4, dword ptr [{x0} + \off]",
+                    "vpmaddubsw ymm5, ymm4, ymm2",
+                    "vpmaddubsw ymm6, ymm4, ymm3",
+                    "vpmaddwd ymm5, ymm5, {ones}",
+                    "vpmaddwd ymm6, ymm6, {ones}",
+                    "vpaddd ymm0, ymm0, ymm5",
+                    "vpaddd ymm1, ymm1, ymm6",
+                    ".endr",
+                    weights = in(reg) strip.add(g * GROUP * 16),
+                    x0 = in(reg) xq0.add(g * GROUP),
+                    ones = in(ymm_reg) ones,
+                    inout("ymm0") i0,
+                    inout("ymm1") i1,
+                    out("ymm2") _,
+                    out("ymm3") _,
+                    out("ymm4") _,
+                    out("ymm5") _,
+                    out("ymm6") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            }
             let sx = _mm256_set1_ps(*xs0.add(g));
             f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0), sx, f0);
             f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i1), sx, f1);

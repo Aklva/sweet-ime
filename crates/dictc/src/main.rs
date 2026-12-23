@@ -137,6 +137,7 @@ fn main() -> Result<()> {
         }
         entries.extend(added);
     }
+    normalize_mozc_entries(&mut entries, &features);
     add_compounds(&mut entries, &matrix, dim, include_str!("compounds.tsv"))?;
     if let Some(noun) = features.iter().position(|f| f == "名詞,一般,*,*,*,*,*") {
         let noun = u16::try_from(noun).context("noun POS id overflow")?;
@@ -209,6 +210,29 @@ fn main() -> Result<()> {
         t0.elapsed()
     );
     Ok(())
+}
+
+/// Applies systemic cost cleanups to Mozc entries before compound building.
+fn normalize_mozc_entries(entries: &mut [SourceEntry], features: &[String]) {
+    for e in entries {
+        let feat = features[usize::from(e.lid)].as_str();
+        // Mozc lists rendaku だか as an independent adjective, causing splits
+        // such as えらんだかさ -> 選ん高さ.
+        if e.reading == "だか" && e.surface == "高" && feat.starts_with("形容詞,自立,") {
+            e.cost = (e.cost as i32 + 4000).clamp(0, i16::MAX as i32) as i16;
+        }
+        // Prefer un-dotted pure katakana common/sahen nouns when the user did
+        // not type a middle dot; keep proper nouns (e.g. ハリー・ポッター) intact.
+        if !e.reading.contains('・')
+            && e.surface.contains('・')
+            && e.surface
+                .chars()
+                .all(|c| matches!(c, 'ァ'..='ヺ' | '・' | 'ー'))
+            && matches!(feat, "名詞,一般,*,*,*,*,*" | "名詞,サ変接続,*,*,*,*,*")
+        {
+            e.cost = (e.cost as i32 + 900).clamp(0, i16::MAX as i32) as i16;
+        }
+    }
 }
 
 /// Builds compounds using the outer connection IDs of the best component path.
@@ -346,5 +370,58 @@ mod tests {
             ("あいう", "甲乙丙")
         );
         assert_eq!((nested.lid, nested.rid, nested.cost), (2, 2, 10));
+    }
+
+    #[test]
+    fn normalizes_rendaku_daka_and_dotted_common_katakana() {
+        let features = [
+            "形容詞,自立,*,*,形容詞・アウオ段,ガル接続,*".to_string(),
+            "形容詞,接尾,*,*,形容詞・アウオ段,ガル接続,高い".to_string(),
+            "名詞,サ変接続,*,*,*,*,*".to_string(),
+            "名詞,固有名詞,人名,一般,*,*,*".to_string(),
+        ];
+        let mut entries = vec![
+            SourceEntry {
+                reading: "だか".into(),
+                lid: 0,
+                rid: 0,
+                cost: 1594,
+                surface: "高".into(),
+            },
+            SourceEntry {
+                reading: "だか".into(),
+                lid: 1,
+                rid: 1,
+                cost: 21,
+                surface: "高".into(),
+            },
+            SourceEntry {
+                reading: "おんらいんしょっぴんぐ".into(),
+                lid: 2,
+                rid: 2,
+                cost: 7882,
+                surface: "オンライン・ショッピング".into(),
+            },
+            SourceEntry {
+                reading: "おんらいん・しょっぴんぐ".into(),
+                lid: 2,
+                rid: 2,
+                cost: 7882,
+                surface: "オンライン・ショッピング".into(),
+            },
+            SourceEntry {
+                reading: "はりーぽったー".into(),
+                lid: 3,
+                rid: 3,
+                cost: 5000,
+                surface: "ハリー・ポッター".into(),
+            },
+        ];
+        normalize_mozc_entries(&mut entries, &features);
+        assert_eq!(entries[0].cost, 5594);
+        assert_eq!(entries[1].cost, 21);
+        assert_eq!(entries[2].cost, 8782);
+        assert_eq!(entries[3].cost, 7882);
+        assert_eq!(entries[4].cost, 5000);
     }
 }

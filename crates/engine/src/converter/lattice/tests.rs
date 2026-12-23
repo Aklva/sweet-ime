@@ -1151,3 +1151,139 @@ fn auxiliary_join_respects_explicit_boundaries() {
         assert_eq!(conv.segment(words, &[left.len()])[0].reading, left);
     }
 }
+
+#[test]
+fn weigh_context_disambiguates_homophone_beside_learned_word() {
+    use crate::dict::{self, Dictionary, SourceEntry};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let entry = |reading: &str, surface: &str, cost| SourceEntry {
+        reading: reading.into(),
+        lid: 0,
+        rid: 0,
+        cost,
+        surface: surface.into(),
+    };
+    let mut dict_bytes = Vec::new();
+    dict::build(
+        &mut dict_bytes,
+        vec![
+            entry("あ", "あ", 100),
+            entry("れきし", "歴史", 100),
+            entry("れきし", "暦史", 300),
+            entry("か", "火", 100),
+            entry("か", "科", 200),
+        ],
+        &["名詞,一般,*,*,*,*,*".into()],
+        &[0i16],
+    )
+    .unwrap();
+    let pid = std::process::id();
+    let dict_path = std::env::temp_dir().join(format!("sweet-weigh-learned-{pid}.dict"));
+    let ctx_path = std::env::temp_dir().join(format!("sweet-weigh-learned-{pid}.ctx"));
+    std::fs::write(&dict_path, dict_bytes).unwrap();
+
+    const NGRAM_BYTES: usize = 8 + 4 * (65536 + (4 << 19) + (4 << 21) + (4 << 22));
+    const ID_BYTES: usize = 2 * (0xa000 - 0x4e00);
+    const PAIRS: usize = NGRAM_BYTES + 8 + ID_BYTES;
+    const FILE_BYTES: usize = PAIRS + 4096 * 4097 / 2;
+    let mut ctx_file = std::fs::File::create(&ctx_path).unwrap();
+    ctx_file.set_len(FILE_BYTES as u64).unwrap();
+    ctx_file.write_all(b"SWCTX001").unwrap();
+    ctx_file.seek(SeekFrom::Start(8 + 4 * '科' as u64)).unwrap();
+    ctx_file.write_all(&1_000_000_000u32.to_le_bytes()).unwrap();
+    ctx_file.seek(SeekFrom::Start(NGRAM_BYTES as u64)).unwrap();
+    ctx_file.write_all(b"SWPAIR01").unwrap();
+    drop(ctx_file);
+
+    let conv = Converter::new(Dictionary::open(&dict_path).unwrap())
+        .with_context_stats(&ctx_path)
+        .unwrap();
+    conv.learn("れきし", "暦史");
+    let text = format!("れきし{}か", "あ".repeat(16));
+    let got = conv.convert(&text, &[], 1)[0].surface();
+    assert!(got.starts_with("暦史"), "learned word must stay: {got}");
+    assert!(
+        got.ends_with('科'),
+        "context stats should still apply beside learned word: {got}"
+    );
+    drop(conv);
+    let _ = std::fs::remove_file(dict_path);
+    let _ = std::fs::remove_file(ctx_path);
+}
+
+#[test]
+fn diff_has_kanji_rejects_orthography_drift_only() {
+    let u16s = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+    assert!(!super::diff_has_kanji(
+        &u16s("お疲れ様"),
+        &u16s("お疲れさま")
+    ));
+    assert!(!super::diff_has_kanji(&u16s("ほど"), &u16s("程")));
+    assert!(!super::diff_has_kanji(&u16s("響"), &u16s("響き")));
+    assert!(super::diff_has_kanji(&u16s("低温"), &u16s("低音")));
+    assert!(super::diff_has_kanji(&u16s("講義"), &u16s("抗議")));
+}
+
+#[test]
+fn context_stats_preserves_hinted_object_collocations() {
+    let ctx_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.ctx");
+    if !std::path::Path::new(ctx_path).exists() {
+        return;
+    }
+    let Some(mut conv) = converter() else { return };
+    conv.load_context_stats(ctx_path).unwrap();
+    assert_eq!(
+        conv.convert_best("とる", &[], "番組を")[0].surface(),
+        "録る"
+    );
+    assert_eq!(
+        conv.convert_best("をとる", &[], "番組")[0].surface(),
+        "を録る"
+    );
+}
+
+#[test]
+fn bos_symbol_counter_prefers_word_form_only_at_sentence_start() {
+    let Some(conv) = converter() else { return };
+    assert_eq!(
+        conv.convert("ぱーせんとにかんさんすると", &[], 1)[0].surface(),
+        "パーセントに換算すると"
+    );
+    assert_eq!(conv.convert("50ぱーせんと", &[], 1)[0].surface(), "50%");
+    let extras = conv.extras_in_context("ぱーせんとにかんさんすると", "");
+    let inc = conv
+        .convert_single_incremental("ぱーせんとにかんさんすると", &extras, "", None)
+        .unwrap();
+    let inc_surface: String = inc.0.iter().map(|w| w.surface.as_str()).collect();
+    assert_eq!(inc_surface, "パーセントに換算すると");
+    let extras_num = conv.extras_in_context("50ぱーせんと", "");
+    let inc_num = conv
+        .convert_single_incremental("50ぱーせんと", &extras_num, "", None)
+        .unwrap();
+    let inc_num_surface: String = inc_num.0.iter().map(|w| w.surface.as_str()).collect();
+    assert_eq!(inc_num_surface, "50%");
+}
+
+#[test]
+fn context_stats_cube_keeps_formal_kana_and_upgrades_content_verbs() {
+    let ctx_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.ctx");
+    if !std::path::Path::new(ctx_path).exists() {
+        return;
+    }
+    let Some(mut conv) = converter() else { return };
+    conv.load_context_stats(ctx_path).unwrap();
+    assert_ne!(
+        conv.convert_best("ごかくにんのほどよろしくおねがいいたします", &[], "")[0].surface(),
+        "ご確認の程よろしくお願い致します"
+    );
+    assert_eq!(
+        conv.convert_best(
+            "こぼれおちたしゅしはあきにめばえ、ろぜっとでふゆをこす",
+            &[],
+            ""
+        )[0]
+        .surface(),
+        "こぼれ落ちた種子は秋に芽生え、ロゼットで冬を越す"
+    );
+}

@@ -139,6 +139,18 @@ pub trait Reranker: Send + Sync {
     ) -> Option<FastDecision> {
         None
     }
+    /// Given a neural-generated conversion and a candidate that restores one or
+    /// more high-cost edits back to the lattice path, returns `true` when the
+    /// restored hybrid scores better under the model + lattice objective.
+    fn prefer_bridged(
+        &self,
+        _reading: &str,
+        _left_context: &str,
+        _generated: &Conversion,
+        _restored: &Conversion,
+    ) -> bool {
+        false
+    }
 }
 
 /// How many lattice candidates per reranker slot `convert_best` draws its
@@ -149,19 +161,24 @@ impl Converter {
     /// Recombine the neural and dictionary paths only at shared reading
     /// boundaries. Undo one contiguous change at a time so an unrelated
     /// miss need not discard a useful correction elsewhere.
-    fn bridge_edits(&self, res: &mut Vec<Conversion>, bos_rid: u16, text: &str) {
+    fn bridge_edits(
+        &self,
+        res: &mut Vec<Conversion>,
+        bos_rid: u16,
+        text: &str,
+        left_context: &str,
+        reranker: &dyn Reranker,
+    ) {
         if res.len() < 2 {
             return;
         }
         let base = word_spans(&res[1]);
         let words: Vec<_> = spans(&res[0]).map(|(_, _, w)| w.clone()).collect();
         let edits = diff_spans(&words, &base);
-        if !(2..=5).contains(&edits.len()) {
+        if !(1..=6).contains(&edits.len()) {
             return;
         }
         let dict: Vec<_> = spans(&res[1]).map(|(_, _, w)| w.clone()).collect();
-        let mut added = 0;
-        let mut restore = Vec::new();
         let cost_of = |parts: &[Word]| {
             let mut cost = 0i32;
             let mut rid = bos_rid;
@@ -174,22 +191,61 @@ impl Converter {
             cost.saturating_add(self.dict.connection(rid, 0))
         };
         let joint = cost_of(&words);
+        let kanji = |src: &[Word], edit: (usize, usize)| {
+            words_iter(src)
+                .filter(|(s, e, _)| *s >= edit.0 && *e <= edit.1)
+                .flat_map(|(_, _, w)| w.surface.chars())
+                .filter(|ch| matches!(ch, '一'..='鿿'))
+                .count()
+        };
+        let dict_single_lexical = |edit: (usize, usize)| {
+            let mut iter = words_iter(&dict).filter(|(s, e, _)| *s >= edit.0 && *e <= edit.1);
+            let Some((_, _, first)) = iter.next() else {
+                return false;
+            };
+            iter.next().is_none()
+                && first.cost < 9000
+                && !first
+                    .surface
+                    .chars()
+                    .all(|ch| matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー'))
+        };
+        if edits.len() == 1 {
+            let edit = edits[0];
+            let Some(parts) = crossover_multi_words(&words, &[(&dict, edit)]) else {
+                return;
+            };
+            let cost = cost_of(&parts);
+            let loss = joint.saturating_sub(cost);
+            if loss > 1800
+                && (kanji(&words, edit) <= kanji(&dict, edit) || dict_single_lexical(edit))
+                && !super::negative_adverb::lacks_negation(text, &res[1])
+            {
+                let mut gen_scored = res[0].clone();
+                gen_scored.cost = joint;
+                let mut restored_scored = res[1].clone();
+                restored_scored.cost = cost;
+                if reranker.prefer_bridged(text, left_context, &gen_scored, &restored_scored) {
+                    let c = res.remove(1);
+                    res.insert(0, c);
+                }
+            }
+            return;
+        }
+        let mut added = 0;
+        let mut restore = Vec::new();
         for edit in edits {
             let Some(parts) = crossover_multi_words(&words, &[(&dict, edit)]) else {
                 continue;
             };
             let cost = cost_of(&parts);
-            let kanji = |src: &[Word]| {
-                words_iter(src)
-                    .filter(|(s, e, _)| *s >= edit.0 && *e <= edit.1)
-                    .flat_map(|(_, _, w)| w.surface.chars())
-                    .filter(|ch| matches!(ch, '一'..='鿿'))
-                    .count()
-            };
             let loss = joint.saturating_sub(cost);
             // Undo expensive substitutions independently, except when
-            // resolving a fragmented kana reading to a more specific spelling.
-            if loss > 2000 && kanji(&words) <= kanji(&dict) {
+            // resolving a fragmented kana reading to a more specific spelling
+            // (while still protecting single lexicalized dictionary words).
+            if loss > 1800
+                && (kanji(&words, edit) <= kanji(&dict, edit) || dict_single_lexical(edit))
+            {
                 restore.push((dict.as_slice(), edit));
             }
             let surface: String = parts.iter().map(|w| w.surface.as_str()).collect();
@@ -214,12 +270,29 @@ impl Converter {
         if !restore.is_empty()
             && let Some(parts) = crossover_multi_words(&words, &restore)
         {
+            let restored_cost = cost_of(&parts);
             let surface: String = parts.iter().map(|w| w.surface.as_str()).collect();
-            if let Some(i) = res.iter().position(|c| has_surface(c, &surface))
-                && !super::negative_adverb::lacks_negation(text, &res[i])
-            {
-                let c = res.remove(i);
-                res.insert(0, c);
+            let existing = res.iter().position(|c| has_surface(c, &surface));
+            let restored = existing.map_or_else(
+                || Conversion {
+                    segments: self.segment(parts, &[]),
+                    cost: restored_cost,
+                },
+                |i| res[i].clone(),
+            );
+            if !super::negative_adverb::lacks_negation(text, &restored) {
+                let mut gen_scored = res[0].clone();
+                gen_scored.cost = joint;
+                let mut restored_scored = restored.clone();
+                restored_scored.cost = restored_cost;
+                if reranker.prefer_bridged(text, left_context, &gen_scored, &restored_scored) {
+                    if let Some(i) = existing {
+                        let c = res.remove(i);
+                        res.insert(0, c);
+                    } else {
+                        res.insert(0, restored);
+                    }
+                }
             }
         }
     }
@@ -514,9 +587,13 @@ impl Converter {
                                         }
                                         None => {
                                             res.insert(0, generated);
-                                            if use_joins {
-                                                self.bridge_edits(&mut res, bos_rid, text);
-                                            }
+                                            self.bridge_edits(
+                                                &mut res,
+                                                bos_rid,
+                                                text,
+                                                left_context,
+                                                r.as_ref(),
+                                            );
                                         }
                                     }
                                     return res;
@@ -567,9 +644,8 @@ impl Converter {
                 }
                 return res;
             }
-            let can_generate = boundaries.is_empty()
-                && res.first().is_some_and(|b| personal_spans(b).is_empty())
-                && super::extras::casual_phrases(text).next().is_none();
+            let can_generate =
+                boundaries.is_empty() && super::extras::casual_phrases(text).next().is_none();
             if let Some(i) =
                 self.rerank_index_opt(r.as_ref(), text, left_context, &res, can_generate)
                 && i > 0
@@ -582,7 +658,6 @@ impl Converter {
                 && still_needed()
                 && can_generate
                 && let Some(best) = res.first()
-                && personal_spans(best).is_empty()
                 && let Some(surface) = self.rerank.cached_generate(
                     r.as_ref(),
                     text,
@@ -604,9 +679,14 @@ impl Converter {
                     Some((scored, conversion)) if scored == surface => conversion,
                     _ => self.spell_in_context(text, &surface, left_context),
                 };
-                if conversion
-                    .as_ref()
-                    .is_some_and(|c| self.adds_lone_given_name(c, best))
+                let personal = personal_spans(best);
+                if (!personal.is_empty()
+                    && !conversion
+                        .as_ref()
+                        .is_some_and(|c| keeps_personal_words(c, &personal)))
+                    || conversion
+                        .as_ref()
+                        .is_some_and(|c| self.adds_lone_given_name(c, best))
                     || self.replaces_single_kanji_word_with_katakana(
                         &surface,
                         conversion.as_ref(),
@@ -646,7 +726,10 @@ impl Converter {
                             let listed = res.remove(i);
                             res.insert(0, listed);
                         }
-                        None => res.insert(0, generated),
+                        None => {
+                            res.insert(0, generated);
+                            self.bridge_edits(&mut res, bos_rid, text, left_context, r.as_ref());
+                        }
                     }
                 }
             }
@@ -711,7 +794,11 @@ fn widen_conversions_for_context(text: &str, left_context: &str, res: &mut [Conv
     let ctx_line = super::lattice::active_context_line(left_context);
     let wide = text.chars().any(|c| ('０'..='９').contains(&c))
         || (ctx_line.chars().any(|c| ('０'..='９').contains(&c))
-            && !ctx_line.bytes().any(|b| b.is_ascii_digit()));
+            && !ctx_line.bytes().any(|b| b.is_ascii_digit()))
+        || (ctx_line
+            .chars()
+            .any(|c| matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ'))
+            && !ctx_line.bytes().any(|b| b.is_ascii_alphanumeric()));
     if !wide {
         return;
     }
@@ -932,22 +1019,28 @@ impl Converter {
                 let best_words: Vec<(usize, usize, &Word)> = spans(best).collect();
                 let gen_words: Vec<(usize, usize, &Word)> = spans(c).collect();
                 best_words.iter().any(|&(bs, be, bw)| {
-                    bw.cost < 11_500
-                        && bw.surface.chars().any(is_kanji)
-                        && bw.surface.chars().any(|ch| matches!(ch, 'ぁ'..='ゖ'))
-                        && {
-                            let covering: Vec<_> = gen_words
+                    let is_mixed_kanji = bw.surface.chars().any(is_kanji)
+                        && bw.surface.chars().any(|ch| matches!(ch, 'ぁ'..='ゖ'));
+                    let is_kanji_compound =
+                        bw.surface.chars().nth(1).is_some() && bw.surface.chars().all(is_kanji);
+                    bw.cost < 11_500 && (is_mixed_kanji || is_kanji_compound) && {
+                        let covering: Vec<_> = gen_words
+                            .iter()
+                            .filter(|&&(gs, ge, _)| gs < be && bs < ge)
+                            .collect();
+                        let cost_too_high = if is_kanji_compound {
+                            c.cost > best.cost.saturating_add(800)
+                        } else {
+                            covering.len() >= 2 || c.cost > best.cost.saturating_add(1_200)
+                        };
+                        !covering.is_empty()
+                            && cost_too_high
+                            && covering.first().is_some_and(|&&(gs, _, _)| gs == bs)
+                            && covering.last().is_some_and(|&&(_, ge, _)| ge == be)
+                            && covering
                                 .iter()
-                                .filter(|&&(gs, ge, _)| gs < be && bs < ge)
-                                .collect();
-                            !covering.is_empty()
-                                && (covering.len() >= 2 || c.cost > best.cost.saturating_add(1_200))
-                                && covering.first().is_some_and(|&&(gs, _, _)| gs == bs)
-                                && covering.last().is_some_and(|&&(_, ge, _)| ge == be)
-                                && covering
-                                    .iter()
-                                    .all(|&&(_, _, gw)| gw.surface.chars().all(is_katakana))
-                        }
+                                .all(|&&(_, _, gw)| gw.surface.chars().all(is_katakana))
+                    }
                 })
             }
         }

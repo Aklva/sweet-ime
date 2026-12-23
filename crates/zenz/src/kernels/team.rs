@@ -192,7 +192,13 @@ fn team_limit(t: usize, n: usize, load: sweet_engine::system_load::LoadState) ->
     if load.high_memory {
         return if load.high_cpu { 1 } else { n.min(4) };
     }
-    let cap = if t == 1 { n.min(6) } else { n };
+    let cap = if t == 1 {
+        n.min(4)
+    } else if t <= 8 {
+        n.min(6)
+    } else {
+        n
+    };
     if load.high_cpu { cap.min(2) } else { cap }
 }
 
@@ -232,11 +238,11 @@ mod tests {
     #[test]
     fn projection_team_respects_pool_and_load_limits() {
         use sweet_engine::system_load::LoadState;
-        for (high_cpu, high_memory, single, batch) in [
-            (false, false, 6, 8),
-            (true, false, 2, 2),
-            (false, true, 4, 4),
-            (true, true, 1, 1),
+        for (high_cpu, high_memory, single, medium, batch) in [
+            (false, false, 4, 6, 8),
+            (true, false, 2, 2, 2),
+            (false, true, 4, 4, 4),
+            (true, true, 1, 1, 1),
         ] {
             let load = LoadState {
                 high_cpu,
@@ -244,6 +250,7 @@ mod tests {
             };
             for n in 1..=8 {
                 assert_eq!(team_limit(1, n, load), n.min(single));
+                assert_eq!(team_limit(5, n, load), n.min(medium));
                 assert_eq!(team_limit(12, n, load), n.min(batch));
             }
         }

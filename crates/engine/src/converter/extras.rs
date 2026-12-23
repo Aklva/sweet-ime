@@ -181,7 +181,7 @@ impl Converter {
                     end: pos + l,
                     lid: id,
                     rid: id,
-                    cost: (base - USER_WORD_BONUS).max(0),
+                    cost: (base - USER_WORD_BONUS).max(-USER_WORD_BONUS),
                     surface: w.surface.clone(),
                     origin: Origin::User,
                 });
@@ -1304,16 +1304,28 @@ impl Converter {
         out: &mut Vec<Extra>,
         hits: &mut Vec<(usize, &'a crate::learning::Learned)>,
     ) {
+        // Lock the user dictionary at most once per conversion instead of on
+        // every learned prefix hit.
+        let user_dict =
+            (!h.is_empty() && !self.private_mode() && self.user_dict_active.load(Relaxed))
+                .then(|| self.user_dict());
+        self.learned_extras_with_user_dict(text, h, user_dict.as_deref(), out, hits);
+    }
+
+    pub(super) fn learned_extras_with_user_dict<'a>(
+        &self,
+        text: &str,
+        h: &'a UserHistory,
+        user_dict: Option<&crate::user_dict::UserDictionary>,
+        out: &mut Vec<Extra>,
+        hits: &mut Vec<(usize, &'a crate::learning::Learned)>,
+    ) {
         out.clear();
         if h.is_empty() {
             return;
         }
-        // Lock the user dictionary at most once per conversion instead of on
-        // every learned prefix hit.
-        let user_dict =
-            (!self.private_mode() && self.user_dict_active.load(Relaxed)).then(|| self.user_dict());
         let is_abbr = |reading: &str, surface: &str| {
-            user_dict.as_ref().is_some_and(|u| {
+            user_dict.is_some_and(|u| {
                 u.lookup(reading)
                     .any(|w| w.surface == surface && crate::user_dict::is_abbreviation(&w.pos))
             })
@@ -1344,71 +1356,86 @@ impl Converter {
                         longest = longest.max(l);
                     }
                 });
-            for &(l, e) in hits.iter() {
-                // An abbreviation picked from a candidate list is learned
-                // like any word, but must stay out of longer conversions.
-                if is_abbr(&text[pos..pos + l], &e.surface) {
-                    continue;
+            hits.retain(|&(l, e)| !is_abbr(&text[pos..pos + l], &e.surface));
+            let mut idx = 0;
+            while idx < hits.len() {
+                let l = hits[idx].0;
+                let mut end_idx = idx + 1;
+                while end_idx < hits.len() && hits[end_idx].0 == l {
+                    end_idx += 1;
                 }
-                let bonus = if l < longest {
-                    0.0
-                } else {
-                    1500.0 + 300.0 * (1.0 + e.count as f32).ln()
-                };
-                let learned_cost = |dict_cost: i32| {
-                    // Keep rare words competitive while preserving relative
-                    // dictionary frequency between learned homophones.
-                    let base = if dict_cost <= 4000 {
-                        dict_cost
+                let same_len_count = end_idx - idx;
+                for (rank, &(_, e)) in hits[idx..end_idx].iter().enumerate() {
+                    let recency = if same_len_count >= 2 {
+                        match rank {
+                            0 => 250.0,
+                            1 => 100.0,
+                            _ => 0.0,
+                        }
                     } else {
-                        4000 + (dict_cost - 4000) / 8
+                        0.0
                     };
-                    (base as f32 - bonus).max(0.0) as i32
-                };
-                pos_costs.clear();
-                for d in self
-                    .dict
-                    .lookup_entries(&text[pos..pos + l])
-                    .filter(|d| d.surface == e.surface)
-                {
-                    let c = i32::from(d.cost);
-                    if let Some(existing) = pos_costs
-                        .iter_mut()
-                        .find(|(lid, rid, _)| *lid == d.lid && *rid == d.rid)
-                    {
-                        existing.2 = existing.2.min(c);
+                    let bonus = if l < longest {
+                        0.0
                     } else {
-                        pos_costs.push((d.lid, d.rid, c));
+                        1500.0 + 300.0 * (1.0 + e.count as f32).ln() + recency
+                    };
+                    let learned_cost = |dict_cost: i32| {
+                        // Keep rare words competitive while preserving relative
+                        // dictionary frequency between learned homophones.
+                        let base = if dict_cost <= 4000 {
+                            dict_cost
+                        } else {
+                            4000 + (dict_cost - 4000) / 8
+                        };
+                        (base as f32 - bonus).max(-4000.0) as i32
+                    };
+                    pos_costs.clear();
+                    for d in self
+                        .dict
+                        .lookup_entries(&text[pos..pos + l])
+                        .filter(|d| d.surface == e.surface)
+                    {
+                        let c = i32::from(d.cost);
+                        if let Some(existing) = pos_costs
+                            .iter_mut()
+                            .find(|(lid, rid, _)| *lid == d.lid && *rid == d.rid)
+                        {
+                            existing.2 = existing.2.min(c);
+                        } else {
+                            pos_costs.push((d.lid, d.rid, c));
+                        }
                     }
-                }
-                if pos_costs.is_empty() {
-                    out.push(Extra {
-                        start: pos,
-                        end: pos + l,
-                        lid: current_pos(e.lid),
-                        rid: current_pos(e.rid),
-                        cost: learned_cost(4000),
-                        surface: e.surface.clone(),
-                        origin: Origin::Learned,
-                    });
-                } else {
-                    let stored = (current_pos(e.lid), current_pos(e.rid));
-                    let min_cost = pos_costs.iter().map(|&(_, _, c)| c).min().unwrap_or(4000);
-                    if !pos_costs.iter().any(|&(lid, rid, _)| (lid, rid) == stored) {
-                        pos_costs.push((stored.0, stored.1, min_cost));
-                    }
-                    for &(lid, rid, dict_cost) in &pos_costs {
+                    if pos_costs.is_empty() {
                         out.push(Extra {
                             start: pos,
                             end: pos + l,
-                            lid,
-                            rid,
-                            cost: learned_cost(dict_cost),
+                            lid: current_pos(e.lid),
+                            rid: current_pos(e.rid),
+                            cost: learned_cost(4000),
                             surface: e.surface.clone(),
                             origin: Origin::Learned,
                         });
+                    } else {
+                        let stored = (current_pos(e.lid), current_pos(e.rid));
+                        let min_cost = pos_costs.iter().map(|&(_, _, c)| c).min().unwrap_or(4000);
+                        if !pos_costs.iter().any(|&(lid, rid, _)| (lid, rid) == stored) {
+                            pos_costs.push((stored.0, stored.1, min_cost));
+                        }
+                        for &(lid, rid, dict_cost) in &pos_costs {
+                            out.push(Extra {
+                                start: pos,
+                                end: pos + l,
+                                lid,
+                                rid,
+                                cost: learned_cost(dict_cost),
+                                surface: e.surface.clone(),
+                                origin: Origin::Learned,
+                            });
+                        }
                     }
                 }
+                idx = end_idx;
             }
         }
     }

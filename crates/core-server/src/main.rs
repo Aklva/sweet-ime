@@ -12,14 +12,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sweet_core_ipc::sandbox::{self, SandboxPaths};
 
 use sweet_core_ipc::{
-    CALL_TIMEOUT, Client, Endpoint, READ_TIMEOUT, ReaderSlot, Request, RequestQueue, Response,
+    CALL_TIMEOUT, Client, Connection, Endpoint, READ_TIMEOUT, Request, RequestQueue, Response,
     Server, deadline_after, default_token, read_endpoint, read_json, write_json,
 };
 use sweet_engine::{Converter, ConverterApi, Dictionary, Options, paths};
@@ -398,6 +398,8 @@ impl Drop for CancelGuard<'_> {
 }
 
 const MAX_PIPE_READERS: usize = 16;
+const PIPE_READER_THREADS: usize = 4;
+
 fn serve_pipe(server: Server, converter: &Arc<Converter>) {
     let waker = server.waker();
     let cancels = Arc::new(CancelRegistry::default());
@@ -423,63 +425,82 @@ fn serve_pipe(server: Server, converter: &Arc<Converter>) {
         })
         .expect("spawn pipe worker");
 
-    let active_readers = Arc::new(AtomicUsize::new(0));
     let shutting_down = Arc::new(AtomicBool::new(false));
+    let (conn_tx, conn_rx) = mpsc::sync_channel::<Connection>(MAX_PIPE_READERS);
+    let conn_rx = Arc::new(Mutex::new(conn_rx));
+    let mut readers = Vec::with_capacity(PIPE_READER_THREADS);
+    for idx in 0..PIPE_READER_THREADS {
+        let rx = Arc::clone(&conn_rx);
+        let queue_clone = Arc::clone(&queue);
+        let cancels = Arc::clone(&cancels);
+        let shutting_down = Arc::clone(&shutting_down);
+        let waker = waker.clone();
+        readers.push(
+            std::thread::Builder::new()
+                .name(format!("sweet-core-pipe-read-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let mut connection = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            match guard.recv() {
+                                Ok(connection) => connection,
+                                Err(_) => return,
+                            }
+                        };
+                        let request = {
+                            let _read_deadline = pipe_deadline(&connection, READ_TIMEOUT);
+                            match connection.receive() {
+                                Ok(request) => request,
+                                Err(_) => continue,
+                            }
+                        };
+                        if connection.authenticate_peer().is_err() {
+                            continue;
+                        }
+                        if let Request::Cancel { id } = request {
+                            cancels.cancel(id);
+                            let _write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                            let _ = connection.respond(&Response::Ok);
+                            continue;
+                        }
+                        if matches!(request, Request::Shutdown) {
+                            shutting_down.store(true, Ordering::Release);
+                            cancels.cancel_all();
+                            queue_clone.push_shutdown(connection);
+                            waker.wake();
+                            continue;
+                        }
+                        if let Err((mut connection, message)) =
+                            queue_clone.push_normal(connection, request)
+                        {
+                            let _write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                            let _ = connection.respond(&Response::Error(message.into()));
+                        }
+                    }
+                })
+                .expect("spawn pipe reader"),
+        );
+    }
 
     loop {
         if shutting_down.load(Ordering::Acquire) {
             break;
         }
-        let mut connection = match server.accept() {
+        let connection = match server.accept() {
             Ok(connection) => connection,
             Err(_) => continue,
         };
         if shutting_down.load(Ordering::Acquire) {
             break;
         }
-        let Some(slot) = ReaderSlot::try_acquire(&active_readers, MAX_PIPE_READERS) else {
-            continue;
-        };
-        let queue_clone = Arc::clone(&queue);
-        let cancels = Arc::clone(&cancels);
-        let shutting_down = Arc::clone(&shutting_down);
-        let waker = waker.clone();
-        let _ = std::thread::Builder::new()
-            .name("sweet-core-pipe-read".into())
-            .spawn(move || {
-                let _slot = slot;
-                let request = {
-                    let _read_deadline = pipe_deadline(&connection, READ_TIMEOUT);
-                    match connection.receive() {
-                        Ok(request) => request,
-                        Err(_) => return,
-                    }
-                };
-                if connection.authenticate_peer().is_err() {
-                    return;
-                }
-                if let Request::Cancel { id } = request {
-                    cancels.cancel(id);
-                    let _write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
-                    let _ = connection.respond(&Response::Ok);
-                    return;
-                }
-                if matches!(request, Request::Shutdown) {
-                    shutting_down.store(true, Ordering::Release);
-                    cancels.cancel_all();
-                    queue_clone.push_shutdown(connection);
-                    waker.wake();
-                    return;
-                }
-                if let Err((mut connection, message)) = queue_clone.push_normal(connection, request)
-                {
-                    let _write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
-                    let _ = connection.respond(&Response::Error(message.into()));
-                }
-            });
+        let _ = conn_tx.try_send(connection);
     }
+    drop(conn_tx);
     queue.close();
     let _ = worker.join();
+    for reader in readers {
+        let _ = reader.join();
+    }
 }
 
 fn serve_stdio(converter: &Arc<Converter>) {
@@ -770,12 +791,32 @@ fn sanitize_request(request: Request) -> Result<Request, &'static str> {
         }
         Request::ConvertWithSpans {
             text,
+            left_context,
             min_step_cost,
         } => {
             check_text(&text, MAX_TEXT_CHARS)?;
+            check_text(&left_context, MAX_CONTEXT_CHARS)?;
             Ok(Request::ConvertWithSpans {
                 text,
+                left_context,
                 min_step_cost,
+            })
+        }
+        Request::LiveStep {
+            text,
+            left_context,
+            min_step_cost,
+            suggest_limit,
+            min_tail_chars,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            check_text(&left_context, MAX_CONTEXT_CHARS)?;
+            Ok(Request::LiveStep {
+                text,
+                left_context,
+                min_step_cost,
+                suggest_limit: suggest_limit.min(MAX_CANDIDATES),
+                min_tail_chars,
             })
         }
         Request::PredictWithConversion {
@@ -852,6 +893,7 @@ fn handle(converter: &Arc<Converter>, cancels: &CancelRegistry, request: Request
         Request::Hello | Request::Status => Response::Status {
             reranker: converter.has_reranker(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            english_words: Some(converter.english_words_enabled()),
         },
         Request::Convert {
             text,
@@ -896,10 +938,41 @@ fn handle(converter: &Arc<Converter>, cancels: &CancelRegistry, request: Request
         }
         Request::ConvertWithSpans {
             text,
+            left_context,
             min_step_cost,
         } => {
-            let (conversion, spans) = converter.convert_with_suspicious_spans(&text, min_step_cost);
+            let (conversion, spans, _) = converter.convert_with_suspicious_spans_in_context(
+                &text,
+                &left_context,
+                min_step_cost,
+            );
             Response::ConversionWithSpans(conversion, spans)
+        }
+        Request::LiveStep {
+            text,
+            left_context,
+            min_step_cost,
+            suggest_limit,
+            min_tail_chars,
+        } => {
+            let (conversion, spans, _) = converter.convert_with_suspicious_spans_in_context(
+                &text,
+                &left_context,
+                min_step_cost,
+            );
+            let predictions = (suggest_limit > 0 && spans.is_empty()).then(|| {
+                converter.predict_with_conversion(
+                    &text,
+                    suggest_limit,
+                    conversion.as_ref(),
+                    min_tail_chars,
+                )
+            });
+            Response::LiveStep {
+                conversion,
+                spans,
+                predictions,
+            }
         }
         Request::PredictWithConversion {
             text,
@@ -1112,5 +1185,39 @@ mod tests {
         );
         assert!(content.contains("after-cap"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sanitize_live_step_and_convert_with_spans_checks_context_and_clamps_limit() {
+        assert!(
+            sanitize_request(Request::ConvertWithSpans {
+                text: "かな".into(),
+                left_context: "あ".repeat(MAX_CONTEXT_CHARS + 1),
+                min_step_cost: 3800,
+            })
+            .is_err()
+        );
+        assert!(
+            sanitize_request(Request::LiveStep {
+                text: "かな".into(),
+                left_context: "あ".repeat(MAX_CONTEXT_CHARS + 1),
+                min_step_cost: 3800,
+                suggest_limit: 5,
+                min_tail_chars: 2,
+            })
+            .is_err()
+        );
+        match sanitize_request(Request::LiveStep {
+            text: "かな".into(),
+            left_context: "まえ".into(),
+            min_step_cost: 3800,
+            suggest_limit: usize::MAX,
+            min_tail_chars: 2,
+        })
+        .unwrap()
+        {
+            Request::LiveStep { suggest_limit, .. } => assert_eq!(suggest_limit, MAX_CANDIDATES),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }
