@@ -623,6 +623,82 @@ fn q8_shifted_kernels_match_generic() {
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn q8_shifted_1x32_matches_generic_and_f32_ref() {
+    if !has_avx2_fma() {
+        return;
+    }
+    for (k, n) in [
+        (32, 32),
+        (64, 33),
+        (65, 48),
+        (128, 63),
+        (768, 80),
+        (4128, 37),
+    ] {
+        let (x, w, b) = test_matrix(1, k, n);
+        let q = Q8Matrix::from_f32(&w, k, n);
+        let mut a = QuantizedRows::default();
+        a.quantize(&x, 1, k);
+        a.qmax = 63;
+        for v in &mut a.q {
+            *v /= 2;
+        }
+        for accumulate in [false, true] {
+            for use_bias in [false, true] {
+                let bias = use_bias.then_some(b.as_slice());
+                let mut expected = vec![2.25f32; n];
+                let mut actual = expected.clone();
+                unsafe {
+                    matmul_q8_generic(
+                        &Product {
+                            act: &a,
+                            w: &q,
+                            bias,
+                            rows: 1,
+                            accumulate,
+                        },
+                        expected.as_mut_ptr(),
+                        0..q.n_blocks,
+                    );
+                }
+                for v in &mut a.q {
+                    *v = v.wrapping_add(64);
+                }
+                a.shifted = true;
+                unsafe {
+                    matmul_q8_avx2(
+                        &Product {
+                            act: &a,
+                            w: &q,
+                            bias,
+                            rows: 1,
+                            accumulate,
+                        },
+                        actual.as_mut_ptr(),
+                        0..q.n_blocks,
+                    );
+                }
+                a.shifted = false;
+                for v in &mut a.q {
+                    *v = v.wrapping_sub(64);
+                }
+                for idx in 0..n {
+                    let diff = (actual[idx] - expected[idx]).abs();
+                    let tol = 1e-4 * (1.0 + expected[idx].abs());
+                    assert!(
+                        diff <= tol,
+                        "1x32 k={k} n={n} acc={accumulate} bias={use_bias} idx={idx}: got {} vs want {}",
+                        actual[idx],
+                        expected[idx]
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn q8_matmul_stays_close_to_the_float_product() {
     for (m, k, n) in SHAPES {

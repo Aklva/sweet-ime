@@ -1199,6 +1199,7 @@ impl Zenz {
                 .split(|b| !b.is_ascii_alphabetic())
                 .any(|w| w.len() >= 5);
         let mut unsynced_ascii_steps = 0usize;
+        let mut consecutive_full_resyncs = 0usize;
 
         while !prefill_done && out.len() < max_tokens {
             if let Some(floor) = score_floor
@@ -1290,7 +1291,6 @@ impl Zenz {
                 })
             };
             let spec: &[u32] = if let Some((di, pos)) = picked_spec {
-                const MAX_RESYNC_CHUNK: usize = 20;
                 cur_di = di;
                 let (cur_draft, cur_offs) = &all_drafts[di];
                 char_drift = cur_offs[pos] as isize - out_chars as isize;
@@ -1298,11 +1298,14 @@ impl Zenz {
                 unsynced_ascii_steps = 0;
                 let chunk = if di == 0 && pos == 0 && out.is_empty() {
                     rem
+                } else if consecutive_full_resyncs == 0 {
+                    rem.min(24)
                 } else {
-                    rem.min(MAX_RESYNC_CHUNK)
+                    rem.min(64)
                 };
                 &cur_draft[at..cur_draft.len().min(at + chunk)]
             } else {
+                consecutive_full_resyncs = 0;
                 out.push(next);
                 let tc = tok_chars(next);
                 out_chars += tc;
@@ -1416,6 +1419,11 @@ impl Zenz {
             next = continuation;
             next_lp = cont_lp;
             at += kept;
+            if kept == spec.len() {
+                consecutive_full_resyncs += 1;
+            } else {
+                consecutive_full_resyncs = 0;
+            }
             if done {
                 break;
             }
@@ -2286,6 +2294,8 @@ fn is_confident_lattice_candidates(
     let delta = second_cost.saturating_sub(first.cost);
     let gate = if reading_chars >= SHORT_READING_CHARS {
         1_800
+    } else if reading_chars <= 9 {
+        900
     } else {
         1_400
     };
@@ -3826,6 +3836,37 @@ mod tests {
         // crosses multi-token numeric substitutions and resyncs on the suffix.
         let drafted = zenz.generate_with_draft(&prompt, 32, "二千九年八月一日より");
         assert_eq!(drafted, plain);
+        let prompt_ids = zenz.encode_prompt(&prompt);
+        let plain_scored = zenz.decode_with_draft(
+            &prompt_ids,
+            DraftDecode {
+                max_tokens: 32,
+                draft_ids: &[],
+                ..DraftDecode::default()
+            },
+        );
+        for draft_text in [
+            "二千九年八月一日より",
+            "二千九年ハチガツ1日より",
+            "全然ちがうぜんぶちがうぶんしょう",
+        ] {
+            let draft_ids = zenz.tokenizer.encode(draft_text);
+            let got = zenz.decode_with_draft(
+                &prompt_ids,
+                DraftDecode {
+                    max_tokens: 32,
+                    draft_ids: &draft_ids,
+                    ..DraftDecode::default()
+                },
+            );
+            assert_eq!(got.tokens, plain_scored.tokens, "draft {draft_text}");
+            assert_eq!(got.text, plain_scored.text, "draft {draft_text}");
+            assert_eq!(
+                got.score.map(f32::to_bits),
+                plain_scored.score.map(f32::to_bits),
+                "score mismatch for draft {draft_text}"
+            );
+        }
     }
 
     #[test]
@@ -3941,7 +3982,7 @@ mod tests {
             cost,
         };
         let gate = super::is_confident_lattice_candidates;
-        // < 16 chars require delta >= 1400.
+        // 1..=9 chars require delta >= 900.
         let c0 = make(
             &[("きょうは", "今日は", 2000), ("はれ", "晴れ", 2500)],
             6000,
@@ -3949,23 +3990,36 @@ mod tests {
         assert!(gate(
             "きょうははれ",
             "",
-            &[c0.clone(), make(&[("きょうは", "今日は", 2000)], 7400)]
+            &[c0.clone(), make(&[("きょうは", "今日は", 2000)], 6900)]
         ));
         assert!(!gate(
             "きょうははれ",
             "",
-            &[c0.clone(), make(&[("きょうは", "今日は", 2000)], 7399)]
+            &[c0.clone(), make(&[("きょうは", "今日は", 2000)], 6899)]
         ));
         let short = make(&[("あめ", "雨", 2000)], 3500);
         assert!(!gate(
             "あめ",
             "",
-            &[short.clone(), make(&[("あめ", "飴", 3000)], 4899)]
+            &[short.clone(), make(&[("あめ", "飴", 3000)], 4399)]
         ));
         assert!(gate(
             "あめ",
             "",
-            &[short.clone(), make(&[("あめ", "飴", 3000)], 4900)]
+            &[short.clone(), make(&[("あめ", "飴", 3000)], 4400)]
+        ));
+        // 10..=15 chars require delta >= 1400.
+        let med_reading = "あ".repeat(10);
+        let med0 = make(&[(&med_reading, "あ", 2000)], 6000);
+        assert!(!gate(
+            &med_reading,
+            "",
+            &[med0.clone(), make(&[(&med_reading, "い", 3000)], 7399)]
+        ));
+        assert!(gate(
+            &med_reading,
+            "",
+            &[med0.clone(), make(&[(&med_reading, "い", 3000)], 7400)]
         ));
         // >= 16 chars require delta >= 1800.
         let long_reading = "あ".repeat(16);
