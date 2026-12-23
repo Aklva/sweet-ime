@@ -798,17 +798,43 @@ impl Zenz {
                         // Score full `spec_draft` using either shared trunk norms (`<= lcp`) or its branch (`> lcp`).
                         let (full_draft_lp, surv_vec) = {
                             if !norms.is_empty() {
-                                while norms.len() <= n_d {
-                                    let pos = norms.len();
-                                    let pn = draft_pred_node(pos);
-                                    if pos == matched_alt
-                                        && pos <= lcp
-                                        && let Some((_, _, _, _, mx, ls)) = mismatch
+                                let rem_start = norms.len();
+                                if n_d + 1 > rem_start {
+                                    let mut par_norms: Vec<(f32, f32)> = if n_d + 1 - rem_start >= 8
                                     {
-                                        norms.push((mx, ls));
+                                        use rayon::prelude::*;
+                                        (rem_start..=n_d)
+                                            .into_par_iter()
+                                            .map(|pos| {
+                                                if pos == matched_alt
+                                                    && pos <= lcp
+                                                    && let Some((_, _, _, _, mx, ls)) = mismatch
+                                                {
+                                                    (mx, ls)
+                                                } else {
+                                                    model::log_normalizer(row_at(draft_pred_node(
+                                                        pos,
+                                                    )))
+                                                }
+                                            })
+                                            .collect()
                                     } else {
-                                        norms.push(model::log_normalizer(row_at(pn)));
-                                    }
+                                        (rem_start..=n_d)
+                                            .map(|pos| {
+                                                if pos == matched_alt
+                                                    && pos <= lcp
+                                                    && let Some((_, _, _, _, mx, ls)) = mismatch
+                                                {
+                                                    (mx, ls)
+                                                } else {
+                                                    model::log_normalizer(row_at(draft_pred_node(
+                                                        pos,
+                                                    )))
+                                                }
+                                            })
+                                            .collect()
+                                    };
+                                    norms.append(&mut par_norms);
                                 }
                                 let mut cum = Vec::with_capacity(n_d + 1);
                                 cum.push(0.0f32);
@@ -996,27 +1022,58 @@ impl Zenz {
                                     let prev = cum[j];
                                     cum.push(prev - norms[j].1);
                                 }
-                                for i in matched..n {
-                                    let row = &rows[i * v..(i + 1) * v];
-                                    let (mx, ls) = if let Some((mi, _, _, _, mx, ls)) = mismatch
-                                        && i == mi
-                                    {
-                                        (mx, ls)
+                                let rem_start = matched;
+                                let extra_norms: Vec<(f32, f32)> = if n + 1 - rem_start >= 8 {
+                                    use rayon::prelude::*;
+                                    rows[rem_start * v..(n + 1) * v]
+                                        .par_chunks_exact(v)
+                                        .enumerate()
+                                        .map(|(off, row)| {
+                                            let i = rem_start + off;
+                                            if i == n && end_tok.is_some() {
+                                                (end_mx, end_ls)
+                                            } else if let Some((mi, _, _, _, mx, ls)) = mismatch
+                                                && i == mi
+                                            {
+                                                (mx, ls)
+                                            } else {
+                                                model::log_normalizer(row)
+                                            }
+                                        })
+                                        .collect()
+                                } else {
+                                    rows[rem_start * v..(n + 1) * v]
+                                        .chunks_exact(v)
+                                        .enumerate()
+                                        .map(|(off, row)| {
+                                            let i = rem_start + off;
+                                            if i == n && end_tok.is_some() {
+                                                (end_mx, end_ls)
+                                            } else if let Some((mi, _, _, _, mx, ls)) = mismatch
+                                                && i == mi
+                                            {
+                                                (mx, ls)
+                                            } else {
+                                                model::log_normalizer(row)
+                                            }
+                                        })
+                                        .collect()
+                                };
+                                for (off, (mx, ls)) in extra_norms.into_iter().enumerate() {
+                                    let i = rem_start + off;
+                                    if i < n {
+                                        if i >= norms.len() {
+                                            norms.push((mx, ls));
+                                        }
+                                        let row = &rows[i * v..(i + 1) * v];
+                                        let prev = cum[i];
+                                        cum.push(prev + (row[spec[i] as usize] - mx - ls));
                                     } else {
-                                        let nl = model::log_normalizer(row);
-                                        norms.push(nl);
-                                        nl
-                                    };
-                                    let prev = cum[i];
-                                    cum.push(prev + (row[spec[i] as usize] - mx - ls));
+                                        norms.push((mx, ls));
+                                    }
                                 }
                                 let end_row = &rows[n * v..(n + 1) * v];
-                                let (emx, els) = if end_tok.is_some() {
-                                    (end_mx, end_ls)
-                                } else {
-                                    model::log_normalizer(end_row)
-                                };
-                                norms.push((emx, els));
+                                let (emx, els) = norms[n];
                                 let dsc = cum[n] + (end_row[eos as usize] - emx - els);
                                 let surv = alt_branches.map(|branches| {
                                     branches
@@ -1303,25 +1360,126 @@ impl Zenz {
                 };
                 &cur_draft[at..cur_draft.len().min(at + chunk)]
             } else {
-                consecutive_full_resyncs = 0;
-                out.push(next);
-                let tc = tok_chars(next);
-                out_chars += tc;
-                if max_chars.is_some() && !draft_has_long_ascii {
+                let next_ascii_steps = if max_chars.is_some() && !draft_has_long_ascii {
                     let piece = self.tokenizer.decode(&[next]);
                     if !piece.is_empty() && piece.bytes().all(|b| b.is_ascii_alphabetic()) {
-                        unsynced_ascii_steps += piece.len();
+                        unsynced_ascii_steps + piece.len()
                     } else if unsynced_ascii_steps >= 5 {
+                        out.push(next);
                         let partial = self.tokenizer.decode(&out);
                         if invents_unknown_ascii("", "", &partial) {
                             pruned = Some(PruneReason::InvalidToken);
                             break;
                         }
-                        unsynced_ascii_steps = 0;
+                        out.pop();
+                        0
                     } else {
-                        unsynced_ascii_steps = 0;
+                        0
+                    }
+                } else {
+                    0
+                };
+                if rem >= 2 && !all_drafts.is_empty() {
+                    const LOOKAHEAD_CAP: usize = 16;
+                    let next_end_chars = out_chars + tok_chars(next);
+                    let expected_end = (next_end_chars as isize + char_drift).max(0) as usize;
+                    let mut lookahead_hit: Option<(usize, usize)> = None;
+                    for (di, (d, offs)) in all_drafts.iter().enumerate() {
+                        for (pos, &dtok) in d.iter().enumerate() {
+                            if dtok != eos && offs[pos] == expected_end {
+                                if di == cur_di {
+                                    lookahead_hit = Some((di, pos));
+                                    break;
+                                }
+                                if lookahead_hit.is_none() {
+                                    lookahead_hit = Some((di, pos));
+                                }
+                                break;
+                            }
+                        }
+                        if lookahead_hit.is_some_and(|(hdi, _)| hdi == cur_di) {
+                            break;
+                        }
+                    }
+                    if let Some((di, pos)) = lookahead_hit {
+                        let (d, offs) = &all_drafts[di];
+                        let cap = (rem - 1).min(LOOKAHEAD_CAP);
+                        let mut spec_buf = Vec::with_capacity(1 + cap);
+                        spec_buf.push(next);
+                        for &t in &d[pos..] {
+                            if spec_buf.len() > cap {
+                                break;
+                            }
+                            spec_buf.push(t);
+                            if t == eos {
+                                break;
+                            }
+                        }
+                        if spec_buf.len() >= 2 {
+                            let base = cache.len();
+                            let spec = spec_buf.as_slice();
+                            let (kept, spec_score, spec_eos, cont, cont_lp) =
+                                self.model.forward_with(spec, &mut cache, true, |rows| {
+                                    let mut sc = next_lp;
+                                    for (i, &token) in spec.iter().enumerate().skip(1) {
+                                        let row = &rows[(i - 1) * v..i * v];
+                                        let (predicted, _, ls) = greedy_with_norm(row);
+                                        let lp = -ls;
+                                        if predicted != token {
+                                            return (i, sc, false, predicted, lp);
+                                        }
+                                        sc += lp;
+                                        if token == eos {
+                                            return (i + 1, sc, true, eos, 0.0);
+                                        }
+                                    }
+                                    let n = spec.len();
+                                    if spec[n - 1] == eos {
+                                        (n, sc, true, eos, 0.0)
+                                    } else if out.len() + n == max_tokens {
+                                        (n, sc, false, eos, 0.0)
+                                    } else {
+                                        let (end_tok, _, end_ls) =
+                                            greedy_with_norm(&rows[(n - 1) * v..n * v]);
+                                        (n, sc, false, end_tok, -end_ls)
+                                    }
+                                });
+                            total_score += spec_score;
+                            let done = spec_eos || spec[..kept].contains(&eos);
+                            if spec_eos {
+                                hit_eos = true;
+                            }
+                            for &t in &spec[..kept] {
+                                if t != eos {
+                                    out.push(t);
+                                    out_chars += tok_chars(t);
+                                }
+                            }
+                            cache.truncate(base + kept);
+                            next = cont;
+                            next_lp = cont_lp;
+                            if kept >= 2 {
+                                cur_di = di;
+                                char_drift = offs[pos] as isize - next_end_chars as isize;
+                                at = pos + (kept - 1);
+                                consecutive_full_resyncs = usize::from(kept == spec.len());
+                                unsynced_ascii_steps = 0;
+                            } else {
+                                consecutive_full_resyncs = 0;
+                                unsynced_ascii_steps = next_ascii_steps;
+                            }
+                            if done {
+                                break;
+                            }
+                            continue;
+                        }
                     }
                 }
+                consecutive_full_resyncs = 0;
+                out.push(next);
+                let tc = tok_chars(next);
+                out_chars += tc;
+                unsynced_ascii_steps = next_ascii_steps;
                 total_score += next_lp;
                 let (t, lp) = self.model.forward_with(&[next], &mut cache, false, greedy);
                 next = t;
@@ -1437,6 +1595,17 @@ impl Zenz {
             let mut cached_tokens = Vec::with_capacity(prompt_cache_len + keep_out);
             cached_tokens.extend_from_slice(&ids[..prompt_cache_len]);
             cached_tokens.extend_from_slice(&out[..keep_out]);
+            let mut cand_scores = Vec::new();
+            if track_score {
+                if let Some(ds) = draft_score
+                    && !draft_ids.is_empty()
+                {
+                    cand_scores.push((draft_ids.to_vec(), ds));
+                }
+                if hit_eos && pruned.is_none() && out != draft_ids {
+                    cand_scores.push((out.clone(), total_score));
+                }
+            }
             *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
                 tokens: cached_tokens,
                 snapshot: None,
@@ -1445,7 +1614,7 @@ impl Zenz {
                 next_greedy: (track_score && initial_prefix.is_none())
                     .then_some((first_next, first_next_lp)),
                 cached_greedy: None,
-                cand_scores: Vec::new(),
+                cand_scores,
             });
         }
         let score =
@@ -1460,6 +1629,23 @@ impl Zenz {
             alt_survives,
             text: String::new(),
         }
+    }
+
+    /// Looks up a single cached exact absolute candidate score for `cand_ids`
+    /// under `prompt_ids`.
+    fn cached_cand_score(&self, prompt_ids: &[u32], cand_ids: &[u32]) -> Option<f32> {
+        let guard = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.as_ref()?;
+        if entry.prompt_len != prompt_ids.len()
+            || entry.tokens.get(..prompt_ids.len()) != Some(prompt_ids)
+        {
+            return None;
+        }
+        entry
+            .cand_scores
+            .iter()
+            .find(|(toks, _)| toks.as_slice() == cand_ids)
+            .map(|(_, sc)| *sc)
     }
 
     /// Looks up any cached greedy-path trace, cached exact score for `draft_ids`,
@@ -2058,13 +2244,53 @@ impl ZenzReranker {
                 .bytes()
                 .any(|b| b.is_ascii_alphabetic() || b.is_ascii_digit())
             && repeated.is_none();
-        let (scores, offset) = self.zenz.score_tokens_with_offset(
-            prompt_ids,
-            &cand_toks,
-            true,
-            check_greedy,
-            sweet_engine::rerank_scores::enabled(),
-        );
+        let (scores, offset) = if !allow_check_greedy && !sweet_engine::rerank_scores::enabled() {
+            let cached: Vec<Option<f32>> = cand_toks
+                .iter()
+                .map(|t| self.zenz.cached_cand_score(&prompt_ids, t))
+                .collect();
+            if cached.iter().all(Option::is_some) {
+                (cached.into_iter().map(Option::unwrap).collect(), 0.0)
+            } else if cand_toks.len() == 2
+                && let Some(s0) = cached[0]
+            {
+                let s = self
+                    .zenz
+                    .score_tokens(prompt_ids, &[cand_toks[1].clone()], false, false);
+                if sweet_engine::cancel::is_cancelled() {
+                    return None;
+                }
+                let [s1] = s.as_slice() else { return None };
+                (vec![s0, *s1], 0.0)
+            } else if cand_toks.len() == 2
+                && let Some(s1) = cached[1]
+            {
+                let s = self
+                    .zenz
+                    .score_tokens(prompt_ids, &[cand_toks[0].clone()], false, false);
+                if sweet_engine::cancel::is_cancelled() {
+                    return None;
+                }
+                let [s0] = s.as_slice() else { return None };
+                (vec![*s0, s1], 0.0)
+            } else {
+                self.zenz.score_tokens_with_offset(
+                    prompt_ids,
+                    &cand_toks,
+                    true,
+                    check_greedy,
+                    false,
+                )
+            }
+        } else {
+            self.zenz.score_tokens_with_offset(
+                prompt_ids,
+                &cand_toks,
+                true,
+                check_greedy,
+                sweet_engine::rerank_scores::enabled(),
+            )
+        };
         if sweet_engine::cancel::is_cancelled() {
             return None;
         }
@@ -2923,18 +3149,46 @@ impl sweet_engine::Reranker for ZenzReranker {
         self.zenz
             .tokenizer
             .encode_into(&norm_gen, &mut gen_ids, &mut parts);
-        let (scores, _) = self.zenz.score_tokens_with_offset(
-            prompt_ids,
-            &[restored_ids, gen_ids.clone()],
-            true,
-            false,
-            false,
-        );
-        if sweet_engine::cancel::is_cancelled() {
-            return false;
-        }
-        let [restored_score, gen_score] = scores.as_slice() else {
-            return false;
+        let cached_restored = self.zenz.cached_cand_score(&prompt_ids, &restored_ids);
+        let cached_gen = self.zenz.cached_cand_score(&prompt_ids, &gen_ids);
+        let (restored_score, gen_score) = match (cached_restored, cached_gen) {
+            (Some(rs), Some(gs)) => (rs, gs),
+            (None, Some(gs)) => {
+                let s = self
+                    .zenz
+                    .score_tokens(prompt_ids, &[restored_ids], false, false);
+                if sweet_engine::cancel::is_cancelled() {
+                    return false;
+                }
+                let [rs] = s.as_slice() else { return false };
+                (*rs, gs)
+            }
+            (Some(rs), None) => {
+                let s = self
+                    .zenz
+                    .score_tokens(prompt_ids, &[gen_ids.clone()], false, false);
+                if sweet_engine::cancel::is_cancelled() {
+                    return false;
+                }
+                let [gs] = s.as_slice() else { return false };
+                (rs, *gs)
+            }
+            (None, None) => {
+                let (scores, _) = self.zenz.score_tokens_with_offset(
+                    prompt_ids,
+                    &[restored_ids, gen_ids.clone()],
+                    true,
+                    false,
+                    false,
+                );
+                if sweet_engine::cancel::is_cancelled() {
+                    return false;
+                }
+                let [rs, gs] = scores.as_slice() else {
+                    return false;
+                };
+                (*rs, *gs)
+            }
         };
         let reading_chars = reading.chars().count();
         let mid_sentence = is_mid_sentence(left_context);
@@ -3939,6 +4193,60 @@ mod tests {
                 plain_scored.score.map(f32::to_bits),
                 "score mismatch for draft {draft_text}"
             );
+        }
+    }
+
+    #[test]
+    fn post_substitution_lookahead_matches_plain_greedy() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(z) = Zenz::load(path) else {
+            return;
+        };
+        for (ctx, reading, draft_text) in [
+            (
+                "",
+                "にほんちーむのえんぎはこのあとすぐです",
+                "日本チームの縁起派この後すぐです",
+            ),
+            ("", "きょうはいいてんきですね", "教派いい転機ですね"),
+            (
+                "昨日の会議で決まった通り、",
+                "にせんきゅうねんはちがつついたちよりかいしします",
+                "二千九年ハチガツ1日より開始します",
+            ),
+            ("", "きょうはあめがふりそうです", "今日は雨降るそうデス"),
+        ] {
+            let prompt = Zenz::prompt(reading, ctx);
+            let prompt_ids = z.encode_prompt(&prompt);
+            let draft_ids = z.tokenizer.encode(draft_text);
+            let want = z.decode_with_draft(
+                &prompt_ids,
+                DraftDecode {
+                    max_tokens: 48,
+                    ..DraftDecode::default()
+                },
+            );
+            let got = z.decode_with_draft(
+                &prompt_ids,
+                DraftDecode {
+                    max_tokens: 48,
+                    draft_ids: &draft_ids,
+                    ..DraftDecode::default()
+                },
+            );
+            assert_eq!(got.tokens, want.tokens, "reading={reading}");
+            assert_eq!(got.text, want.text, "reading={reading}");
+            if let (Some(gs), Some(ws)) = (got.score, want.score) {
+                assert!(
+                    (gs - ws).abs() < 1e-3,
+                    "reading={reading}: got={gs} want={ws}"
+                );
+            } else {
+                assert_eq!(got.score, want.score, "reading={reading}");
+            }
         }
     }
 

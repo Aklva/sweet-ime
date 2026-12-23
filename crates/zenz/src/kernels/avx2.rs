@@ -88,9 +88,14 @@ pub(super) unsafe fn matmul_q8_avx2(
             let strip = unsafe { qp.add(jb * w.k_pad * 16) };
             let j = jb * 16;
             let ws = unsafe { wsp.add(j * a.groups) };
+            let pair = if a.groups <= 128 {
+                w.pair_mask(jb, |group| unsafe { pairable_group(group) })
+            } else {
+                [0; 4]
+            };
             unsafe {
                 micro_q8_avx2_1x16_shifted_reg(
-                    a, strip, ws, sp, bp, y, 0, j, w.n, accumulate, 0, a.groups,
+                    &pair, a, strip, ws, sp, bp, y, 0, j, w.n, accumulate, 0, a.groups,
                 );
             }
             jb += 1;
@@ -347,7 +352,7 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
                         i += 2;
                     } else {
                         micro_q8_avx2_1x16_shifted_reg(
-                            a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                            pair, a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
                         );
                         i += 1;
                     }
@@ -1177,6 +1182,7 @@ unsafe fn micro_q8_avx2_1x32_shifted_reg(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_1x16_shifted_reg(
+    pair: &PairMask,
     a: &QuantizedRows,
     strip: *const i8,
     sums: *const i16,
@@ -1203,30 +1209,67 @@ unsafe fn micro_q8_avx2_1x16_shifted_reg(
                 _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.add(8).cast())));
             let mut i0 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
             let mut i1 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
-            std::arch::asm!(
-                ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
-                r"vmovdqu ymm2, [{weights} + 16 * \off]",
-                r"vmovdqu ymm3, [{weights} + 16 * \off + 32]",
-                r"vpbroadcastd ymm4, dword ptr [{x0} + \off]",
-                "vpmaddubsw ymm5, ymm4, ymm2",
-                "vpmaddubsw ymm6, ymm4, ymm3",
-                "vpmaddwd ymm5, ymm5, {ones}",
-                "vpmaddwd ymm6, ymm6, {ones}",
-                "vpaddd ymm0, ymm0, ymm5",
-                "vpaddd ymm1, ymm1, ymm6",
-                ".endr",
-                weights = in(reg) strip.add(g * GROUP * 16),
-                x0 = in(reg) xq0.add(g * GROUP),
-                ones = in(ymm_reg) ones,
-                inout("ymm0") i0,
-                inout("ymm1") i1,
-                out("ymm2") _,
-                out("ymm3") _,
-                out("ymm4") _,
-                out("ymm5") _,
-                out("ymm6") _,
-                options(pure, readonly, nostack, preserves_flags),
-            );
+            if g < 128 && pair[g / 32] & (1 << (g % 32)) != 0 {
+                std::arch::asm!(
+                    ".irp off, 0, 8, 16, 24",
+                    r"vpbroadcastd ymm3, dword ptr [{x0} + \off]",
+                    r"vpbroadcastd ymm4, dword ptr [{x0} + \off + 4]",
+                    r"vmovdqu ymm5, [{weights} + 16 * \off]",
+                    r"vmovdqu ymm6, [{weights} + 16 * \off + 32]",
+                    r"vmovdqu ymm7, [{weights} + 16 * \off + 64]",
+                    r"vmovdqu ymm8, [{weights} + 16 * \off + 96]",
+                    "vpmaddubsw ymm9, ymm3, ymm5",
+                    "vpmaddubsw ymm10, ymm4, ymm7",
+                    "vpaddw ymm9, ymm9, ymm10",
+                    "vpmaddwd ymm9, ymm9, ymm2",
+                    "vpaddd ymm0, ymm0, ymm9",
+                    "vpmaddubsw ymm9, ymm3, ymm6",
+                    "vpmaddubsw ymm10, ymm4, ymm8",
+                    "vpaddw ymm9, ymm9, ymm10",
+                    "vpmaddwd ymm9, ymm9, ymm2",
+                    "vpaddd ymm1, ymm1, ymm9",
+                    ".endr",
+                    weights = in(reg) strip.add(g * GROUP * 16),
+                    x0 = in(reg) xq0.add(g * GROUP),
+                    in("ymm2") ones,
+                    inout("ymm0") i0,
+                    inout("ymm1") i1,
+                    out("ymm3") _,
+                    out("ymm4") _,
+                    out("ymm5") _,
+                    out("ymm6") _,
+                    out("ymm7") _,
+                    out("ymm8") _,
+                    out("ymm9") _,
+                    out("ymm10") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            } else {
+                std::arch::asm!(
+                    ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+                    r"vmovdqu ymm2, [{weights} + 16 * \off]",
+                    r"vmovdqu ymm3, [{weights} + 16 * \off + 32]",
+                    r"vpbroadcastd ymm4, dword ptr [{x0} + \off]",
+                    "vpmaddubsw ymm5, ymm4, ymm2",
+                    "vpmaddubsw ymm6, ymm4, ymm3",
+                    "vpmaddwd ymm5, ymm5, {ones}",
+                    "vpmaddwd ymm6, ymm6, {ones}",
+                    "vpaddd ymm0, ymm0, ymm5",
+                    "vpaddd ymm1, ymm1, ymm6",
+                    ".endr",
+                    weights = in(reg) strip.add(g * GROUP * 16),
+                    x0 = in(reg) xq0.add(g * GROUP),
+                    ones = in(ymm_reg) ones,
+                    inout("ymm0") i0,
+                    inout("ymm1") i1,
+                    out("ymm2") _,
+                    out("ymm3") _,
+                    out("ymm4") _,
+                    out("ymm5") _,
+                    out("ymm6") _,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            }
             let sx = _mm256_set1_ps(*xs0.add(g));
             f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0), sx, f0);
             f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i1), sx, f1);
