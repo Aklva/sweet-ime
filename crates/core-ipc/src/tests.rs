@@ -77,6 +77,29 @@ fn round_trips_a_request_over_the_per_user_transport() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn queue_preserves_raw_request_bytes() {
+    let dir = test_dir("raw-queue");
+    let server = Server::bind_in_with_token(&dir, "test-raw-queue").unwrap();
+    let endpoint = server.endpoint().clone();
+    let client_thread = std::thread::spawn(move || {
+        let mut client = Client::connect(&endpoint).unwrap();
+        assert!(matches!(client.call(&Request::Status), Ok(Response::Ok)));
+    });
+    let mut conn = server.accept().unwrap();
+    let raw = conn.receive_raw().unwrap();
+    let req: Request = serde_json::from_slice(&raw).unwrap();
+    let queue = RequestQueue::broker();
+    assert!(queue.push_normal_raw(conn, req, raw.clone()).is_ok());
+    let (mut popped_conn, popped_req, popped_raw) = queue.pop_raw().unwrap();
+    assert!(matches!(popped_req, Request::Status));
+    assert_eq!(popped_raw, Some(raw));
+    popped_conn.respond_raw(br#""Ok""#).unwrap();
+    client_thread.join().unwrap();
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(windows)]
 #[test]
 fn wai_free_pipe_does_not_grant_app_containers() {

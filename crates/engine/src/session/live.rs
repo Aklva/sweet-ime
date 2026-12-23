@@ -269,6 +269,7 @@ impl Session {
         let mut correction = None;
         let mut confident = false;
         let mut preconverted_settled: Option<Conversion> = None;
+        let mut precomputed_predictions: Option<Vec<String>> = None;
         let mut preconverted_has_context = false;
         let listed = self.options.english_words && conv.english_words_enabled();
         let words = english::covers_letters(&settled, listed);
@@ -282,9 +283,15 @@ impl Session {
             let outcome = if live && !unresolved && !typo::has_unnatural_kana(&settled) {
                 let min_step_cost = if raw.len() <= 16 { 3800 } else { 4800 };
                 let live_ctx = self.left_context.as_str();
-                let (converted, spans, applied_ctx) = conv
-                    .convert_with_suspicious_spans_in_context(&settled, live_ctx, min_step_cost);
+                let (converted, spans, predictions, applied_ctx) = conv.convert_live_step(
+                    &settled,
+                    live_ctx,
+                    min_step_cost,
+                    if suggest { SUGGESTION_LIMIT } else { 0 },
+                    min_suggest_chars,
+                );
                 preconverted_settled = converted;
+                precomputed_predictions = predictions;
                 preconverted_has_context = applied_ctx;
                 if spans.is_empty() {
                     None
@@ -380,6 +387,7 @@ impl Session {
             return;
         }
         let mut reused_live_and_suggestions = false;
+        let mut reused_preconverted_settled = false;
         if live {
             // Lattice only: this runs on every keystroke.
             let (live_settled, live_kana) = match &c.live_typo {
@@ -431,6 +439,7 @@ impl Session {
                         || conv.has_reranker());
                 live_best = with_pending.or_else(|| {
                     if used_preconverted && let Some(conv_settled) = preconverted_settled.take() {
+                        reused_preconverted_settled = true;
                         Some(conv_settled)
                     } else if !self.left_context.is_empty() && !conv.has_reranker() {
                         conv.convert_best(live_settled, &[], &self.left_context)
@@ -506,12 +515,22 @@ impl Session {
                 .live
                 .as_ref()
                 .map_or(settled.as_str(), |live| live.reading.as_str());
-            for suggestion in conv.predict_with_conversion(
-                reading,
-                SUGGESTION_LIMIT,
-                live_best.as_ref(),
-                min_suggest_chars,
-            ) {
+            let predicted = if reused_preconverted_settled
+                && c.live_typo.is_none()
+                && !c.live_pending
+                && reading == settled
+                && let Some(items) = precomputed_predictions.take()
+            {
+                items
+            } else {
+                conv.predict_with_conversion(
+                    reading,
+                    SUGGESTION_LIMIT,
+                    live_best.as_ref(),
+                    min_suggest_chars,
+                )
+            };
+            for suggestion in predicted {
                 if c.suggestions.len() == SUGGESTION_LIMIT {
                     break;
                 }

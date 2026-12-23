@@ -255,6 +255,7 @@ pub struct RemoteConverter {
     dict_path: Option<PathBuf>,
     last_options: Mutex<Option<CoreOptions>>,
     reranker: AtomicBool,
+    english_words: AtomicBool,
     available: AtomicBool,
 }
 
@@ -283,6 +284,7 @@ impl RemoteConverter {
             dict_path,
             last_options: Mutex::new(None),
             reranker: AtomicBool::new(false),
+            english_words: AtomicBool::new(true),
             available: AtomicBool::new(false),
         };
         converter.initialize();
@@ -303,6 +305,7 @@ impl RemoteConverter {
                 dict_path,
                 last_options: Mutex::new(None),
                 reranker: AtomicBool::new(false),
+                english_words: AtomicBool::new(true),
                 available: AtomicBool::new(false),
             };
             converter.initialize();
@@ -315,7 +318,12 @@ impl RemoteConverter {
     }
 
     fn initialize(&self) {
-        let Some(Response::Status { reranker, version }) = self.request(&Request::Hello) else {
+        let Some(Response::Status {
+            reranker,
+            version,
+            english_words,
+        }) = self.request(&Request::Hello)
+        else {
             return;
         };
         if version != CORE_VERSION && !is_app_container() && !is_elevated() {
@@ -323,13 +331,24 @@ impl RemoteConverter {
             // and start the matching one; a WAI host cannot spawn the broker,
             // and an elevated host must not start an administrator-rights core.
             self.restart_stale_core();
-            if let Some(Response::Status { reranker, .. }) = self.request(&Request::Hello) {
+            if let Some(Response::Status {
+                reranker,
+                english_words,
+                ..
+            }) = self.request(&Request::Hello)
+            {
                 self.reranker.store(reranker, Ordering::Relaxed);
+                if let Some(en) = english_words {
+                    self.english_words.store(en, Ordering::Relaxed);
+                }
                 self.available.store(true, Ordering::Relaxed);
             }
             return;
         }
         self.reranker.store(reranker, Ordering::Relaxed);
+        if let Some(en) = english_words {
+            self.english_words.store(en, Ordering::Relaxed);
+        }
         self.available.store(true, Ordering::Relaxed);
     }
 
@@ -436,8 +455,16 @@ impl RemoteConverter {
             #[cfg(unix)]
             Transport::Stdio(client_lock) => self.request_stdio(client_lock, request, cancel),
         };
-        if let Some(Response::Status { reranker, .. }) = &response {
+        if let Some(Response::Status {
+            reranker,
+            english_words,
+            ..
+        }) = &response
+        {
             self.reranker.store(*reranker, Ordering::Relaxed);
+            if let Some(en) = english_words {
+                self.english_words.store(*en, Ordering::Relaxed);
+            }
         }
         response
     }
@@ -723,12 +750,53 @@ impl ConverterApi for RemoteConverter {
         text: &str,
         min_step_cost: i32,
     ) -> (Option<Conversion>, Vec<(usize, usize)>) {
+        let (conversion, spans, _) =
+            self.convert_with_suspicious_spans_in_context(text, "", min_step_cost);
+        (conversion, spans)
+    }
+
+    fn convert_with_suspicious_spans_in_context(
+        &self,
+        text: &str,
+        left_context: &str,
+        min_step_cost: i32,
+    ) -> (Option<Conversion>, Vec<(usize, usize)>, bool) {
         match self.request(&Request::ConvertWithSpans {
             text: text.to_string(),
+            left_context: left_context.to_string(),
             min_step_cost,
         }) {
-            Some(Response::ConversionWithSpans(conversion, spans)) => (conversion, spans),
-            _ => (None, Vec::new()),
+            Some(Response::ConversionWithSpans(conversion, spans)) => (conversion, spans, true),
+            _ => (None, Vec::new(), false),
+        }
+    }
+
+    fn convert_live_step(
+        &self,
+        text: &str,
+        left_context: &str,
+        min_step_cost: i32,
+        suggest_limit: usize,
+        min_tail_chars: usize,
+    ) -> (
+        Option<Conversion>,
+        Vec<(usize, usize)>,
+        Option<Vec<String>>,
+        bool,
+    ) {
+        match self.request(&Request::LiveStep {
+            text: text.to_string(),
+            left_context: left_context.to_string(),
+            min_step_cost,
+            suggest_limit,
+            min_tail_chars,
+        }) {
+            Some(Response::LiveStep {
+                conversion,
+                spans,
+                predictions,
+            }) => (conversion, spans, predictions, true),
+            _ => (None, Vec::new(), None, false),
         }
     }
 
@@ -760,10 +828,7 @@ impl ConverterApi for RemoteConverter {
     }
 
     fn english_words_enabled(&self) -> bool {
-        matches!(
-            self.request(&Request::EnglishWordsEnabled),
-            Some(Response::Bool(true))
-        )
+        self.available.load(Ordering::Relaxed) && self.english_words.load(Ordering::Relaxed)
     }
 
     fn loanword_for(&self, word: &str) -> Option<String> {
@@ -859,6 +924,8 @@ impl ConverterApi for RemoteConverter {
     fn apply_options(&self, options: &Options) {
         let core = CoreOptions::from_options(options);
         *self.last_options.lock().unwrap_or_else(|e| e.into_inner()) = Some(core);
+        self.english_words
+            .store(options.english_words, Ordering::Relaxed);
         let _ = self.request(&Request::ApplyOptions(core));
     }
 
@@ -1032,6 +1099,7 @@ mod tests {
             dict_path: None,
             last_options: Mutex::new(None),
             reranker: AtomicBool::new(true),
+            english_words: AtomicBool::new(true),
             available: AtomicBool::new(true),
         };
 
@@ -1088,6 +1156,7 @@ mod tests {
             dict_path: None,
             last_options: Mutex::new(None),
             reranker: AtomicBool::new(false),
+            english_words: AtomicBool::new(true),
             available: AtomicBool::new(false),
         };
         let opts = Options::default();
@@ -1095,5 +1164,104 @@ mod tests {
         assert!(converter.saved_options().is_some());
         converter.shutdown();
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn live_step_convert_with_context_and_cached_english_words_round_trip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sweet-core-client-livestep-{}-{nanos}",
+            std::process::id()
+        ));
+        let server = sweet_core_ipc::Server::bind_in_with_token(&dir, "test-livestep").unwrap();
+        let endpoint = server.endpoint().clone();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut hello = server.accept().unwrap();
+            assert!(matches!(hello.receive().unwrap(), Request::Hello));
+            hello
+                .respond(&Response::Status {
+                    reranker: true,
+                    version: CORE_VERSION.to_string(),
+                    english_words: Some(false),
+                })
+                .unwrap();
+
+            let mut spans_conn = server.accept().unwrap();
+            match spans_conn.receive().unwrap() {
+                Request::ConvertWithSpans {
+                    text,
+                    left_context,
+                    min_step_cost,
+                } => {
+                    assert_eq!(text, "かな");
+                    assert_eq!(left_context, "文脈");
+                    assert_eq!(min_step_cost, 3800);
+                }
+                other => panic!("expected ConvertWithSpans, got {other:?}"),
+            }
+            spans_conn
+                .respond(&Response::ConversionWithSpans(None, vec![(0, 3)]))
+                .unwrap();
+
+            let mut live_conn = server.accept().unwrap();
+            match live_conn.receive().unwrap() {
+                Request::LiveStep {
+                    text,
+                    left_context,
+                    min_step_cost,
+                    suggest_limit,
+                    min_tail_chars,
+                } => {
+                    assert_eq!(text, "きょうは");
+                    assert_eq!(left_context, "あした");
+                    assert_eq!(min_step_cost, 4800);
+                    assert_eq!(suggest_limit, 5);
+                    assert_eq!(min_tail_chars, 2);
+                }
+                other => panic!("expected LiveStep, got {other:?}"),
+            }
+            live_conn
+                .respond(&Response::LiveStep {
+                    conversion: None,
+                    spans: Vec::new(),
+                    predictions: Some(vec!["今日は".into()]),
+                })
+                .unwrap();
+        });
+
+        let converter = RemoteConverter {
+            transport: Transport::Socket(Mutex::new(Some(endpoint))),
+            cancel_watcher: CancelWatcher::new(),
+            server_path: std::env::current_exe().unwrap(),
+            dict_path: None,
+            last_options: Mutex::new(None),
+            reranker: AtomicBool::new(false),
+            english_words: AtomicBool::new(true),
+            available: AtomicBool::new(false),
+        };
+        converter.initialize();
+        assert!(converter.is_available());
+        assert!(converter.has_reranker());
+        assert!(!converter.english_words_enabled());
+
+        let (conv, spans, applied) =
+            converter.convert_with_suspicious_spans_in_context("かな", "文脈", 3800);
+        assert!(conv.is_none());
+        assert_eq!(spans, vec![(0, 3)]);
+        assert!(applied);
+
+        let (conv, spans, preds, applied) =
+            converter.convert_live_step("きょうは", "あした", 4800, 5, 2);
+        assert!(conv.is_none());
+        assert!(spans.is_empty());
+        assert_eq!(preds, Some(vec!["今日は".to_string()]));
+        assert!(applied);
+
+        server_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

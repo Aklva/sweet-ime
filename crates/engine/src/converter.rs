@@ -153,6 +153,24 @@ pub trait ConverterApi: Send + Sync {
         let (conversion, spans) = self.convert_with_suspicious_spans(text, min_step_cost);
         (conversion, spans, left_context.is_empty())
     }
+    fn convert_live_step(
+        &self,
+        text: &str,
+        left_context: &str,
+        min_step_cost: i32,
+        suggest_limit: usize,
+        min_tail_chars: usize,
+    ) -> (
+        Option<Conversion>,
+        Vec<(usize, usize)>,
+        Option<Vec<String>>,
+        bool,
+    ) {
+        let (conversion, spans, applied_context) =
+            self.convert_with_suspicious_spans_in_context(text, left_context, min_step_cost);
+        let _ = (suggest_limit, min_tail_chars);
+        (conversion, spans, None, applied_context)
+    }
     fn predict_with_conversion(
         &self,
         text: &str,

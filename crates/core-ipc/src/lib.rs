@@ -209,7 +209,17 @@ pub enum Request {
     },
     ConvertWithSpans {
         text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        left_context: String,
         min_step_cost: i32,
+    },
+    LiveStep {
+        text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        left_context: String,
+        min_step_cost: i32,
+        suggest_limit: usize,
+        min_tail_chars: usize,
     },
     PredictWithConversion {
         text: String,
@@ -254,10 +264,20 @@ pub enum Response {
     Conversions(Vec<Conversion>),
     Segments(Vec<Segment>),
     ConversionWithSpans(Option<Conversion>, Vec<(usize, usize)>),
+    LiveStep {
+        conversion: Option<Conversion>,
+        spans: Vec<(usize, usize)>,
+        predictions: Option<Vec<String>>,
+    },
     Costs(Vec<i32>),
     Spans(Vec<(usize, usize)>),
     OptionalString(Option<String>),
-    Status { reranker: bool, version: String },
+    Status {
+        reranker: bool,
+        version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        english_words: Option<bool>,
+    },
     Error(String),
 }
 
@@ -604,8 +624,27 @@ impl Connection {
         read_message(&mut self.stream, timeout)
     }
 
+    pub fn receive_raw(&mut self) -> io::Result<Vec<u8>> {
+        self.receive_raw_with_timeout(READ_TIMEOUT)
+    }
+
+    pub fn receive_raw_with_timeout(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
+        read_raw_message(&mut self.stream, timeout)
+    }
+
     pub fn respond(&mut self, response: &Response) -> io::Result<()> {
         write_message(&mut self.stream, response, CALL_TIMEOUT)?;
+        self.finish_response();
+        Ok(())
+    }
+
+    pub fn respond_raw(&mut self, body: &[u8]) -> io::Result<()> {
+        write_raw_message(&mut self.stream, body, CALL_TIMEOUT)?;
+        self.finish_response();
+        Ok(())
+    }
+
+    fn finish_response(&self) {
         #[cfg(windows)]
         {
             // Flush briefly with a bounded deadline so normal clients see the
@@ -616,7 +655,6 @@ impl Connection {
             };
             evade_limbo(&self.stream);
         }
-        Ok(())
     }
 
     /// Verifies the client's security context. On Windows this must be called
@@ -943,23 +981,21 @@ fn random_token() -> io::Result<String> {
     Ok(out)
 }
 
-pub fn write_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
-    let body =
-        serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if body.len() > MAX_FRAME {
+pub fn write_raw_frame<W: Write>(writer: &mut W, body: &[u8]) -> io::Result<()> {
+    if body.is_empty() || body.len() > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "the core request is too large",
+            "invalid core frame length",
         ));
     }
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&body);
+    frame.extend_from_slice(body);
     writer.write_all(&frame)?;
     writer.flush()
 }
 
-pub fn read_json<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::Result<T> {
+pub fn read_raw_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut head = [0u8; 4];
     reader.read_exact(&mut head)?;
     let len = u32::from_le_bytes(head) as usize;
@@ -971,7 +1007,28 @@ pub fn read_json<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::R
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
-    serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    Ok(body)
+}
+
+pub fn write_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
+    let body =
+        serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if body.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the core request is too large",
+        ));
+    }
+    write_raw_frame(writer, &body)
+}
+
+pub fn decode_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> io::Result<T> {
+    serde_json::from_slice(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn read_json<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::Result<T> {
+    let body = read_raw_frame(reader)?;
+    decode_json(&body)
 }
 
 struct DeadlineStream<'a> {
@@ -1076,6 +1133,16 @@ impl Write for DeadlineStream<'_> {
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
     }
+}
+
+fn write_raw_message(stream: &mut Stream, body: &[u8], timeout: Duration) -> io::Result<()> {
+    let mut wrapped = DeadlineStream::new(stream, timeout);
+    write_raw_frame(&mut wrapped, body)
+}
+
+fn read_raw_message(stream: &mut Stream, timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut wrapped = DeadlineStream::new(stream, timeout);
+    read_raw_frame(&mut wrapped)
 }
 
 fn write_message<T: Serialize>(
