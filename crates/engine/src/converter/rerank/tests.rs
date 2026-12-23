@@ -400,7 +400,13 @@ fn bridge_keeps_each_local_edit_once() {
         path("講座", "解説"),
         path("口座", "解説"),
     ];
-    conv.bridge_edits(&mut results, 0, text);
+    struct NoPrefer;
+    impl Reranker for NoPrefer {
+        fn choose(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+            None
+        }
+    }
+    conv.bridge_edits(&mut results, 0, text, "", &NoPrefer);
     let mut surfaces: Vec<_> = results.iter().map(Conversion::surface).collect();
     surfaces.sort();
     let mut expected = [
@@ -411,6 +417,54 @@ fn bridge_keeps_each_local_edit_once() {
     ];
     expected.sort();
     assert_eq!(surfaces, expected);
+}
+
+#[test]
+fn bridge_promotes_restored_only_when_reranker_prefers_it() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+    let Ok(dict) = crate::Dictionary::open(path) else {
+        return;
+    };
+    let conv = Converter::new(dict);
+    let text = "こうざをかいせつした";
+    let make = |noun: &str, verb: &str, extra_cost: i32| {
+        let words = [
+            ("こうざ", noun, extra_cost),
+            ("を", "を", 0),
+            ("かいせつ", verb, 0),
+            ("した", "した", 0),
+        ]
+        .map(|(reading, surface, cost)| Word {
+            reading: reading.into(),
+            surface: surface.into(),
+            lid: 0,
+            rid: 0,
+            cost,
+            learned: false,
+            user: false,
+        });
+        Conversion {
+            segments: conv.segment(words.to_vec(), &[]),
+            cost: conv.dict.connection(0, 0) * 5 + extra_cost,
+        }
+    };
+    struct TogglePrefer(bool);
+    impl Reranker for TogglePrefer {
+        fn choose(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+            None
+        }
+        fn prefer_bridged(&self, _: &str, _: &str, _: &Conversion, _: &Conversion) -> bool {
+            self.0
+        }
+    }
+    // Single high-cost edit: keep generated when false, promote dict when true.
+    let mut keep = vec![make("高座", "開設", 2500), make("口座", "開設", 0)];
+    conv.bridge_edits(&mut keep, 0, text, "", &TogglePrefer(false));
+    assert_eq!(keep[0].surface(), "高座を開設した");
+
+    let mut restore = vec![make("高座", "開設", 2500), make("口座", "開設", 0)];
+    conv.bridge_edits(&mut restore, 0, text, "", &TogglePrefer(true));
+    assert_eq!(restore[0].surface(), "口座を開設した");
 }
 
 #[test]
@@ -633,6 +687,24 @@ fn context_digit_widening_skips_ascii_alphanumeric_tokens() {
     assert_eq!(res[2].surface(), "Python30");
     assert_eq!(res[2].segments[0].words[0].surface, "Python");
     assert_eq!(res[2].segments[0].words[1].surface, "30");
+
+    // Full-width ASCII letters in left context without half-width alphanumerics
+    // also indicate full-width style for digits (e.g. `ｄｉａへ投稿された`).
+    let mut fw_alpha_ctx = vec![make("3月12日に発売")];
+    widen_conversions_for_context(
+        "さんがつじゅうににちにはつばい",
+        "ｄｉａへ投稿された",
+        &mut fw_alpha_ctx,
+    );
+    assert_eq!(fw_alpha_ctx[0].surface(), "３月１２日に発売");
+
+    let mut mixed_alpha_ctx = vec![make("3月12日に発売")];
+    widen_conversions_for_context(
+        "さんがつじゅうににちにはつばい",
+        "ｄｉａとAPIの",
+        &mut mixed_alpha_ctx,
+    );
+    assert_eq!(mixed_alpha_ctx[0].surface(), "3月12日に発売");
 }
 
 #[test]

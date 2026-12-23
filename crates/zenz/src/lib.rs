@@ -342,7 +342,7 @@ impl Zenz {
         // VERY_LONG_READING_CHARS still uses the short window, while the search
         // heuristics treat that length as long. The values are tuned separately.
         let context = if !self.is_xsmall() {
-            DEFAULT_CONTEXT_CHARS
+            MAX_CONTEXT_CHARS
         } else if reading_chars > VERY_LONG_READING_CHARS {
             MAX_CONTEXT_CHARS
         } else {
@@ -2897,6 +2897,69 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
     }
 
+    fn prefer_bridged(
+        &self,
+        reading: &str,
+        left_context: &str,
+        generated: &sweet_engine::Conversion,
+        restored: &sweet_engine::Conversion,
+    ) -> bool {
+        let gen_surface = generated.surface();
+        let restored_surface = restored.surface();
+        if gen_surface == restored_surface {
+            return false;
+        }
+        let prompt = self.zenz.prompt_for(reading, left_context);
+        let prompt_ids = self.zenz.encode_prompt(&prompt);
+        if prompt_ids.is_empty() {
+            return false;
+        }
+        let mut parts = Vec::new();
+        let norm_restored = normalize(&restored_surface);
+        let mut restored_ids = Vec::with_capacity(norm_restored.len() / 2 + 2);
+        self.zenz
+            .tokenizer
+            .encode_into(&norm_restored, &mut restored_ids, &mut parts);
+        let norm_gen = normalize(&gen_surface);
+        let mut gen_ids = Vec::with_capacity(norm_gen.len() / 2 + 2);
+        self.zenz
+            .tokenizer
+            .encode_into(&norm_gen, &mut gen_ids, &mut parts);
+        let (scores, _) = self.zenz.score_tokens_with_offset(
+            prompt_ids,
+            &[restored_ids, gen_ids.clone()],
+            true,
+            false,
+            false,
+        );
+        if sweet_engine::cancel::is_cancelled() {
+            return false;
+        }
+        let [restored_score, gen_score] = scores.as_slice() else {
+            return false;
+        };
+        let reading_chars = reading.chars().count();
+        let mid_sentence = is_mid_sentence(left_context);
+        let mix = if self.zenz.is_xsmall() {
+            self.mix * self.lattice_weight(reading_chars)
+        } else {
+            self.effective_mix(reading_chars, mid_sentence)
+        };
+        let mut req = self.effective_override(reading_chars, mid_sentence)
+            + kanji_to_kana_margin(restored, generated);
+        if respells(&restored_surface, &gen_surface) {
+            req += self.script_margin;
+        }
+        let bf0 = self.lexical_oov_byte_tokens(restored);
+        if bf0 > 0 {
+            let bf_gen = self.zenz.byte_fallback_count(&gen_ids);
+            if bf_gen < bf0 {
+                req += ((bf0 - bf_gen) as f32 * 2.0).min(6.0);
+            }
+        }
+        gen_score - mix * (generated.cost - restored.cost) as f32 / 500.0 < restored_score + req
+    }
+
     fn join_prefixes(&self, left_context: &str) -> bool {
         self.zenz.is_xsmall() && !active_line(left_context).trim().is_empty()
     }
@@ -3320,6 +3383,11 @@ impl sweet_engine::Reranker for ZenzReranker {
                     * (cost - first.cost) as f32
                     / 500.0)
                     .max(spelled_margin)
+                    + if respells(&best_surface, &generated) {
+                        self.script_margin
+                    } else {
+                        0.0
+                    }
                     + oov_guard
             }
             None if reading_chars < SHORT_READING_CHARS
@@ -3613,6 +3681,13 @@ mod tests {
         assert_eq!(
             reranker.zenz.prompt_for(&sentence, &context),
             Zenz::prompt_with_limit(&sentence, &context, 32)
+        );
+        assert_eq!(
+            Zenz::prompt_with_limit(long, &context, 32)
+                .chars()
+                .take_while(|&c| c != '\u{EE00}')
+                .count(),
+            33
         );
         assert_eq!(reranker.fast_candidates_for(long, ""), None);
         assert_eq!(reranker.fast_candidates_for(long, "前文"), Some(20));
@@ -3931,6 +4006,11 @@ mod tests {
             return;
         };
         let reranker = ZenzReranker::new(model);
+        let context = "あ".repeat(40);
+        assert_eq!(
+            reranker.zenz.prompt_for("きょうは", &context),
+            Zenz::prompt_with_limit("きょうは", &context, 32)
+        );
         assert_eq!(reranker.effective_mix(10, false), reranker.mix);
         assert_eq!(reranker.effective_mix(15, false), reranker.mix);
         assert_eq!(reranker.effective_mix(16, false), reranker.mix * 0.5);

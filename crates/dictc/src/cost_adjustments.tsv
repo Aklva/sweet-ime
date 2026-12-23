@@ -19,7 +19,7 @@
 たごうら	田子浦	-2200
 # おんじょう is a rare Buddhist reading of 音声, but Mozc prices it like
 # おんせい, so it beat the common 温情.
-おんじょう	音声	3500
+おんじょう	音声	5000
 # Archaic reading たな of 店 copied みせ's low cost (382), beating 棚 (4518).
 たな	店	2400
 # BOS->目の前(lid=1888) carries a +3242 penalty vs 眼の前(lid=1851) in Mozc's matrix.
@@ -36,3 +36,5 @@
 いみな	諱	1500
 # Rare surname 祖堅 (5778) beat 訴権 (7895).
 そけん	祖堅	2400
+# Rare suffix reading しょう of 性 (POS 1970, cost 528) beat 焦点間 at BOS.
+しょう	性	3500
