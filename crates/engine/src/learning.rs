@@ -15,6 +15,24 @@ const MAX_ENTRIES: usize = 20_000;
 /// Maximum entries remembered for one reading. A crafted history file can
 /// otherwise make loading quadratic.
 const MAX_PER_READING: usize = 64;
+const BLOOM_MIN_BITS: usize = 256;
+const BLOOM_MAX_BITS: usize = 1 << 19;
+
+#[inline]
+fn bloom_hashes(bytes: &[u8]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+    for &b in bytes {
+        h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        h2 = h2
+            .rotate_left(5)
+            .wrapping_add(u64::from(b))
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h1 ^= h1 >> 33;
+    h2 ^= h2 >> 29;
+    (h1, h2)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Learned {
@@ -31,8 +49,11 @@ pub struct UserHistory {
     /// Total number of `Learned` items across all readings.
     total_entries: usize,
     max_reading_len: usize,
-    /// Maximum byte length of any learned reading starting with each first char.
-    max_len_by_first: HashMap<char, usize>,
+    /// `(max_byte_len, char_len_mask)` for learned readings starting with each char.
+    /// Bit `(char_len - 1).min(63)` is set when a reading of that char length exists.
+    by_first: HashMap<char, (usize, u64)>,
+    bloom: Vec<u64>,
+    bloom_mask: usize,
     path: Option<PathBuf>,
     mtime: Option<SystemTime>,
     /// The file exists but could not be read, so it must not be saved over.
@@ -93,20 +114,79 @@ impl UserHistory {
         self.total_entries
     }
 
+    fn bloom_insert(&mut self, bytes: &[u8]) {
+        if self.bloom.is_empty() {
+            return;
+        }
+        let (h1, h2) = bloom_hashes(bytes);
+        let b1 = (h1 as usize) & self.bloom_mask;
+        let b2 = (h2 as usize) & self.bloom_mask;
+        self.bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+        self.bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+    }
+
+    fn bloom_may_contain(&self, bytes: &[u8]) -> bool {
+        if self.bloom.is_empty() {
+            return false;
+        }
+        let (h1, h2) = bloom_hashes(bytes);
+        let b1 = (h1 as usize) & self.bloom_mask;
+        let b2 = (h2 as usize) & self.bloom_mask;
+        (self.bloom[b1 >> 6] & (1u64 << (b1 & 63))) != 0
+            && (self.bloom[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+    }
+
+    fn rebuild_bloom(&mut self) {
+        if self.entries.is_empty() {
+            self.bloom.clear();
+            self.bloom_mask = 0;
+            return;
+        }
+        let bits = self
+            .entries
+            .len()
+            .saturating_mul(16)
+            .next_power_of_two()
+            .clamp(BLOOM_MIN_BITS, BLOOM_MAX_BITS);
+        self.bloom.clear();
+        self.bloom.resize(bits / 64, 0);
+        self.bloom_mask = bits - 1;
+        let mask = self.bloom_mask;
+        for reading in self.entries.keys() {
+            let (h1, h2) = bloom_hashes(reading.as_bytes());
+            let b1 = (h1 as usize) & mask;
+            let b2 = (h2 as usize) & mask;
+            self.bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+            self.bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+        }
+    }
+
+    fn record_first(&mut self, reading: &str) {
+        if let Some(first) = reading.chars().next() {
+            let char_bit = 1u64 << reading.chars().count().saturating_sub(1).min(63);
+            let entry = self.by_first.entry(first).or_insert((0, 0));
+            entry.0 = entry.0.max(reading.len());
+            entry.1 |= char_bit;
+        }
+    }
+
     fn rebuild_stats(&mut self) {
         self.total_entries = 0;
         self.max_reading_len = 0;
-        self.max_len_by_first.clear();
+        self.by_first.clear();
         for (reading, v) in &mut self.entries {
             v.shrink_to_fit();
             self.total_entries += v.len();
             self.max_reading_len = self.max_reading_len.max(reading.len());
             if let Some(first) = reading.chars().next() {
-                let entry = self.max_len_by_first.entry(first).or_insert(0);
-                *entry = (*entry).max(reading.len());
+                let char_bit = 1u64 << reading.chars().count().saturating_sub(1).min(63);
+                let entry = self.by_first.entry(first).or_insert((0, 0));
+                entry.0 = entry.0.max(reading.len());
+                entry.1 |= char_bit;
             }
         }
-        self.max_len_by_first.shrink_to_fit();
+        self.by_first.shrink_to_fit();
+        self.rebuild_bloom();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -164,7 +244,9 @@ impl UserHistory {
                     self.entries.clear();
                     self.total_entries = 0;
                     self.max_reading_len = 0;
-                    self.max_len_by_first.clear();
+                    self.by_first.clear();
+                    self.bloom.clear();
+                    self.bloom_mask = 0;
                     self.unreadable = false;
                 }
                 return;
@@ -185,7 +267,9 @@ impl UserHistory {
                 self.entries.clear();
                 self.total_entries = 0;
                 self.max_reading_len = 0;
-                self.max_len_by_first.clear();
+                self.by_first.clear();
+                self.bloom.clear();
+                self.bloom_mask = 0;
                 self.mtime = None;
                 self.unreadable = false;
                 return;
@@ -198,7 +282,9 @@ impl UserHistory {
         self.entries.clear();
         self.total_entries = 0;
         self.max_reading_len = 0;
-        self.max_len_by_first.clear();
+        self.by_first.clear();
+        self.bloom.clear();
+        self.bloom_mask = 0;
         for (reading, e) in text.lines().filter_map(parse_line) {
             self.entries
                 .entry(reading.into())
@@ -281,10 +367,8 @@ impl UserHistory {
             return;
         }
         self.max_reading_len = self.max_reading_len.max(reading.len());
-        if let Some(first) = reading.chars().next() {
-            let entry = self.max_len_by_first.entry(first).or_insert(0);
-            *entry = (*entry).max(reading.len());
-        }
+        self.record_first(reading);
+        let is_new_reading = !self.entries.contains_key(reading);
         let v = self
             .entries
             .entry(reading.into())
@@ -297,6 +381,16 @@ impl UserHistory {
         v.sort_by_key(|a| std::cmp::Reverse(a.last));
         v.truncate(MAX_PER_READING);
         self.total_entries = self.total_entries.saturating_sub(before) + v.len();
+        if is_new_reading {
+            if self.bloom.is_empty()
+                || (self.entries.len().saturating_mul(16) > self.bloom_mask + 1
+                    && self.bloom_mask + 1 < BLOOM_MAX_BITS)
+            {
+                self.rebuild_bloom();
+            } else {
+                self.bloom_insert(reading.as_bytes());
+            }
+        }
     }
 
     /// Records that the user chose `surface` for `reading`.
@@ -469,7 +563,9 @@ impl UserHistory {
         self.entries.clear();
         self.total_entries = 0;
         self.max_reading_len = 0;
-        self.max_len_by_first.clear();
+        self.by_first.clear();
+        self.bloom.clear();
+        self.bloom_mask = 0;
         self.unreadable = false;
         Ok(())
     }
@@ -505,15 +601,22 @@ impl UserHistory {
         let Some(first) = text.chars().next() else {
             return;
         };
-        let Some(&max_len) = self.max_len_by_first.get(&first) else {
+        let Some(&(max_len, len_mask)) = self.by_first.get(&first) else {
             return;
         };
-        for (i, c) in text.char_indices() {
+        for (char_idx, (i, c)) in text.char_indices().enumerate() {
             let end = i + c.len_utf8();
             if end > max_len {
                 break;
             }
-            if let Some(v) = self.entries.get(&text[..end]) {
+            if len_mask & (1u64 << char_idx.min(63)) == 0 {
+                continue;
+            }
+            let prefix = &text[..end];
+            if !self.bloom_may_contain(prefix.as_bytes()) {
+                continue;
+            }
+            if let Some(v) = self.entries.get(prefix) {
                 for e in v {
                     f(end, e);
                 }
@@ -784,6 +887,51 @@ mod tests {
         h.learn("あ", "亜\0", 1, 1);
         assert!(h.lookup("あ").is_empty());
         assert!(h.lookup("あ\r").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn common_prefix_filter_handles_inserts_long_keys_forget_clear_and_reload() {
+        let dir =
+            std::env::temp_dir().join(format!("sweet-ime-prefix-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.tsv");
+        let long_reading = "あ".repeat(70);
+        let long_input = format!("{long_reading}い");
+        let mut h = UserHistory::with_file(&path);
+        h.learn("あ", "亜", 1, 1);
+        h.learn(&long_reading, "長語", 1, 1);
+        for i in 0..32 {
+            h.learn(&format!("き{i}"), &format!("語{i}"), 1, 1);
+        }
+        let collect = |hist: &UserHistory, text: &str| {
+            let mut out = Vec::new();
+            hist.common_prefix(text, |l, e| out.push((l, e.surface.clone())));
+            out
+        };
+        assert_eq!(
+            collect(&h, &long_input),
+            vec![
+                ("あ".len(), "亜".into()),
+                (long_reading.len(), "長語".into())
+            ]
+        );
+        assert!(collect(&h, "んんん").is_empty());
+
+        let h_reloaded = UserHistory::with_file(&path);
+        assert_eq!(
+            collect(&h_reloaded, &long_input),
+            vec![
+                ("あ".len(), "亜".into()),
+                (long_reading.len(), "長語".into())
+            ]
+        );
+
+        h.forget(&long_reading, "長語");
+        assert_eq!(collect(&h, &long_input), vec![("あ".len(), "亜".into())]);
+        h.clear().unwrap();
+        assert!(collect(&h, &long_input).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

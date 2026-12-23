@@ -7,7 +7,7 @@ const CAPACITY: usize = 16;
 
 #[derive(Default)]
 struct RequestQueueState {
-    items: VecDeque<(Connection, Request)>,
+    items: VecDeque<(Connection, Request, Option<Vec<u8>>)>,
     shutdown: Option<Connection>,
     closed: bool,
 }
@@ -44,6 +44,24 @@ impl RequestQueue {
         conn: Connection,
         req: Request,
     ) -> Result<(), (Connection, &'static str)> {
+        self.push_entry(conn, req, None)
+    }
+
+    pub fn push_normal_raw(
+        &self,
+        conn: Connection,
+        req: Request,
+        raw: Vec<u8>,
+    ) -> Result<(), (Connection, &'static str)> {
+        self.push_entry(conn, req, Some(raw))
+    }
+
+    fn push_entry(
+        &self,
+        conn: Connection,
+        req: Request,
+        raw: Option<Vec<u8>>,
+    ) -> Result<(), (Connection, &'static str)> {
         let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed || state.shutdown.is_some() {
             return Err((conn, self.closing));
@@ -51,7 +69,7 @@ impl RequestQueue {
         if state.items.len() >= CAPACITY {
             return Err((conn, self.full));
         }
-        state.items.push_back((conn, req));
+        state.items.push_back((conn, req, raw));
         self.cv.notify_one();
         Ok(())
     }
@@ -71,10 +89,14 @@ impl RequestQueue {
     }
 
     pub fn pop(&self) -> Option<(Connection, Request)> {
+        self.pop_raw().map(|(conn, req, _)| (conn, req))
+    }
+
+    pub fn pop_raw(&self) -> Option<(Connection, Request, Option<Vec<u8>>)> {
         let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(conn) = state.shutdown.take() {
-                return Some((conn, Request::Shutdown));
+                return Some((conn, Request::Shutdown, None));
             }
             if let Some(item) = state.items.pop_front() {
                 return Some(item);

@@ -9,8 +9,9 @@
 //! the per-user data directory, its bundled dictionary and the system data directories.
 //! It listens on 127.0.0.1:3000 by default. The zenz model is MODEL,
 //! $SWEET_IME_ZENZ / $SWEET_ZENZ, or the one installed for
-//! Sweet IME (paths::zenz_file()); without one it converts with the
-//! dictionary only. Nothing is learned and nothing it is sent is logged.
+//! Sweet IME (paths::zenz_file()). Context statistics come from
+//! $SWEET_CONTEXT_STATS (empty disables them) or system.ctx in the user
+//! data directory. Nothing is learned and nothing it is sent is logged.
 //!
 //!   POST /api/kanji/convert
 //!   {"hiragana": "かんじ", "context": "text before it", "num_candidates": 3}
@@ -97,7 +98,7 @@ impl Convert for Converter {
             .into_iter()
             .filter(|(_, score)| score.is_finite())
             .collect();
-        let more = std::iter::once_with(|| self.convert(reading, &[], n)).flatten();
+        let more = std::iter::once_with(|| self.lattice_candidates(reading, context, n)).flatten();
         let mut response = Response::default();
         for candidate in best.into_iter().chain(more) {
             let surface = candidate.surface();
@@ -167,17 +168,39 @@ fn main() -> Result<()> {
         Converter::new(Dictionary::open(&dict).with_context(|| dict.display().to_string())?);
     if let Some(path) = &zenz {
         sweet_engine::trust::verify_sidecar(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let model = sweet_zenz::Zenz::load(path).with_context(|| path.display().to_string())?;
+        let model = sweet_zenz::Zenz::load_with_cache(
+            path,
+            sweet_engine::paths::zenz_cache_dir().as_deref(),
+        )
+        .with_context(|| path.display().to_string())?;
         conv = conv.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model)));
     }
+    let stats = match std::env::var_os("SWEET_CONTEXT_STATS") {
+        Some(path) if path.is_empty() => None,
+        Some(path) => Some(PathBuf::from(path)),
+        None => sweet_engine::paths::data_dir()
+            .map(|dir| dir.join("system.ctx"))
+            .filter(|path| path.is_file()),
+    };
+    let loaded_stats = stats.filter(|path| match conv.load_context_stats(path) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!(
+                "sweet-server: cannot load context stats {}: {err}",
+                path.display()
+            );
+            false
+        }
+    });
     // Reranked with the model (when there is one), and nothing learned.
     conv.configure(true, false);
     eprintln!(
-        "sweet-server: {} ({} entries), model {}, in {:.2?}",
+        "sweet-server: {} ({} entries), model {}, context stats {}, in {:.2?}",
         dict.display(),
         conv.dictionary().entry_count(),
         zenz.as_ref()
             .map_or("none".into(), |p| p.display().to_string()),
+        loaded_stats.map_or("none".into(), |p| p.display().to_string()),
         t.elapsed()
     );
 
@@ -1050,5 +1073,22 @@ mod tests {
         assert!(cs.len() <= 5 && cs.contains(&"漢字".to_string()), "{cs:?}");
         let distinct: std::collections::HashSet<_> = cs.iter().collect();
         assert_eq!(distinct.len(), cs.len(), "{cs:?}");
+    }
+
+    #[test]
+    fn fallback_candidates_respect_left_context() {
+        let Some(conv) = converter() else { return };
+        let cs = conv
+            .candidates("ひゃくにじゅうさん", "第１章、", 5)
+            .candidates;
+        assert!(cs.len() >= 2, "{cs:?}");
+        assert!(
+            cs.iter().any(|s| s.contains("１２３")),
+            "expected full-width digits from context in fallback candidates: {cs:?}"
+        );
+        assert!(
+            cs.iter().all(|s| !s.contains("123")),
+            "expected ASCII digits to be widened for full-width context: {cs:?}"
+        );
     }
 }

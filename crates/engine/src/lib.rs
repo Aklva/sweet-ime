@@ -33,7 +33,9 @@ pub mod user_file;
 pub mod width;
 mod word_keys;
 
-pub use converter::{Conversion, Converter, ConverterApi, FastDecision, Reranker, Segment, Word};
+pub use converter::{
+    Conversion, Converter, ConverterApi, FastDecision, LiveStepResult, Reranker, Segment, Word,
+};
 pub use dict::Dictionary;
 pub use keymap::{Keymap, KeymapPreset};
 pub use learning::UserHistory;

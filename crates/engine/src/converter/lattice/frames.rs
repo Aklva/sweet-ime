@@ -143,6 +143,12 @@ fn lookup(rest: &str) -> Option<Cue> {
         'こ' if rest.starts_with("こうぎをうけ") || rest.starts_with("こうぎをきく") => {
             ("こうぎ", "講義")
         }
+        'こ' if rest.starts_with("こうぎをもうしこ")
+            || rest.starts_with("こうぎのこえ")
+            || rest.starts_with("こうぎかつどう") =>
+        {
+            ("こうぎ", "抗議")
+        }
         _ => return None,
     };
     Some(Cue { reading, surface })
@@ -158,6 +164,8 @@ mod tests {
             ("いしをつたえた", "意思"),
             ("きかいをのがす", "機会"),
             ("きかいをなおした", "機械"),
+            ("こうぎをもうしこむ", "抗議"),
+            ("こうぎのこえ", "抗議"),
         ] {
             let cue = lookup(text).unwrap();
             assert!(cue.bonus(cue.reading.len(), noun.as_bytes()) > 0);

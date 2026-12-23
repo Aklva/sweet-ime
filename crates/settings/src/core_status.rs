@@ -183,7 +183,9 @@ fn probe(path: &Path) -> Option<Status> {
     };
     let mut client = Client::connect(&endpoint).ok()?;
     match client.call(&Request::Hello).ok()? {
-        Response::Status { reranker, version } => Some(Status { version, reranker }),
+        Response::Status {
+            reranker, version, ..
+        } => Some(Status { version, reranker }),
         _ => None,
     }
 }

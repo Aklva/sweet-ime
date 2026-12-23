@@ -143,6 +143,8 @@ pub struct UserDictionary {
     index: HashMap<Box<str>, usize>,
     next: Vec<usize>,
     max_reading_len: usize,
+    /// `(max_byte_len, char_len_mask)` for readings starting with each char.
+    by_first: HashMap<char, (usize, u64)>,
     path: Option<PathBuf>,
     mtime: Option<SystemTime>,
     /// When the file was last checked for changes.
@@ -323,11 +325,18 @@ impl UserDictionary {
 
     fn rebuild_index(&mut self) {
         self.index.clear();
+        self.by_first.clear();
         self.next.clear();
         self.next.resize(self.words.len(), usize::MAX);
         self.max_reading_len = 0;
         for (i, w) in self.words.iter().enumerate().rev() {
             self.max_reading_len = self.max_reading_len.max(w.reading.len());
+            if let Some(first) = w.reading.chars().next() {
+                let char_bit = 1u64 << w.reading.chars().count().saturating_sub(1).min(63);
+                let entry = self.by_first.entry(first).or_insert((0, 0));
+                entry.0 = entry.0.max(w.reading.len());
+                entry.1 |= char_bit;
+            }
             if let Some(head) = self.index.get_mut(w.reading.as_str()) {
                 self.next[i] = std::mem::replace(head, i);
             } else {
@@ -524,10 +533,19 @@ impl UserDictionary {
         if self.words.is_empty() {
             return;
         }
-        for (i, c) in text.char_indices() {
+        let Some(first) = text.chars().next() else {
+            return;
+        };
+        let Some(&(max_len, len_mask)) = self.by_first.get(&first) else {
+            return;
+        };
+        for (char_idx, (i, c)) in text.char_indices().enumerate() {
             let end = i + c.len_utf8();
-            if end > self.max_reading_len {
+            if end > max_len {
                 break;
+            }
+            if len_mask & (1u64 << char_idx.min(63)) == 0 {
+                continue;
             }
             for w in self.lookup(&text[..end]) {
                 f(end, w);
@@ -705,5 +723,30 @@ mod tests {
         assert!(d.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn common_prefix_handles_short_multi_and_over_64_char_readings() {
+        let mut d = UserDictionary::new();
+        let long = "あ".repeat(66);
+        let input = format!("{long}い");
+        d.add("あ", "亜", DEFAULT_POS, "").unwrap();
+        d.add("あい", "愛", DEFAULT_POS, "").unwrap();
+        d.add(&long, "長", DEFAULT_POS, "").unwrap();
+        let mut hits = Vec::new();
+        d.common_prefix(&input, |l, w| hits.push((l, w.surface.clone())));
+        assert_eq!(
+            hits,
+            vec![("あ".len(), "亜".into()), (long.len(), "長".into())]
+        );
+        hits.clear();
+        d.common_prefix("あいえ", |l, w| hits.push((l, w.surface.clone())));
+        assert_eq!(
+            hits,
+            vec![("あ".len(), "亜".into()), ("あい".len(), "愛".into())]
+        );
+        hits.clear();
+        d.common_prefix("んんん", |l, w| hits.push((l, w.surface.clone())));
+        assert!(hits.is_empty());
     }
 }

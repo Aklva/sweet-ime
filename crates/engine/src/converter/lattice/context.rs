@@ -597,6 +597,40 @@ pub(super) fn context_bonus(
         {
             1400
         }
+        '帰' if reading.starts_with("かえ")
+            && (prev_ends("いえに", "家に")
+                || prev_ends("いえにはやく", "家に早く")
+                || prev_ends("じたくに", "自宅に")
+                || prev_ends("じっかに", "実家に")
+                || prev_ends("くにに", "国に")) =>
+        {
+            1600
+        }
+        '謝' if reading.starts_with("あやま")
+            && (prev_contains("けんか", "喧嘩")
+                || prev_contains("ごめん", "")
+                || prev_contains("もうしわけ", "申し訳")
+                || prev_contains("すなおに", "素直に")) =>
+        {
+            1600
+        }
+        '低' if surface == "低音"
+            && reading == "ていおん"
+            && (prev_contains("いやほん", "イヤホン")
+                || prev_contains("へっどほん", "ヘッドホン")
+                || prev_contains("すぴーかー", "スピーカー")
+                || prev_contains("おんしつ", "音質")) =>
+        {
+            1600
+        }
+        '荒' if surface == "荒い"
+            && reading == "あらい"
+            && before.is_empty()
+            && ctx.is_empty()
+            && after.starts_with("ながらも") =>
+        {
+            2600
+        }
         _ => 0,
     }
 }

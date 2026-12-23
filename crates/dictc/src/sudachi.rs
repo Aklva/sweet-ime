@@ -72,6 +72,12 @@ const OLD_SPELLINGS: [&str; 5] = ["御", "此", "其", "彼方", "何方"];
 /// words, and the ones Sudachi adds there are mostly rare.
 const MIN_READING: usize = 3;
 
+/// Bounded frequency tie-breaker derived from Sudachi's morphological cost.
+fn cost_tie(raw: &str) -> i16 {
+    let raw_cost = raw.parse::<i32>().unwrap_or(10_000);
+    (raw_cost.clamp(0, 25_000) / 500) as i16
+}
+
 /// The words in `dir`'s lexicons that `entries` does not have.
 pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result<Vec<SourceEntry>> {
     let ids: Vec<(&str, u16)> = PARTS
@@ -87,6 +93,11 @@ pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result
         .collect::<Result<_>>()?;
     let mut seen = HashSet::new();
     let surfaces: HashSet<&str> = entries.iter().map(|e| e.surface.as_str()).collect();
+    let noun_surfaces: HashSet<&str> = entries
+        .iter()
+        .filter(|e| features[usize::from(e.lid)].starts_with("名詞,"))
+        .map(|e| e.surface.as_str())
+        .collect();
     let mut out = Vec::new();
     for (file, cost) in LEXICONS {
         let path = dir.join(file);
@@ -110,21 +121,27 @@ pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result
             let Some(reading) = hiragana(&f[11]) else {
                 continue;
             };
+            let exists = if pos == "名詞,普通名詞,サ変可能,*" {
+                noun_surfaces.contains(surface.as_str())
+            } else {
+                surfaces.contains(surface.as_str())
+            };
             if reading.chars().count() < MIN_READING
                 || !usable(&surface)
                 || (is_name(&pos) && surface.is_ascii())
                 || (pos.starts_with("名詞,固有名詞,地名") && is_address(&surface))
                 || OLD_SPELLINGS.iter().any(|old| surface.contains(old))
-                || surfaces.contains(surface.as_str())
+                || exists
                 || !seen.insert((reading.clone(), surface.clone()))
             {
                 continue;
             }
-            let cost = if pos == "名詞,固有名詞,人名,一般" {
+            let base_cost = if pos == "名詞,固有名詞,人名,一般" {
                 cost - FULL_NAME_BONUS
             } else {
                 cost
             };
+            let cost = base_cost + cost_tie(&f[3]);
             out.push(SourceEntry {
                 reading,
                 lid: id,
@@ -249,5 +266,15 @@ mod tests {
                 && !usable("Tokyo")
                 && !usable("a b")
         );
+    }
+
+    #[test]
+    fn computes_bounded_cost_tie_breaker() {
+        assert_eq!(cost_tie("-500"), 0);
+        assert_eq!(cost_tie("13385"), 26);
+        assert_eq!(cost_tie("21952"), 43);
+        assert_eq!(cost_tie("99999"), 50);
+        assert_eq!(cost_tie("invalid"), 20);
+        assert!(cost_tie("13385") < cost_tie("21952"));
     }
 }

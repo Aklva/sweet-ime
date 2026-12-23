@@ -230,6 +230,31 @@ fn symbol_suggestions_leave_room_for_predictions() {
 }
 
 #[test]
+fn dates_follow_the_word_they_stand_for() {
+    for (reading, learned, expected) in [
+        ("きょう", None, &["今日"][..]),
+        ("きょう", Some("強"), &["強", "今日"]),
+        ("きのう", Some("昨日"), &["昨日"]),
+        ("きのう", Some("機能"), &["機能", "昨日"]),
+    ] {
+        let Some(c) = converter() else { return };
+        let c = c.with_history(sweet_engine::UserHistory::new());
+        if let Some(surface) = learned {
+            c.learn(reading, surface);
+        }
+        let mut s = plain();
+        type_and_convert(&mut s, &c, reading);
+        assert!(s.handle(&c, Key::Space));
+        let items = s.candidates().unwrap().items;
+        let date = items
+            .iter()
+            .position(|item| item.starts_with("20"))
+            .unwrap();
+        assert_eq!(items[..date], *expected, "{reading}: {items:?}");
+    }
+}
+
+#[test]
 fn symbol_conversion_keeps_candidates_beyond_the_first_page() {
     let Some(c) = converter() else { return };
     let mut s = plain();
@@ -4138,4 +4163,112 @@ fn delete_segment_stays_in_the_composition() {
 
     let mut s = Session::new();
     assert!(!s.handle(&c, Key::DeleteSegment));
+}
+
+#[test]
+fn reselecting_common_word_after_rare_learned_word_restores_first_candidate() {
+    let Some(c) = converter() else { return };
+    for rare in ["強", "京"] {
+        let Some(conv) = converter() else { return };
+        conv.learn("きょう", rare);
+        assert_eq!(conv.convert("きょう", &[], 1)[0].surface(), rare);
+        conv.learn("きょう", "今日");
+        assert_eq!(
+            conv.convert("きょう", &[], 1)[0].surface(),
+            "今日",
+            "expected 今日 to return to #1 after learning {rare}"
+        );
+    }
+    // Via Session conversion selection flow too:
+    let mut s = Session::new();
+    type_str(&mut s, &c, "kyou");
+    assert!(s.handle(&c, Key::Space));
+    s.open_candidates(&c);
+    let strong_idx = s
+        .candidates()
+        .unwrap()
+        .items
+        .iter()
+        .position(|item| item == "強")
+        .expect("強 candidate missing");
+    assert!(s.select_candidate(&c, strong_idx));
+    if s.is_active() {
+        assert!(s.handle(&c, Key::Enter));
+    }
+    assert_eq!(s.take_commit(), "強");
+
+    type_str(&mut s, &c, "kyou");
+    assert!(s.handle(&c, Key::Space));
+    assert_eq!(s.preedit().text, "強");
+    s.open_candidates(&c);
+    let today_idx = s
+        .candidates()
+        .unwrap()
+        .items
+        .iter()
+        .position(|item| item == "今日")
+        .expect("今日 candidate missing");
+    assert!(s.select_candidate(&c, today_idx));
+    if s.is_active() {
+        assert!(s.handle(&c, Key::Enter));
+    }
+    assert_eq!(s.take_commit(), "今日");
+
+    type_str(&mut s, &c, "kyou");
+    assert!(s.handle(&c, Key::Space));
+    assert_eq!(s.preedit().text, "今日");
+}
+
+#[test]
+fn tied_learned_homophones_prefer_most_recent_selection() {
+    let Some(c) = converter() else { return };
+    let mut history = sweet_engine::UserHistory::new();
+    // Same POS and equal count=1, with a strictly newer timestamp on the second choice.
+    let e1 = c
+        .dictionary()
+        .lookup("きしゃ")
+        .into_iter()
+        .find(|e| e.surface == "貴社")
+        .unwrap();
+    let e2 = c
+        .dictionary()
+        .lookup("きしゃ")
+        .into_iter()
+        .find(|e| e.surface == "汽車")
+        .unwrap();
+    history.learn("きしゃ", "貴社", e1.lid, e1.rid);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    history.learn("きしゃ", "汽車", e2.lid, e2.rid);
+    let c = Converter::new(
+        Dictionary::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/system.dict"
+        ))
+        .unwrap(),
+    )
+    .with_history(history);
+    assert_eq!(c.convert("きしゃ", &[], 1)[0].surface(), "汽車");
+}
+
+#[test]
+fn live_preview_uses_left_context_even_with_reranker_attached() {
+    struct NoopReranker;
+    impl sweet_engine::Reranker for NoopReranker {
+        fn choose(&self, _: &str, _: &str, _: &[sweet_engine::Conversion]) -> Option<usize> {
+            None
+        }
+    }
+    let Some(base) = converter() else { return };
+    let without_ctx = base.convert("をかく", &[], 1)[0].surface();
+    let with_ctx = base.convert_best("をかく", &[], "絵")[0].surface();
+    if without_ctx == with_ctx {
+        return;
+    }
+    let c = base.with_reranker(Box::new(NoopReranker));
+    let mut s = Session::new();
+    s.options.live_conversion = true;
+    s.options.suggestions = false;
+    s.set_left_context("絵");
+    type_str(&mut s, &c, "wokaku");
+    assert_eq!(s.preedit().text, with_ctx);
 }
