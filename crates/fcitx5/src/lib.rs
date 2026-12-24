@@ -871,6 +871,26 @@ mod tests {
     }
 
     #[test]
+    fn shift_tab_returns_to_the_previous_candidate() {
+        if use_test_dirs().is_none() {
+            return;
+        }
+        let mut c = SweetContext::new();
+        c.session.options.live_conversion = false;
+        c.session.options.suggestions = false;
+        for ch in "kisha".chars() {
+            c.process_key(ch as u32, ch as u32, 0, false);
+        }
+        assert_eq!(c.process_key(0x20, 0x20, 0, false), RESULT_CONSUMED);
+        let first = c.snap.preedit.to_str().unwrap().to_owned();
+        assert_eq!(c.process_key(0xff09, 9, 0, false), RESULT_CONSUMED);
+        assert_ne!(c.snap.preedit.to_str().unwrap(), first);
+        // X11 and Wayland send ISO_Left_Tab for Shift+Tab.
+        assert_eq!(c.process_key(0xfe20, 0, MOD_SHIFT, false), RESULT_CONSUMED);
+        assert_eq!(c.snap.preedit.to_str().unwrap(), first);
+    }
+
+    #[test]
     fn on_screen_keyboard_keys_and_undo() {
         if use_test_dirs().is_none() {
             return;
