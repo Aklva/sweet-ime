@@ -620,7 +620,7 @@ fn continue_typo(
     }
 }
 
-fn is_plain_interjection(reading: &str) -> bool {
+pub(super) fn is_plain_interjection(reading: &str) -> bool {
     // Keep standalone reactions intact in live conversion. Space still
     // offers kanji for the same reading.
     let reading = reading.trim_end_matches(['、', '。', '，', '．', '！', '？', '…', 'ー', '～']);

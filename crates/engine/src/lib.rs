@@ -40,9 +40,10 @@ pub use dict::Dictionary;
 pub use keymap::{Keymap, KeymapPreset};
 pub use learning::UserHistory;
 pub use session::{
-    AnimationSpeed, AppIconStyle, CandidateFontWeight, CandidateList, CandidateListRef,
-    CandidateNumberLabelStyle, KanaForm, Key, ListKind, ModeIconStyle, Options, Preedit,
-    PunctuationStyle, ReadingColor, Session, SpanAttr, TypedInputStyle,
+    AnimationSpeed, AppIconStyle, AutoCommitSymbol, AutoCommitSymbols, CandidateFontWeight,
+    CandidateList, CandidateListRef, CandidateNumberLabelStyle, KanaForm, Key, ListKind,
+    ModeIconStyle, Options, Preedit, PunctuationStyle, ReadingColor, Session, SpanAttr,
+    TypedInputStyle,
 };
 pub use theme::{Theme, UserTheme};
 pub use user_dict::UserDictionary;
