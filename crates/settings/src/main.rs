@@ -810,6 +810,44 @@ impl App {
             setting_divider(ui);
             setting_row(
                 ui,
+                "句読点や括弧で自動確定",
+                "入力中に選んだ句読点や括弧を打つと、直前の変換を自動確定して記号を続けて入力します。",
+                |ui| {
+                    changed |= toggle(ui, &mut self.opts.auto_commit_punctuation).changed();
+                },
+            );
+            if self.opts.auto_commit_punctuation {
+                setting_divider(ui);
+                egui::Frame::new()
+                    .inner_margin(sweet_ui::margin(sweet_ui::metrics::M, sweet_ui::metrics::M))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = sweet_ui::metrics::XS;
+                        ui.label(RichText::new("自動確定する記号").size(15.5));
+                        ui.label(
+                            RichText::new(
+                                "チェックした記号を入力したときに自動確定します。句読点スタイルや半角記号の設定に合わせて判定します。",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        ui.add_space(sweet_ui::metrics::S);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = sweet_ui::metrics::M;
+                            ui.spacing_mut().item_spacing.y = sweet_ui::metrics::S;
+                            for symbol in sweet_engine::AutoCommitSymbol::ALL {
+                                let mut on = self.opts.auto_commit_symbols.contains(symbol);
+                                if sweet_ui::checkbox(ui, &mut on, symbol.label()).changed() {
+                                    self.opts.auto_commit_symbols.set(symbol, on);
+                                    changed = true;
+                                }
+                            }
+                        });
+                    });
+            }
+            setting_divider(ui);
+            setting_row(
+                ui,
                 "予測変換",
                 "入力中に続きの候補を表示します。Tab キーで選択できます。",
                 |ui| {

@@ -4272,3 +4272,169 @@ fn live_preview_uses_left_context_even_with_reranker_attached() {
     type_str(&mut s, &c, "wokaku");
     assert_eq!(s.preedit().text, with_ctx);
 }
+
+#[test]
+fn auto_commit_punctuation_commits_live_conversion_and_brackets() {
+    let Some(c) = converter() else { return };
+
+    // Disabled by default: typing `.` leaves the composition active.
+    let mut off = Session::new();
+    type_str(&mut off, &c, "kyouhaiitenkidesu.");
+    assert!(off.is_active());
+    assert!(off.take_commit().is_empty());
+
+    // Enabled with default symbols (`、` `。` `「` `」` `（` `）`).
+    let mut s = Session::new();
+    s.options.auto_commit_punctuation = true;
+    s.capture_feedback = true;
+
+    type_str(&mut s, &c, "kyouhaiitenkidesu.");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "今日はいい天気です。");
+    assert_eq!(
+        s.conversion_feedback("今日はいい天気です。"),
+        Some(("きょうはいいてんきです。", "今日はいい天気です。", None))
+    );
+
+    // UndoCommit right after auto-commit restores the full reading including `。`.
+    assert!(s.can_undo());
+    assert!(s.handle(&c, Key::UndoCommit));
+    assert_eq!(s.take_undo().as_deref(), Some("今日はいい天気です。"));
+    assert_eq!(s.preedit().text, "きょうはいいてんきです。");
+    assert!(s.handle(&c, Key::Escape));
+    assert!(!s.is_active());
+
+    // Dialogue and parentheses flow without manual Enter.
+    type_str(&mut s, &c, "karehahanasita.");
+    assert_eq!(s.take_commit(), "彼は話した。");
+    assert!(!s.is_active());
+    type_str(&mut s, &c, "[");
+    assert_eq!(s.take_commit(), "「");
+    assert!(!s.is_active());
+    type_str(&mut s, &c, "ohayou]");
+    assert_eq!(s.take_commit(), "おはよう」");
+    assert!(!s.is_active());
+    type_str(&mut s, &c, "hosoku(koko)");
+    assert_eq!(s.take_commit(), "補足（ここ）");
+    assert!(!s.is_active());
+
+    // Double corner brackets (`z[`, `z]`) follow `OpenCorner`/`CloseCorner`,
+    // while `z.` (`…`) and `z,` (`‥`) do not trigger period/comma auto-commit.
+    type_str(&mut s, &c, "z[kokoroz]");
+    assert_eq!(s.take_commit(), "『心』");
+    assert!(!s.is_active());
+    type_str(&mut s, &c, "souz.");
+    assert!(s.is_active());
+    assert!(s.take_commit().is_empty());
+    assert!(s.handle(&c, Key::Escape));
+    if s.is_active() {
+        assert!(s.handle(&c, Key::Escape));
+    }
+
+    // Pending `n` resolves to `ん` before auto-committing.
+    type_str(&mut s, &c, "nihon.");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "日本。");
+
+    // Preserves background-refined live conversion text instead of flipping it.
+    type_str(&mut s, &c, "kikai");
+    assert!(s.apply_live("きかい", "機械"));
+    type_str(&mut s, &c, ".");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "機械。");
+}
+
+#[test]
+fn auto_commit_punctuation_respects_symbol_selection_and_guards() {
+    use sweet_engine::{AutoCommitSymbol, AutoCommitSymbols, PunctuationStyle};
+
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    s.options.auto_commit_punctuation = true;
+
+    // Only period and question mark enabled: comma stays uncommitted, `?` commits.
+    s.options.auto_commit_symbols = AutoCommitSymbols::NONE
+        .with(AutoCommitSymbol::Period)
+        .with(AutoCommitSymbol::Question);
+    type_str(&mut s, &c, "kyouha,");
+    assert!(s.is_active());
+    assert!(s.take_commit().is_empty());
+    type_str(&mut s, &c, "tenki?");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "今日は、天気？");
+
+    // Works with fullwidth comma/period style and halfwidth symbols.
+    s.options.punctuation_style = PunctuationStyle::Fullwidth;
+    s.options.halfwidth_symbols = true;
+    s.options.auto_commit_symbols = AutoCommitSymbols::DEFAULT;
+    type_str(&mut s, &c, "kyouha,");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "今日は，");
+    type_str(&mut s, &c, "tenki.");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "天気．");
+    type_str(&mut s, &c, "hosoku(koko)");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "補足(ここ)");
+
+    // Decimal points and thousands separators stay editable; closing paren after digits commits.
+    s.options.punctuation_style = PunctuationStyle::Japanese;
+    s.options.halfwidth_symbols = false;
+    type_str(&mut s, &c, "3.14");
+    assert!(s.is_active());
+    assert!(s.take_commit().is_empty());
+    assert_eq!(s.preedit().text, "3.14");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "3.14");
+
+    type_str(&mut s, &c, "1,000");
+    assert!(s.is_active());
+    assert_eq!(s.preedit().text, "1,000");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "1,000");
+
+    type_str(&mut s, &c, "2026)");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "2026）");
+
+    // Bare domains and Shift-started literal English words do not commit prematurely on `.`.
+    type_str(&mut s, &c, "example.com");
+    assert!(s.is_active());
+    assert_eq!(s.preedit().text, "example.com");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "example.com");
+
+    assert!(s.handle(&c, Key::ShiftedLetter('G')));
+    type_str(&mut s, &c, "oogle.com");
+    assert!(s.is_active());
+    assert_eq!(s.preedit().text, "Google.com");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "Google.com");
+
+    // Mid-composition insertion (after `Left`) and post-Escape raw-kana mode do not auto-commit.
+    type_str(&mut s, &c, "kyouha");
+    assert!(s.handle(&c, Key::Left));
+    type_str(&mut s, &c, ",");
+    assert!(s.is_active());
+    assert!(s.take_commit().is_empty());
+    assert!(s.handle(&c, Key::Escape));
+    assert!(!s.is_active());
+
+    // Converting state + punctuation commits both the conversion and the punctuation.
+    type_str(&mut s, &c, "kyouha");
+    assert!(s.handle(&c, Key::Space));
+    type_str(&mut s, &c, ",");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "今日は、");
+    assert!(s.handle(&c, Key::UndoCommit));
+    assert_eq!(s.take_undo().as_deref(), Some("今日は、"));
+    assert_eq!(s.preedit().text, "きょうは、");
+    assert!(s.handle(&c, Key::Escape));
+    assert!(!s.is_active());
+
+    // Live conversion OFF: converts and commits when punctuation is typed.
+    s.options.live_conversion = false;
+    type_str(&mut s, &c, "kyouhaiitenkidesu.");
+    assert!(!s.is_active());
+    assert_eq!(s.take_commit(), "今日はいい天気です。");
+}

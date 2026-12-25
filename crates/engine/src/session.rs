@@ -16,8 +16,9 @@ mod url;
 use conversion::{Converting, SegState, SegmentSource};
 use live::{LiveConversion, LiveTypo};
 pub use options::{
-    AnimationSpeed, AppIconStyle, CandidateFontWeight, CandidateNumberLabelStyle, ModeIconStyle,
-    Options, PunctuationStyle, ReadingColor, TypedInputStyle,
+    AnimationSpeed, AppIconStyle, AutoCommitSymbol, AutoCommitSymbols, CandidateFontWeight,
+    CandidateNumberLabelStyle, ModeIconStyle, Options, PunctuationStyle, ReadingColor,
+    TypedInputStyle,
 };
 
 const MIN_KANA_TYPO_KEYS: usize = 8;
@@ -605,7 +606,17 @@ pub struct Session {
     report: Option<crate::reports::Report>,
     /// Feedback to use in place of the pre-key snapshot after a candidate pick.
     pending_feedback: Option<CommitFeedback>,
+    /// Reading/raw adjustment when auto-commit-on-punctuation commits a keystroke
+    /// after appending its triggering symbol.
+    pending_commit_edit: Option<AutoCommitReading>,
     simeji_request: Option<u64>,
+}
+
+enum AutoCommitReading {
+    /// Replace the pre-key reading and raw keys (composing -> punctuation, or empty -> symbol).
+    Replace { kana: String, raw: String },
+    /// Append the auto-committed symbol to a conversion committed earlier in the same keystroke.
+    Append { symbol: char, raw: String },
 }
 
 struct CommitSnapshot {
@@ -673,6 +684,7 @@ impl Session {
             undo: None,
             report: None,
             pending_feedback: None,
+            pending_commit_edit: None,
             simeji_request: None,
         }
     }
@@ -772,6 +784,7 @@ impl Session {
         self.last_commit = None;
         self.undo = None;
         self.report = None;
+        self.pending_commit_edit = None;
     }
 
     /// Commits the composition as Enter would, or the conversion as shown
@@ -1176,7 +1189,8 @@ impl Session {
                     | Key::Escape
                     | Key::KanaVariant
                     | Key::KanaForm(_)
-            ) || (self.is_active()
+            ) || (!self.options.auto_commit_punctuation
+                && self.is_active()
                 && !self.comp.literal
                 && matches!(key, Key::Char(c) if c.is_ascii_lowercase())))
         {
@@ -1210,14 +1224,32 @@ impl Session {
 
     fn remember_commit(&mut self, before: CommitSnapshot) {
         let CommitSnapshot {
-            kana,
-            raw,
+            mut kana,
+            mut raw,
             literal,
             commit_start,
             restricted,
             feedback,
         } = before;
         let feedback = self.pending_feedback.take().unwrap_or(feedback);
+        if let Some(edit) = self.pending_commit_edit.take() {
+            match edit {
+                AutoCommitReading::Replace {
+                    kana: next_kana,
+                    raw: next_raw,
+                } => {
+                    kana = next_kana;
+                    raw = next_raw;
+                }
+                AutoCommitReading::Append {
+                    symbol,
+                    raw: extra_raw,
+                } => {
+                    kana.push(symbol);
+                    raw.push_str(&extra_raw);
+                }
+            }
+        }
         if self.commit.len() > commit_start && !self.is_active() && !kana.is_empty() {
             self.last_commit = Some(LastCommit {
                 text: self.commit[commit_start..].to_string(),
@@ -1239,7 +1271,7 @@ impl Session {
                 if self.conv.is_some() {
                     self.commit_conversion(conv);
                 } else if !self.comp.is_empty() {
-                    self.handle_composing(conv, Key::Enter);
+                    self.handle_composing(conv, Key::Enter, false);
                 }
                 self.comp.literal = true;
             }
@@ -1252,7 +1284,7 @@ impl Session {
         let consumed = if self.conv.is_some() {
             self.handle_converting(conv, key)
         } else {
-            self.handle_composing(conv, key)
+            self.handle_composing(conv, key, false)
         };
         if half_space {
             self.commit.push(' ');
@@ -1418,7 +1450,12 @@ impl Session {
         true
     }
 
-    fn handle_composing(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {
+    pub(super) fn handle_composing(
+        &mut self,
+        conv: &dyn ConverterApi,
+        key: Key,
+        from_conversion: bool,
+    ) -> bool {
         // An unfinished shortcode (:chuui) is romaji after all once another
         // key ends it.
         if self.options.emoji
@@ -1448,6 +1485,15 @@ impl Session {
                 {
                     return true;
                 }
+                let prev_kana_len = self.comp.composer.kana().len();
+                let prev_live_english = self.comp.live_english;
+                let prev_had_typo = self.comp.live_typo.is_some();
+                let prev_live_kana = prev_had_typo.then(|| self.comp.live_kana());
+                let prev_live = self
+                    .comp
+                    .live
+                    .as_ref()
+                    .map(|l| (l.reading.clone(), l.surface.clone()));
                 if c.is_ascii_alphabetic() {
                     self.comp.resume_romaji();
                 }
@@ -1472,6 +1518,14 @@ impl Session {
                 if c == ':' && self.options.emoji && !self.comp.literal {
                     self.comp.start_shortcode();
                 }
+                self.try_auto_commit_punctuation(
+                    conv,
+                    prev_kana_len,
+                    prev_live_english,
+                    prev_live_kana,
+                    prev_live,
+                    from_conversion,
+                );
                 true
             }
             Key::Space if empty => {
@@ -1486,7 +1540,7 @@ impl Session {
             // Space or Enter right after one Japanese kana ("Googleha").
             Key::Space | Key::Enter if self.comp.literal && self.end_shift_word(true) => {
                 self.refresh(conv);
-                self.handle_composing(conv, key)
+                self.handle_composing(conv, key, false)
             }
             Key::Space if self.comp.literal => {
                 self.commit_all(Some(conv));
@@ -1609,6 +1663,113 @@ impl Session {
             }
             Key::DeleteSegment => self.delete_live_segment(),
             _ => true,
+        }
+    }
+
+    /// Auto-commits the active composition plus the newly emitted punctuation
+    /// or bracket when [`Options::auto_commit_punctuation`] is enabled and the
+    /// emitted symbol matches [`Options::auto_commit_symbols`].
+    fn try_auto_commit_punctuation(
+        &mut self,
+        conv: &dyn ConverterApi,
+        prev_kana_len: usize,
+        prev_live_english: bool,
+        prev_live_kana: Option<String>,
+        prev_live: Option<(String, String)>,
+        from_conversion: bool,
+    ) {
+        if !self.options.auto_commit_punctuation
+            || self.options.auto_commit_symbols.is_empty()
+            || self.comp.literal
+            || self.comp.live_off
+            || !self.comp.after.is_empty()
+            || !self.comp.composer.pending().is_empty()
+        {
+            return;
+        }
+        let kana_now = self.comp.composer.kana();
+        if kana_now.len() <= prev_kana_len {
+            return;
+        }
+        let emitted = &kana_now[prev_kana_len..];
+        let Some(trigger) = emitted.chars().next_back() else {
+            return;
+        };
+        let Some(category) = AutoCommitSymbol::from_emitted(trigger) else {
+            return;
+        };
+        if !self.options.auto_commit_symbols.contains(category) {
+            return;
+        }
+        let prefix_composer_end = kana_now.len() - trigger.len_utf8();
+        let prefix_composer_kana = &kana_now[..prefix_composer_end];
+        let prev_char = prefix_composer_kana
+            .chars()
+            .next_back()
+            .or_else(|| self.comp.before.chars().next_back());
+        // Preserve decimal points and thousands separators (3.14, 1,000).
+        if matches!(category, AutoCommitSymbol::Comma | AutoCommitSymbol::Period)
+            && prev_char.is_some_and(|ch| ch.is_ascii_digit())
+        {
+            return;
+        }
+        // Preserve bare domains and email addresses (example.com, user@host.jp).
+        if category == AutoCommitSymbol::Period
+            && (prev_live_english || self.comp.raw.contains('@'))
+        {
+            return;
+        }
+        let prefix_reading = prev_live_kana
+            .unwrap_or_else(|| format!("{}{}", self.comp.before, prefix_composer_kana));
+        let prefix_surface = if prefix_reading.is_empty() {
+            String::new()
+        } else if self.options.live_conversion {
+            if prev_live_english && let Some((_, surface)) = prev_live {
+                surface
+            } else if let Some((live_reading, live_surface)) = prev_live
+                && live_reading == prefix_reading
+            {
+                live_surface
+            } else if live::is_plain_interjection(&prefix_reading) {
+                prefix_reading.clone()
+            } else if !self.left_context.is_empty() && !conv.has_reranker() {
+                conv.convert_best(&prefix_reading, &[], &self.left_context)
+                    .into_iter()
+                    .next()
+                    .map(|r| r.surface())
+                    .unwrap_or_else(|| prefix_reading.clone())
+            } else {
+                conv.convert(&prefix_reading, &[], 1)
+                    .into_iter()
+                    .next()
+                    .map(|r| r.surface())
+                    .unwrap_or_else(|| prefix_reading.clone())
+            }
+        } else {
+            conv.convert_best(&prefix_reading, &[], &self.left_context)
+                .into_iter()
+                .next()
+                .map(|r| r.surface())
+                .unwrap_or_else(|| prefix_reading.clone())
+        };
+        let raw_now = self.comp.raw.clone();
+        let preceded_by_conversion = from_conversion && prefix_reading.is_empty();
+        self.commit.push_str(&prefix_surface);
+        self.commit.push(trigger);
+        self.reset();
+        if preceded_by_conversion {
+            self.pending_commit_edit = Some(AutoCommitReading::Append {
+                symbol: trigger,
+                raw: raw_now,
+            });
+            self.pending_feedback = Some(CommitFeedback::Ineligible);
+        } else {
+            let mut full_kana = prefix_reading;
+            full_kana.push(trigger);
+            self.pending_commit_edit = Some(AutoCommitReading::Replace {
+                kana: full_kana,
+                raw: raw_now,
+            });
         }
     }
 }

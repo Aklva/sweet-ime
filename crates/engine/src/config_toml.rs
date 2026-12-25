@@ -30,8 +30,8 @@ use crate::app_modes::{AppMode, AppModes};
 use crate::keymap::{ACTIONS, Binding, Chord, KEYMAP_VERSION, Keymap, WHENS, When};
 use crate::session::options::{DEFAULT_LIVE_DEBOUNCE_MS, MAX_LIVE_DEBOUNCE_MS};
 use crate::session::{
-    AnimationSpeed, CandidateFontWeight, CandidateNumberLabelStyle, Options, PunctuationStyle,
-    ReadingColor, TypedInputStyle,
+    AnimationSpeed, AutoCommitSymbol, AutoCommitSymbols, CandidateFontWeight,
+    CandidateNumberLabelStyle, Options, PunctuationStyle, ReadingColor, TypedInputStyle,
 };
 use crate::theme::{
     AcrylicBlur, MAX_PANEL_PADDING, MIN_BG_ALPHA, MIN_PANEL_PADDING, SavedUserTheme, Theme,
@@ -214,6 +214,20 @@ pub fn options_to_table(o: &Options) -> Table {
         "live_debounce_ms".into(),
         Value::Integer(i64::from(o.live_debounce_ms.min(MAX_LIVE_DEBOUNCE_MS))),
     );
+    t.insert(
+        "auto_commit_punctuation".into(),
+        Value::Boolean(o.auto_commit_punctuation),
+    );
+    t.insert(
+        "auto_commit_symbols".into(),
+        Value::Array(
+            o.auto_commit_symbols
+                .ids()
+                .into_iter()
+                .map(|id| Value::String(id.into()))
+                .collect(),
+        ),
+    );
     t.insert("suggestions".into(), Value::Boolean(o.suggestions));
     t.insert("halfwidth_space".into(), Value::Boolean(o.halfwidth_space));
     t.insert(
@@ -290,6 +304,36 @@ pub fn options_from_table(t: &Table) -> Options {
                     .map(|n| (n as u32).min(MAX_LIVE_DEBOUNCE_MS))
                     .unwrap_or(DEFAULT_LIVE_DEBOUNCE_MS);
             }
+            "auto_commit_punctuation" => {
+                if let Some(b) = parse_bool(v) {
+                    o.auto_commit_punctuation = b;
+                }
+            }
+            "auto_commit_symbols" => match v {
+                Value::Array(arr) => {
+                    let mut symbols = AutoCommitSymbols::NONE;
+                    let mut recognized = arr.is_empty();
+                    for item in arr {
+                        if let Some(s) = item.as_str()
+                            && let Some(parsed) = AutoCommitSymbols::parse(s)
+                        {
+                            for sym in AutoCommitSymbol::ALL {
+                                if parsed.contains(sym) {
+                                    symbols.set(sym, true);
+                                }
+                            }
+                            recognized = true;
+                        }
+                    }
+                    if recognized {
+                        o.auto_commit_symbols = symbols;
+                    }
+                }
+                Value::String(s) => {
+                    o.auto_commit_symbols = AutoCommitSymbols::parse(s).unwrap_or_default();
+                }
+                _ => {}
+            },
             "suggestions" => {
                 if let Some(b) = parse_bool(v) {
                     o.suggestions = b;
@@ -1176,6 +1220,12 @@ mod tests {
         let o = Options {
             live_conversion: false,
             live_debounce_ms: 140,
+            auto_commit_punctuation: true,
+            auto_commit_symbols: AutoCommitSymbols::NONE
+                .with(AutoCommitSymbol::Period)
+                .with(AutoCommitSymbol::OpenCorner)
+                .with(AutoCommitSymbol::CloseCorner)
+                .with(AutoCommitSymbol::Exclamation),
             suggestions: true,
             always_show_suggestions: true,
             halfwidth_space: true,

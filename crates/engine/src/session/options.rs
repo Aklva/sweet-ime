@@ -278,6 +278,197 @@ impl AppIconStyle {
     }
 }
 
+/// A punctuation or bracket category that can trigger auto-commit when typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoCommitSymbol {
+    Comma,
+    Period,
+    OpenCorner,
+    CloseCorner,
+    OpenParen,
+    CloseParen,
+    Exclamation,
+    Question,
+}
+
+impl AutoCommitSymbol {
+    pub const ALL: [Self; 8] = [
+        Self::Comma,
+        Self::Period,
+        Self::OpenCorner,
+        Self::CloseCorner,
+        Self::OpenParen,
+        Self::CloseParen,
+        Self::Exclamation,
+        Self::Question,
+    ];
+
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::Comma => 1 << 0,
+            Self::Period => 1 << 1,
+            Self::OpenCorner => 1 << 2,
+            Self::CloseCorner => 1 << 3,
+            Self::OpenParen => 1 << 4,
+            Self::CloseParen => 1 << 5,
+            Self::Exclamation => 1 << 6,
+            Self::Question => 1 << 7,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Comma => "comma",
+            Self::Period => "period",
+            Self::OpenCorner => "open_corner",
+            Self::CloseCorner => "close_corner",
+            Self::OpenParen => "open_paren",
+            Self::CloseParen => "close_paren",
+            Self::Exclamation => "exclamation",
+            Self::Question => "question",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Comma => "、",
+            Self::Period => "。",
+            Self::OpenCorner => "「",
+            Self::CloseCorner => "」",
+            Self::OpenParen => "（",
+            Self::CloseParen => "）",
+            Self::Exclamation => "！",
+            Self::Question => "？",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token.trim() {
+            "comma" | "、" | "，" | "," => Some(Self::Comma),
+            "period" | "。" | "．" | "." => Some(Self::Period),
+            "open_corner" | "「" | "『" | "[" => Some(Self::OpenCorner),
+            "close_corner" | "」" | "』" | "]" => Some(Self::CloseCorner),
+            "open_paren" | "（" | "(" => Some(Self::OpenParen),
+            "close_paren" | "）" | ")" => Some(Self::CloseParen),
+            "exclamation" | "！" | "!" => Some(Self::Exclamation),
+            "question" | "？" | "?" => Some(Self::Question),
+            _ => None,
+        }
+    }
+
+    /// Maps an emitted punctuation or bracket character to its category.
+    pub const fn from_emitted(ch: char) -> Option<Self> {
+        match ch {
+            '、' | '，' => Some(Self::Comma),
+            '。' | '．' => Some(Self::Period),
+            '「' | '『' => Some(Self::OpenCorner),
+            '」' | '』' => Some(Self::CloseCorner),
+            '（' | '(' => Some(Self::OpenParen),
+            '）' | ')' => Some(Self::CloseParen),
+            '！' | '!' => Some(Self::Exclamation),
+            '？' | '?' => Some(Self::Question),
+            _ => None,
+        }
+    }
+}
+
+/// Bitset of punctuation and bracket categories that trigger auto-commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoCommitSymbols(u8);
+
+impl Default for AutoCommitSymbols {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl AutoCommitSymbols {
+    pub const NONE: Self = Self(0);
+    /// Default target set: `、` `。` `「` `」` `（` `）`.
+    pub const DEFAULT: Self = Self(
+        AutoCommitSymbol::Comma.bit()
+            | AutoCommitSymbol::Period.bit()
+            | AutoCommitSymbol::OpenCorner.bit()
+            | AutoCommitSymbol::CloseCorner.bit()
+            | AutoCommitSymbol::OpenParen.bit()
+            | AutoCommitSymbol::CloseParen.bit(),
+    );
+
+    pub const fn contains(self, symbol: AutoCommitSymbol) -> bool {
+        (self.0 & symbol.bit()) != 0
+    }
+
+    pub fn set(&mut self, symbol: AutoCommitSymbol, enabled: bool) {
+        if enabled {
+            self.0 |= symbol.bit();
+        } else {
+            self.0 &= !symbol.bit();
+        }
+    }
+
+    pub const fn with(self, symbol: AutoCommitSymbol) -> Self {
+        Self(self.0 | symbol.bit())
+    }
+
+    pub const fn without(self, symbol: AutoCommitSymbol) -> Self {
+        Self(self.0 & !symbol.bit())
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn matches_emitted(self, ch: char) -> bool {
+        AutoCommitSymbol::from_emitted(ch).is_some_and(|s| self.contains(s))
+    }
+
+    pub fn ids(self) -> Vec<&'static str> {
+        AutoCommitSymbol::ALL
+            .into_iter()
+            .filter(|&s| self.contains(s))
+            .map(AutoCommitSymbol::id)
+            .collect()
+    }
+
+    pub fn to_text(self) -> String {
+        let ids = self.ids();
+        if ids.is_empty() {
+            "none".to_owned()
+        } else {
+            ids.join(",")
+        }
+    }
+
+    /// Parses comma/whitespace-separated IDs (or `"none"`), or a compact string
+    /// of Japanese symbols such as `"、。「」（）"`. Returns `None` if nothing
+    /// valid was recognized (so callers can fall back to [`Self::DEFAULT`]).
+    pub fn parse(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+            return Some(Self::NONE);
+        }
+        let mut bits = 0u8;
+        let mut matched_any = false;
+        for part in trimmed.split([',', ' ', '\t']).filter(|p| !p.is_empty()) {
+            if let Some(sym) = AutoCommitSymbol::from_token(part) {
+                bits |= sym.bit();
+                matched_any = true;
+            } else if part
+                .chars()
+                .all(|c| AutoCommitSymbol::from_emitted(c).is_some())
+            {
+                for c in part.chars() {
+                    if let Some(sym) = AutoCommitSymbol::from_emitted(c) {
+                        bits |= sym.bit();
+                        matched_any = true;
+                    }
+                }
+            }
+        }
+        matched_any.then_some(Self(bits))
+    }
+}
+
 /// User-facing behaviour switches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -285,6 +476,11 @@ pub struct Options {
     pub live_conversion: bool,
     /// Wait time in milliseconds before running background live refinement (0 disables debounce).
     pub live_debounce_ms: u32,
+    /// Automatically commit the active conversion when one of the selected
+    /// punctuation marks or brackets is typed, appending that symbol.
+    pub auto_commit_punctuation: bool,
+    /// Which punctuation marks and brackets trigger [`Self::auto_commit_punctuation`].
+    pub auto_commit_symbols: AutoCommitSymbols,
     /// Show predictions while typing.
     pub suggestions: bool,
     /// Insert an ASCII space when Space is pressed with no active reading.
@@ -395,6 +591,8 @@ impl Default for Options {
         Self {
             live_conversion: true,
             live_debounce_ms: DEFAULT_LIVE_DEBOUNCE_MS,
+            auto_commit_punctuation: false,
+            auto_commit_symbols: AutoCommitSymbols::DEFAULT,
             suggestions: true,
             always_show_suggestions: false,
             // Android's Japanese keyboard already uses ASCII space by default.
@@ -474,6 +672,10 @@ impl Options {
                     if let Ok(ms) = v.trim().parse::<u32>() {
                         o.live_debounce_ms = ms.min(MAX_LIVE_DEBOUNCE_MS);
                     }
+                }
+                "auto_commit_punctuation" => o.auto_commit_punctuation = on,
+                "auto_commit_symbols" => {
+                    o.auto_commit_symbols = AutoCommitSymbols::parse(v).unwrap_or_default()
                 }
                 "suggestions" => o.suggestions = on,
                 "halfwidth_space" => o.halfwidth_space = on,
@@ -591,6 +793,8 @@ impl Options {
             "# Sweet IME settings (applied when the IME is next activated)
              live_conversion = {}
              live_debounce_ms = {}
+             auto_commit_punctuation = {}
+             auto_commit_symbols = {}
              suggestions = {}
              halfwidth_space = {}
              halfwidth_symbols = {}
@@ -639,6 +843,8 @@ impl Options {
 ",
             b(self.live_conversion),
             self.live_debounce_ms.min(MAX_LIVE_DEBOUNCE_MS),
+            b(self.auto_commit_punctuation),
+            self.auto_commit_symbols.to_text(),
             b(self.suggestions),
             b(self.halfwidth_space),
             b(self.halfwidth_symbols),
@@ -708,6 +914,11 @@ mod tests {
         let o = Options {
             live_conversion: false,
             live_debounce_ms: 140,
+            auto_commit_punctuation: true,
+            auto_commit_symbols: super::AutoCommitSymbols::NONE
+                .with(super::AutoCommitSymbol::Period)
+                .with(super::AutoCommitSymbol::CloseCorner)
+                .with(super::AutoCommitSymbol::Question),
             suggestions: true,
             always_show_suggestions: true,
             halfwidth_space: true,
@@ -894,6 +1105,26 @@ mod tests {
             5
         );
         assert!(!Options::parse("private_mode = off").private_mode);
+        assert!(!Options::parse("").auto_commit_punctuation);
+        assert_eq!(
+            Options::parse("").auto_commit_symbols,
+            super::AutoCommitSymbols::DEFAULT
+        );
+        assert_eq!(
+            Options::parse("auto_commit_symbols = none").auto_commit_symbols,
+            super::AutoCommitSymbols::NONE
+        );
+        assert_eq!(
+            Options::parse("auto_commit_symbols = 。」？").auto_commit_symbols,
+            super::AutoCommitSymbols::NONE
+                .with(super::AutoCommitSymbol::Period)
+                .with(super::AutoCommitSymbol::CloseCorner)
+                .with(super::AutoCommitSymbol::Question)
+        );
+        assert_eq!(
+            Options::parse("auto_commit_symbols = bogus").auto_commit_symbols,
+            super::AutoCommitSymbols::DEFAULT
+        );
     }
 
     #[test]

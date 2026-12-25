@@ -631,7 +631,7 @@ impl Session {
             }
             Key::Char(c) if !c.is_control() => {
                 self.commit_conversion(conv);
-                self.handle_composing(conv, key)
+                self.handle_composing(conv, key, true)
             }
             Key::Space | Key::Down | Key::Tab => {
                 let Some(cv) = self.expand(conv) else {
