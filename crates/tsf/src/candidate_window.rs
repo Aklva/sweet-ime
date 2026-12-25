@@ -37,8 +37,9 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -53,13 +54,13 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT,
     GWLP_HWNDPARENT, GWLP_USERDATA, GetAncestor, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST,
     IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SW_HIDE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, ULW_ALPHA, ULW_OPAQUE, UpdateLayeredWindow, WM_APP, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
@@ -826,9 +827,13 @@ pub struct CandidateWindow {
 fn register_class() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
+        // Omit CS_DROPSHADOW: Windows' legacy SysShadow layered window paints a
+        // solid black interior directly behind the popup, which bleeds through
+        // semi-transparent / acrylic backgrounds and lags behind
+        // UpdateLayeredWindow resizes. DWMWCP_ROUND provides the native shadow.
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DROPSHADOW | CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: crate::dll_instance(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -920,7 +925,7 @@ pub(crate) fn create_backdrop(
     register_class();
     unsafe {
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             BACKDROP_CLASS,
             PCWSTR::null(),
             WS_POPUP,
@@ -960,6 +965,8 @@ pub(crate) fn create_backdrop(
             (&raw const corner).cast(),
             4,
         );
+        let no_border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&raw const no_border).cast(), 4);
         let alive = Arc::new(AtomicBool::new(true));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(alive.clone()) as _);
         guard.0 = None;
@@ -2685,5 +2692,27 @@ mod tests {
             assert!(st.size_anim_start >= before_resize);
         })
         .unwrap();
+    }
+
+    #[test]
+    fn candidate_window_class_omits_legacy_drop_shadow() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{CS_DROPSHADOW, GetClassInfoExW};
+
+        register_class();
+        let instance = crate::dll_instance();
+        let instance = if instance.is_invalid() {
+            unsafe { GetModuleHandleW(None).unwrap().into() }
+        } else {
+            instance
+        };
+        let mut wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            GetClassInfoExW(Some(instance), CLASS_NAME, &mut wc).unwrap();
+        }
+        assert_eq!(wc.style.0 & CS_DROPSHADOW.0, 0);
     }
 }
