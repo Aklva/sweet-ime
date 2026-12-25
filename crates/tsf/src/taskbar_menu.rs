@@ -39,9 +39,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST,
-    IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_HIDE,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
+    IsWindow, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_HIDE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CANCELMODE, WM_CLOSE,
     WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER,
@@ -1082,9 +1082,11 @@ impl Drop for OpenGuard {
 fn register_class() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
+        // Omit CS_DROPSHADOW so legacy SysShadow does not darken translucent
+        // / acrylic backgrounds; DWMWCP_ROUND provides the native shadow.
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DROPSHADOW | CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: crate::dll_instance(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -1755,5 +1757,27 @@ mod tests {
                 assert!(has_red, "private mode draws muted red status dot");
             }
         }
+    }
+
+    #[test]
+    fn taskbar_menu_class_omits_legacy_drop_shadow() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{CS_DROPSHADOW, GetClassInfoExW};
+
+        register_class();
+        let instance = crate::dll_instance();
+        let instance = if instance.is_invalid() {
+            unsafe { GetModuleHandleW(None).unwrap().into() }
+        } else {
+            instance
+        };
+        let mut wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            GetClassInfoExW(Some(instance), CLASS_NAME, &mut wc).unwrap();
+        }
+        assert_eq!(wc.style.0 & CS_DROPSHADOW.0, 0);
     }
 }
