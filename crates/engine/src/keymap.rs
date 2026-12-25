@@ -29,7 +29,7 @@ pub enum Action {
 }
 
 /// Format version written to files (see [`Keymap::parse`]).
-pub const KEYMAP_VERSION: u32 = 6;
+pub const KEYMAP_VERSION: u32 = 7;
 
 /// When a binding applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -448,6 +448,11 @@ impl Default for Keymap {
                 b(k(0x08), Key(super::Key::Backspace)),
                 b(k(0x2E), Key(super::Key::Delete)),
                 b(k(0x09), Key(super::Key::Tab)),
+                Binding {
+                    chord: Chord::shift(0x09),
+                    action: Key(super::Key::Up),
+                    when: When::Converting,
+                },
                 b(k(0x25), Key(super::Key::Left)),
                 b(k(0x27), Key(super::Key::Right)),
                 b(k(0x26), Key(super::Key::Up)),
@@ -619,6 +624,27 @@ impl Keymap {
                     chord,
                     action: Action::Key(Key::DeleteSegment),
                     when: When::Composing,
+                },
+            );
+        }
+        // Shift+Tab goes back only where Tab goes forward.
+        let tab = Chord::key(0x09);
+        let shift_tab = Chord::shift(0x09);
+        if version < 7
+            && self.lookup_in(tab, true, true) == Some(Action::Key(Key::Tab))
+            && !self.bindings.iter().any(|b| b.chord == shift_tab)
+        {
+            let pos = self
+                .bindings
+                .iter()
+                .rposition(|b| b.chord == tab)
+                .map_or(self.bindings.len(), |i| i + 1);
+            self.bindings.insert(
+                pos,
+                Binding {
+                    chord: shift_tab,
+                    action: Action::Key(Key::Up),
+                    when: When::Converting,
                 },
             );
         }
@@ -850,6 +876,40 @@ Ctrl+Shift+A ime_toggle
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn shift_tab_selects_the_previous_candidate() {
+        let shift_tab = Chord::shift(0x09);
+        for &preset in KeymapPreset::ALL {
+            let map = preset.keymap();
+            assert_eq!(
+                map.lookup_in(shift_tab, true, true),
+                Some(Action::Key(Key::Up))
+            );
+            // Before converting, it still picks a prediction like Tab.
+            assert_eq!(
+                map.lookup_in(shift_tab, true, false),
+                Some(Action::Key(Key::Tab))
+            );
+            // Files from version 6 get it in the same place.
+            let mut old = map.clone();
+            old.bindings.retain(|b| b.chord != shift_tab);
+            old.upgrade(6);
+            assert_eq!(old, map);
+        }
+        // Files that already use Shift+Tab, or use Tab for something else,
+        // keep their behavior.
+        for (text, action) in [
+            ("Tab suggest\nShift+Tab commit\n", Key::Enter),
+            ("Tab commit\n", Key::Enter),
+        ] {
+            let map = Keymap::parse(&format!("#! version 6\n{text}"));
+            assert_eq!(
+                map.lookup_in(shift_tab, true, true),
+                Some(Action::Key(action))
+            );
+        }
     }
 
     #[test]
