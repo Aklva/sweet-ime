@@ -133,13 +133,42 @@ fn mixed_text_survives_midword_edits_and_conversion() {
 fn mixed_live_text_preserves_case_spaces_and_symbols() {
     let mut s = session();
     s.options.live_conversion = true;
-    type_text(&mut s, "nihongolLinux :qa");
+    type_text(&mut s, "nihongo");
+    assert_eq!(s.preedit().text, "日本語");
+    type_text(&mut s, "l");
+    assert_eq!(s.preedit().text, "日本語");
+    type_text(&mut s, "Linux :qa");
+    assert_eq!(s.preedit().text, "日本語Linux :qa");
     assert!(ctrl(&mut s, b'J'));
+    assert_eq!(s.preedit().text, "日本語Linux :qa");
     type_text(&mut s, "wo");
-    assert!(s.comp.live.is_some());
-    assert!(s.preedit().text.contains("Linux :qa"));
+    assert_eq!(s.preedit().text, "日本語Linux :qaを");
     assert!(ctrl(&mut s, b'J'));
-    assert!(s.take_commit().contains("Linux :qa"));
+    assert_eq!(s.take_commit(), "日本語Linux :qaを");
+}
+
+#[test]
+fn alphabet_input_keeps_the_refined_live_surface() {
+    let mut s = session();
+    s.options.live_conversion = true;
+    type_text(&mut s, "nihongo");
+    assert!(s.apply_live("にほんご", "ニホンゴ"));
+    type_text(&mut s, "lABC");
+    assert_eq!(s.preedit().text, "ニホンゴABC");
+    assert!(s.handle(converter(), Key::Backspace));
+    assert_eq!(s.preedit().text, "ニホンゴAB");
+    assert!(s.handle(converter(), Key::Enter));
+    assert_eq!(s.take_commit(), "ニホンゴAB");
+}
+
+#[test]
+fn deleting_the_alphabet_suffix_restores_the_japanese_segment() {
+    let mut s = session();
+    s.options.live_conversion = true;
+    type_text(&mut s, "nihongolABC");
+    assert!(s.handle(converter(), Key::DeleteSegment));
+    assert_eq!(s.preedit().text, "日本語");
+    assert!(s.can_delete_segment());
 }
 
 #[test]

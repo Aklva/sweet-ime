@@ -22,6 +22,25 @@ pub(super) struct LiveConversion {
 }
 
 impl LiveConversion {
+    // Keep the displayed conversion, including background refinements, when
+    // switching modes or editing a verbatim suffix. Removing the whole suffix
+    // needs a fresh conversion to recover the preceding segment boundary.
+    fn with_ascii_suffix(mut self, reading: &str) -> Option<Self> {
+        if self.reading == reading {
+            return Some(self);
+        }
+        let prefix = self.reading.trim_end_matches(|ch: char| ch.is_ascii());
+        let tail = reading.strip_prefix(prefix)?;
+        if tail.is_empty() || !tail.is_ascii() {
+            return None;
+        }
+        let surface = self.surface.strip_suffix(&self.reading[prefix.len()..])?;
+        self.last_segment_start_byte = Some(prefix.len());
+        self.surface = format!("{surface}{tail}");
+        self.reading = reading.to_owned();
+        Some(self)
+    }
+
     fn from_conversion(reading: String, lattice: &Conversion, refined: Option<&Self>) -> Self {
         let surface = stable_live(refined, &reading, lattice);
         let exact_refinement = refined.filter(|r| r.reading == reading && r.surface == surface);
@@ -253,7 +272,7 @@ impl Session {
             c.raw.clear();
             return;
         }
-        if self.alphabet || c.literal || self.conv.is_some() {
+        if c.literal || self.conv.is_some() {
             return;
         }
         let settled = format!("{}{}", c.before, c.composer.kana());
@@ -262,8 +281,14 @@ impl Session {
             && c.after.is_empty()
             && !settled.is_empty()
             && !is_plain_interjection(&settled);
-        if c.mixed {
+        if self.alphabet || c.mixed {
             if live {
+                if !restricted
+                    && let Some(prev) = prev_live.and_then(|p| p.with_ascii_suffix(&settled))
+                {
+                    c.live = Some(prev);
+                    return;
+                }
                 let spans = Composing::literal_spans(&settled);
                 let segs =
                     Self::convert_around_spans(conv, &settled, &spans, self.left_context.clone());

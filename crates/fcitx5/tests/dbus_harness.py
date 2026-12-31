@@ -169,6 +169,18 @@ check("commit live conversion", state["commit"], "今日はいい天気ですね
 check("preedit cleared", state["preedit"], "")
 
 clear()
+type_str("nihongo")
+check("live before alphabet", state["preedit"], "日本語")
+key("l")
+check("live on alphabet switch", state["preedit"], "日本語")
+type_str("Linux")
+check("live during alphabet input", (state["preedit"], state["commit"]), ("日本語Linux", ""))
+key("j", CTRL)
+check("live on kana switch", state["preedit"], "日本語Linux")
+key("Return")
+check("commit mixed live conversion", state["commit"], "日本語Linux")
+
+clear()
 type_str("kisha")
 key("space")
 key("space")
