@@ -1032,11 +1032,7 @@ impl App {
                 setting_row(
                     ui,
                     "入力モードを表示",
-                    if cfg!(windows) {
-                        "IME のオン/オフを切り替えたとき、文字カーソルの近くに「あ」「A」を表示します。"
-                    } else {
-                        "IME のオン/オフを切り替えたとき、入力位置の近くに「あ」「A」のポップアップを表示します。"
-                    },
+                    "入力モードを切り替えたとき、入力位置の近くに「あ」（かな）、「英」（英数字）、「A」（IME オフ）を表示します。",
                     |ui| {
                         changed |= toggle(ui, &mut self.opts.mode_indicator).changed();
                     },

@@ -32,7 +32,7 @@ use windows_core::{BOOL, ComObject, GUID, IUnknownImpl, Interface, Ref, Result, 
 
 use crate::candidate_window::{BackgroundResult, CandidateWindow};
 use crate::keys::{self, Input, Toggle};
-use crate::langbar::{ButtonEvent, ModeButton};
+use crate::langbar::{ButtonEvent, InputMode, ModeButton};
 use crate::mode_indicator::ModeIndicator;
 use crate::{GUID_ATTR_CONVERTED, GUID_ATTR_FOCUSED, GUID_ATTR_INPUT, display_attr, edit};
 
@@ -125,7 +125,7 @@ struct State {
     layout_sink: Option<(ITfSource, u32)>,
     /// Taskbar input mode indicator.
     mode_button: Option<ComObject<ModeButton>>,
-    /// "あ" / "A" badge near the caret.
+    /// "あ" / "英" / "A" badge near the caret.
     indicator: Option<ModeIndicator>,
     keymap: Keymap,
     modifier_tap: ModifierTap,
@@ -753,7 +753,7 @@ impl TextService_Impl {
         }
         let open = if applied { open } else { self.is_open() };
         if let Some(b) = button {
-            b.set_open(self.shows_kana(open));
+            b.set_mode(self.input_mode(open));
         }
     }
 
@@ -840,11 +840,17 @@ impl TextService_Impl {
         }
     }
 
-    fn shows_kana(&self, open: bool) -> bool {
-        open && self.st.try_borrow().is_ok_and(|st| !st.session.alphabet())
+    fn input_mode(&self, open: bool) -> InputMode {
+        if !open {
+            InputMode::Off
+        } else if self.st.try_borrow().is_ok_and(|st| st.session.alphabet()) {
+            InputMode::Alphabet
+        } else {
+            InputMode::Kana
+        }
     }
 
-    /// Shows "あ" / "A" at the caret of the focused document.
+    /// Shows "あ" / "英" / "A" at the caret of the focused document.
     fn show_mode_indicator(&self, open: bool) {
         let enabled = self
             .st
@@ -852,7 +858,7 @@ impl TextService_Impl {
             .is_ok_and(|st| st.session.options.mode_indicator);
         crate::debug_log!("mode badge: open={open} enabled={enabled}");
         if enabled {
-            self.show_badge(if self.shows_kana(open) { "あ" } else { "A" });
+            self.show_badge(self.input_mode(open).label());
         }
     }
 
@@ -1186,7 +1192,7 @@ impl TextService_Impl {
                 if changed {
                     let button = self.st.borrow().mode_button.clone();
                     if let Some(b) = button {
-                        b.set_open(self.shows_kana(true));
+                        b.set_mode(self.input_mode(true));
                     }
                     self.show_mode_indicator(true);
                 }
@@ -1741,7 +1747,7 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
                     st.window = w;
                 }
             }
-            // Taskbar indicator ("あ" / "A"). The menu handler holds the
+            // Taskbar indicator ("あ" / "英" / "A"). The menu handler holds the
             // service; Deactivate detaches it.
             {
                 let this: ComObject<TextService> = self.to_object();
@@ -1752,10 +1758,12 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
                         st.session.options.mode_icon_style,
                     )
                 };
-                let button =
-                    ComObject::new(ModeButton::new(true, private, icon_style, move |ev| {
-                        this.on_button_event(ev)
-                    }));
+                let button = ComObject::new(ModeButton::new(
+                    InputMode::Kana,
+                    private,
+                    icon_style,
+                    move |ev| this.on_button_event(ev),
+                ));
                 let tm = self.st.borrow().thread_mgr.clone();
                 if let Some(mgr) = tm.and_then(|tm| tm.cast::<ITfLangBarItemMgr>().ok()) {
                     let item: ITfLangBarItem = button.to_interface();
@@ -1773,7 +1781,7 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
             if hot_swap {
                 // Replacing an older core: keep the user's input mode.
                 if let Some(b) = self.st.borrow().mode_button.clone() {
-                    b.set_open(self.shows_kana(self.is_open()));
+                    b.set_mode(self.input_mode(self.is_open()));
                 }
             } else {
                 // Hiragana, unless this application starts in direct input.
@@ -1843,7 +1851,7 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                 st.mode_button.clone()
             });
             if let Some(b) = button {
-                b.set_open(self.shows_kana(open));
+                b.set_mode(self.input_mode(open));
             }
             self.show_mode_indicator(open);
             Ok(())

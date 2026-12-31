@@ -192,7 +192,7 @@ impl ReadingColor {
     }
 }
 
-/// How the Windows taskbar draws the input mode icon ("あ" / "A").
+/// How the Windows taskbar draws the input mode icon ("あ" / "英" / "A").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ModeIconStyle {
     /// The glyph alone, in the taskbar's text colour (the current look).
@@ -514,7 +514,7 @@ pub struct Options {
     /// Do not use learned words or the user dictionary, and store nothing
     /// the user types (learning, reports, feedback and cloud candidates).
     pub private_mode: bool,
-    /// Show "あ" / "A" near the caret when the input mode changes.
+    /// Show "あ" / "英" / "A" near the caret when the input mode changes.
     pub mode_indicator: bool,
     /// Look of the Windows taskbar's input mode icon.
     pub mode_icon_style: ModeIconStyle,

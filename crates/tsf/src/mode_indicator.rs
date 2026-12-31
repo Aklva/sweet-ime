@@ -1,4 +1,4 @@
-//! Small "あ" / "A" badge shown near the caret when the input mode changes,
+//! Small "あ" / "英" / "A" badge shown near the caret when the input mode changes,
 //! also used for short notices ("報告済み").
 //!
 //! A click-through layered popup: the bitmap is drawn once per show with

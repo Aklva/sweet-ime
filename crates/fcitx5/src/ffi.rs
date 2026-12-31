@@ -196,7 +196,7 @@ pub unsafe extern "C" fn sweet_is_alphabet(p: *mut SweetContext) -> bool {
     unsafe { with_ctx(p, false, |c| c.session.alphabet()) }
 }
 
-/// Whether fcitx5 should show the input mode popup ("あ"/"A") on a mode switch.
+/// Whether fcitx5 should show the input mode popup ("あ"/"英"/"A") on a mode switch.
 ///
 /// # Safety
 /// `p` is a live context.

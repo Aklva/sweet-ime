@@ -359,7 +359,10 @@ public:
 
     std::string subModeLabelImpl(const fcitx::InputMethodEntry &, fcitx::InputContext &ic) override {
         auto *ctx = state(&ic)->ctx();
-        return ctx && sweet_is_open(ctx) && !sweet_is_alphabet(ctx) ? "あ" : "A";
+        if (!ctx || !sweet_is_open(ctx)) {
+            return "A";
+        }
+        return sweet_is_alphabet(ctx) ? "英" : "あ";
     }
 
     const fcitx::Configuration *getConfig() const override { return &config_; }

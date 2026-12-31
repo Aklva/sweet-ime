@@ -1,5 +1,5 @@
 //! Input mode indicator: a language bar button registered as
-//! `GUID_LBI_INPUTMODE`, which Windows shows in the taskbar ("あ" / "A").
+//! `GUID_LBI_INPUTMODE`, which Windows shows in the taskbar ("あ" / "英" / "A").
 //! Left-clicking toggles the IME on and off; right-clicking opens the menu.
 
 use std::cell::{Cell, RefCell};
@@ -123,9 +123,26 @@ fn menu_entries(open: bool, private: bool) -> [MenuEntry; 7] {
 
 type ButtonHandler = Box<dyn Fn(ButtonEvent)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputMode {
+    Off,
+    Kana,
+    Alphabet,
+}
+
+impl InputMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "A",
+            Self::Kana => "あ",
+            Self::Alphabet => "英",
+        }
+    }
+}
+
 #[implement(ITfLangBarItemButton, ITfLangBarItem, ITfSource, Agile = false)]
 pub struct ModeButton {
-    open: Cell<bool>,
+    mode: Cell<InputMode>,
     private: Cell<bool>,
     icon_style: Cell<ModeIconStyle>,
     /// Private mode applies only to this process because saving it failed.
@@ -143,13 +160,13 @@ unsafe impl Sync for ModeButton {}
 
 impl ModeButton {
     pub(crate) fn new(
-        open: bool,
+        mode: InputMode,
         private: bool,
         icon_style: ModeIconStyle,
         on_event: impl Fn(ButtonEvent) + 'static,
     ) -> Self {
         Self {
-            open: Cell::new(open),
+            mode: Cell::new(mode),
             private: Cell::new(private),
             icon_style: Cell::new(icon_style),
             private_local: Cell::new(false),
@@ -161,8 +178,8 @@ impl ModeButton {
     }
 
     /// Updates the shown mode and notifies the language bar.
-    pub fn set_open(&self, open: bool) {
-        if self.open.replace(open) == open {
+    pub fn set_mode(&self, mode: InputMode) {
+        if self.mode.replace(mode) == mode {
             return;
         }
         self.notify();
@@ -220,7 +237,7 @@ impl ModeButton {
         if self.detached.get() {
             return;
         }
-        // Take the handler out across the call: left-click re-enters set_open,
+        // Take the handler out across the call: left-click re-enters set_mode,
         // and right-click runs the popup menu's modal message loop.
         let f = self.on_event.borrow_mut().take();
         if let Some(f) = f {
@@ -232,10 +249,6 @@ impl ModeButton {
                 }
             }
         }
-    }
-
-    fn label(&self) -> &'static str {
-        if self.open.get() { "あ" } else { "A" }
     }
 }
 
@@ -274,10 +287,10 @@ impl ITfLangBarItem_Impl for ModeButton_Impl {
 
     fn GetTooltipString(&self) -> Result<BSTR> {
         crate::guard(|| {
-            let mut text = if self.open.get() {
-                "ひらがな (Sweet IME)"
-            } else {
-                "半角英数 (Sweet IME)"
+            let mut text = match self.mode.get() {
+                InputMode::Kana => "ひらがな (Sweet IME)",
+                InputMode::Alphabet => "英数字 (Sweet IME)",
+                InputMode::Off => "IME オフ (Sweet IME)",
             }
             .to_string();
             if self.private.get() {
@@ -308,7 +321,7 @@ impl ITfLangBarItemButton_Impl for ModeButton_Impl {
     fn InitMenu(&self, pmenu: Ref<ITfMenu>) -> Result<()> {
         crate::guard(|| {
             let menu = pmenu.ok()?;
-            for entry in menu_entries(self.open.get(), self.private.get()) {
+            for entry in menu_entries(self.mode.get() != InputMode::Off, self.private.get()) {
                 let text: Vec<u16> = entry.label.encode_utf16().collect();
                 unsafe {
                     menu.AddMenuItem(
@@ -336,27 +349,29 @@ impl ITfLangBarItemButton_Impl for ModeButton_Impl {
         // The caller owns (and destroys) the returned icon.
         crate::guard(|| {
             let style = self.icon_style.get();
-            let file = if self.open.get() {
-                IconFile::ModeOn
-            } else {
-                IconFile::ModeOff
-            };
+            let mode = self.mode.get();
             make_icon(
-                self.label(),
-                self.open.get(),
+                mode.label(),
+                mode != InputMode::Off,
                 self.private.get(),
                 style,
                 |size| {
-                    (style == ModeIconStyle::Custom && !sweet_core_client::is_elevated())
-                        .then(|| scaled_icon_file(file, size))
-                        .flatten()
+                    if sweet_core_client::is_elevated() {
+                        return None;
+                    }
+                    let file = match mode {
+                        InputMode::Kana => IconFile::ModeOn,
+                        InputMode::Off => IconFile::ModeOff,
+                        InputMode::Alphabet => return None,
+                    };
+                    scaled_icon_file(file, size)
                 },
             )
         })
     }
 
     fn GetText(&self) -> Result<BSTR> {
-        crate::guard(|| Ok(BSTR::from(self.label())))
+        crate::guard(|| Ok(BSTR::from(self.mode.get().label())))
     }
 }
 
@@ -864,7 +879,12 @@ mod tests {
     fn init_menu_adds_the_taskbar_items() {
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let menu: ITfMenu = RecordingMenu(recorded.clone()).into();
-        let obj = ComObject::new(ModeButton::new(true, false, ModeIconStyle::Current, |_| {}));
+        let obj = ComObject::new(ModeButton::new(
+            InputMode::Kana,
+            false,
+            ModeIconStyle::Current,
+            |_| {},
+        ));
         let button: ITfLangBarItemButton = obj.to_interface();
         unsafe {
             button.InitMenu(&menu).unwrap();
@@ -887,7 +907,7 @@ mod tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let e2 = events.clone();
         let obj = ComObject::new(ModeButton::new(
-            true,
+            InputMode::Kana,
             false,
             ModeIconStyle::Current,
             move |ev| e2.borrow_mut().push(ev),
@@ -914,7 +934,10 @@ mod tests {
             let cookie2 = src.AdviseSink(&ITfLangBarItemSink::IID, &sink2).unwrap();
             assert_ne!(cookie1, cookie2);
 
-            obj.set_open(false);
+            obj.set_mode(InputMode::Alphabet);
+            assert_eq!(button.GetText().unwrap().display().to_string(), "英");
+            assert_ne!(updates1.swap(0, Ordering::Relaxed) & TF_LBI_ICON, 0);
+            obj.set_mode(InputMode::Off);
             assert_eq!(button.GetText().unwrap().display().to_string(), "A");
             assert_ne!(updates1.load(Ordering::Relaxed) & TF_LBI_ICON, 0);
             assert_ne!(updates2.load(Ordering::Relaxed) & TF_LBI_ICON, 0);
@@ -960,7 +983,7 @@ mod tests {
         let calls = Rc::new(Cell::new(0));
         let calls2 = calls.clone();
         let obj = ComObject::new(ModeButton::new(
-            true,
+            InputMode::Kana,
             false,
             ModeIconStyle::Current,
             move |_| {
@@ -1049,7 +1072,12 @@ mod tests {
 
     #[test]
     fn icon_renders_premultiplied_glyph_and_red_private_dot() {
-        for (t, on, private) in [("あ", true, false), ("A", false, false), ("あ", true, true)] {
+        for (t, on, private) in [
+            ("あ", true, false),
+            ("英", true, false),
+            ("A", false, false),
+            ("あ", true, true),
+        ] {
             let icon = super::make_icon(t, on, private, ModeIconStyle::Current, |_| None);
             let (w, pixels) = icon_pixels(icon.expect("icon"));
             assert_eq!(
@@ -1072,7 +1100,7 @@ mod tests {
     #[test]
     fn badge_and_circle_fill_a_shape_in_the_mode_colour() {
         for style in [ModeIconStyle::Badge, ModeIconStyle::Circle] {
-            for (t, on) in [("あ", true), ("A", false)] {
+            for (t, on) in [("あ", true), ("英", true), ("A", false)] {
                 let icon = super::make_icon(t, on, false, style, |_| None);
                 let (w, pixels) = icon_pixels(icon.expect("icon"));
                 assert_eq!(pixels[0], 0, "{style:?}: the corner stays transparent");
