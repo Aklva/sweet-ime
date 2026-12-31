@@ -20,6 +20,7 @@ PREEDIT = 1 << 1
 PASSWORD = 1 << 3
 FORMATTED_PREEDIT = 1 << 4
 SURROUNDING_TEXT = 1 << 6
+SENSITIVE = 1 << 36
 CLIENT_SIDE_INPUT_PANEL = 1 << 39
 
 SHIFT = 1 << 0
@@ -379,6 +380,16 @@ check("keyboard state when idle", keyboard_state(), (False, False, False))
 check("idle Ctrl+J", key("j", CTRL), True)
 check("idle Ctrl+G", key("g", CTRL), False)
 check("AltGr+l passes through", key("l", 1 << 7), False)
+# Sensitive fields can keep the IME active even when password fields do not.
+ic.SetCapability(dbus.UInt64(capabilities | SENSITIVE))
+check("sensitive field enters alphabet", key("l"), True)
+check("sensitive field passes through letters", key("a"), False)
+check("sensitive field returns to kana", key("j", CTRL), True)
+key("a")
+check("sensitive field composes kana", state["preedit"], "あ")
+key("Escape")
+clear()
+ic.SetCapability(dbus.UInt64(capabilities))
 check("enter alphabet", key("l"), True)
 check("enter alphabet tip", state["mode_tip"], "英")
 check("alphabet keeps IME open", bool(keyboard.GetMode()), True)

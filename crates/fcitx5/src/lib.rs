@@ -329,7 +329,7 @@ impl SweetContext {
             shift,
             alt,
         };
-        let action = if self.desktop_keys && self.open && !self.private_field {
+        let action = if self.desktop_keys && self.open {
             use sweet_engine::session::skk;
             match self
                 .session
@@ -1052,16 +1052,18 @@ mod tests {
         assert_eq!(send(&mut c, 'l', 0), 0);
         assert_eq!(send(&mut c, 'j', MOD_CTRL), 0);
         c.open = true;
-        c.set_private(true);
-        assert_eq!(send(&mut c, 'j', MOD_CTRL), 0);
-        c.set_private(false);
         let changed = RESULT_CONSUMED | RESULT_MODE_CHANGED;
-        assert_eq!(send(&mut c, 'l', 0), changed);
-        assert!(c.open && c.session.alphabet());
-        for ch in "hello worldql".chars() {
-            assert_eq!(send(&mut c, ch, 0), 0);
+        for private in [true, false] {
+            c.set_private(private);
+            assert_eq!(send(&mut c, 'j', MOD_CTRL), RESULT_CONSUMED);
+            assert_eq!(send(&mut c, 'l', 0), changed);
+            assert!(c.open && c.session.alphabet());
+            for ch in "hello worldql".chars() {
+                assert_eq!(send(&mut c, ch, 0), 0);
+            }
+            assert_eq!(send(&mut c, 'j', MOD_CTRL), changed);
+            assert!(c.open && !c.session.alphabet());
         }
-        assert_eq!(send(&mut c, 'j', MOD_CTRL), changed);
         c.session.options.live_conversion = false;
         for ch in "watashihalLinux".chars() {
             let mods = if ch.is_ascii_uppercase() {
